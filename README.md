@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Segmentation-free FFT ZNCC woodblock & rubbing scanning with multi-glyph co-occurrence, skeleton-normalized 8-orientation seal matching, ROIS-DS CODH *Tensho* ZIP streaming, split-register part matching, and CJK IDS structural search for historical Chinese epigraphy.**
+**Segmentation-free FFT ZNCC woodblock & rubbing scanning with multi-glyph co-occurrence, skeleton-normalized 8-orientation seal matching, native-pixel ink-density forensics, red-on-cyan stroke overlay comparison, Wikimedia Commons HD woodblock plate fetching, ROIS-DS CODH *Tensho* ZIP streaming, split-register part matching, and CJK IDS structural search for historical Chinese epigraphy.**
 
 [![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
@@ -26,7 +26,10 @@ Deciphering stylized archaic inscriptions—hand-painted seal script on curved p
 3. **Skeleton-Normalized 8-Orientation Gradient & Split-Register Part Matcher (`skeleton_match.py`)** — Uses `min(R, G, B)` channel extraction (making vermilion red seal ink match black ink), tight aspect-stretched skeletonization + uniform dilation, Euclidean distance-field soft overlap, and 8-orientation Sobel HOG (`1344-d`) with shift-tolerant scoring and aspect-ratio gating. Includes an overlapping **upper/lower split-register matcher** (`match_split_register`) that scores top and bottom radicals independently to survive vertical stretching and hybrid variants.
 4. **ROIS-DS CODH *Tensho* ZIP Archive Streamer (`codh_match.py`)** — Streams directly from CODH *Tensho* `TE*.zip` archives via `zipfile` (never unpacking tens of thousands of tiny JPEGs), parses `U+XXXX` codepoints and book titles (*Jinshi Yunfu*, *Han Jian*, *Han Yin Fen Yun*, *Xinzuan Zhuanshu Zidian*, *Chaoyangge*, etc.), and supports both full-archive multiprocessing search and instant targeted character-pool ranking.
 5. **CJK IDS Structural Decomposition Searcher (`ids_search.py`)** — Parses `cjkvi-ids` `ids.txt` (local file or auto-downloaded cache) into structural ASTs to filter Unicode characters by layout operators (`⿱`, `⿳`, `⿸`, `⿲`, etc.), positional component slots (top/bottom/left/right/enclosing/enclosed), recursive component expansion, and Unicode CJK blocks (`BMP`, `ExtA`–`ExtI`).
-6. **Ground-Truth Calibration (`calibrate`)**, **TTF/OTF Seal Font Indexer (`font_match.py`)**, **Polite Cached Archaic Corpus Client (`corpus_fetch.py`)**, and **Visual Contact Sheets (`sheets.py`)** with vertical column context, skeleton overlays, and cross-platform CJK labels.
+6. **Native-Pixel Ink-Density & Stroke-Continuity Forensics (`ink_trace.py`)** — Computes two-pass background-normalized ink darkness maps (`0 = bare substrate`, `1 = stroke core`), 5-band false-color contour visualizations (`white <15%`, `cream 15-35%`, `orange 35-50%`, `red 50-65%`, `black >65%`), enclosed-counter loop openness checks (distinguishing open loops from pooled ink blobs), maximin Dijkstra stroke-continuity path tracing, and vertical-stem horizontal crossbar/protrusion detection.
+7. **Shoulder-Split Red-on-Cyan Stroke Overlays & 3-Band Cosine Comparator (`overlay_compare.py`)** — Renders side-by-side and superimposed red-on-cyan thinned-stroke overlays between a query glyph and candidate woodblock/seal plates with optional horizontal register splitting (`split_ratio` reporting Full, Above-Split, and Below-Split cosines), rectangular component-ablation masking (`mask_box`), and 3-band (`Top / Mid / Bot`) soft-blurred skeleton cosine ranking over image folders or CODH ZIP subsets.
+8. **Single-Page HD Wikimedia Commons Woodblock Plate Fetcher (`wikimedia_pdf.py`)** — Uses the official Wikimedia Commons MediaWiki API (`action=query`, `prop=imageinfo`, `iiurlparam=pageN-Wpx`) with a policy-compliant `User-Agent` to list category PDF volumes, inspect page counts/dimensions, and download crisp individual HD woodblock pages (e.g., 2400 px) without downloading 50–500 MB archival PDFs.
+9. **Ground-Truth Calibration (`calibrate`)**, **TTF/OTF Seal Font Indexer (`font_match.py`)**, **Polite Cached Archaic Corpus Client (`corpus_fetch.py`)**, and **Visual Contact Sheets (`sheets.py`)** with vertical column context, skeleton overlays, and cross-platform CJK labels.
 
 ---
 
@@ -59,7 +62,7 @@ pip install -e ".[skeleton]"
 
 ## Quick-Start CLI
 
-`epigraphy-kit` exposes eight subcommands:
+`epigraphy-kit` exposes eleven subcommands:
 
 ### 1. Extract ink from a curved artifact or aged woodblock page (`extract`)
 
@@ -186,6 +189,59 @@ epigraphy-kit fetch-corpus \
   --workers 2
 ```
 
+### 9. Native-pixel ink-density, loop-openness, continuity & stem-bar forensics (`trace-ink`)
+
+```bash
+# Compute background-normalized ink darkness contours, verify loop openness vs. reference counter,
+# trace maximin Dijkstra stroke continuity, and measure horizontal crossbars & stem protrusion
+epigraphy-kit trace-ink crops/glyph_1.png \
+  -o ./forensic_trace \
+  --scale 4 \
+  --loop-roi 24 18 36 30 \
+  --ref-roi 52 54 64 66 \
+  --continuity 20 22 48 22 \
+  --stem-roi 16 8 64 76
+```
+
+### 10. Shoulder-split red-on-cyan stroke overlay & 3-band cosine comparator (`overlay-compare`)
+
+```bash
+# Compare a query against candidate woodblock plates or a CODH subset with a horizontal register split
+# and optional component-ablation mask box (normalized x0 y0 x1 y1)
+epigraphy-kit overlay-compare \
+  --query crops/glyph_1.png \
+  --candidates-dir ./woodblock_plates \
+  --split-ratio 0.45 \
+  --rank-by band_mean \
+  --save-individual \
+  --out-dir ./overlay_results
+
+# Component-ablation control masking out the upper 40% radical against a CODH ZIP subset
+epigraphy-kit overlay-compare \
+  --query crops/glyph_1.png \
+  --zips ./codh/TE00001.zip \
+  --chars-file candidates.txt \
+  --mask-box 0.0 0.0 1.0 0.40 \
+  --out-dir ./ablation_results
+```
+
+### 11. Fetch single HD woodblock pages from Wikimedia Commons PDFs (`fetch-wiki-page`)
+
+```bash
+# Inspect PDF volumes and page counts in a Wikimedia Commons category
+epigraphy-kit fetch-wiki-page \
+  --category "Zhuanshu_dictionaries" \
+  --include-metadata \
+  --json-out ./wiki_volumes.json
+
+# Download individual 2400px woodblock pages without downloading the full multi-hundred-MB PDF
+epigraphy-kit fetch-wiki-page \
+  --file "File:NLC416-12jh007124-40905 篆字彙.pdf" \
+  --pages 12,15-17 \
+  --width 2400 \
+  --out-dir ./hd_plates
+```
+
 ---
 
 ## Python API Example
@@ -194,9 +250,16 @@ epigraphy-kit fetch-corpus \
 from epigraphy_kit import (
     CodhIndex,
     IdsIndex,
+    OverlayConfig,
     ScanConfig,
+    WikimediaCommonsClient,
     build_codh_sheet,
+    compute_ink_darkness_map,
+    detect_horizontal_bars,
+    measure_loop_openness,
+    rank_overlay_folder,
     scan_woodblock_cooccurrence,
+    score_stroke_continuity,
 )
 
 # 1. Build a structurally constrained candidate pool from cjkvi-ids
@@ -208,10 +271,24 @@ codh = CodhIndex.from_zips(["codh/TE00001.zip", "codh/TE00005.zip"], char_pool=p
 matches, exp_rank, qskel = codh.match_with_calibration("crops/query.png", top_k=24)
 build_codh_sheet("query", "crops/query.png", matches, "out/codh_query.png", query_skeleton=qskel)
 
-# 3. Split-register upper/lower matching (resilient to vertical stretching & hybrid radicals)
-parts = codh.match_split_register("crops/query.png", upper_frac=0.55, lower_frac=0.55, top_k=10)
+# 3. Native-pixel ink forensics: loop openness, maximin continuity, and stem crossbars
+darkness = compute_ink_darkness_map("crops/query.png")
+loop_check = measure_loop_openness(darkness, (24, 18, 36, 30), reference_rois=[(52, 54, 64, 66)])
+continuity = score_stroke_continuity(darkness, (20, 22), (48, 22))
+stem_bars = detect_horizontal_bars(darkness, stem_roi=(16, 8, 64, 76))
 
-# 4. Multi-glyph page co-occurrence scan across a woodblock rubbing compendium
+# 4. Shoulder-split red-on-cyan stroke overlay & 3-band cosine ranking
+ov_hits = rank_overlay_folder(
+    "crops/query.png",
+    "woodblock_plates/",
+    config=OverlayConfig(split_ratio=0.45, rank_by="band_mean"),
+)
+
+# 5. Fetch a single 2400px HD woodblock page from Wikimedia Commons without downloading the full PDF
+wiki = WikimediaCommonsClient()
+plate = wiki.fetch_page("File:NLC416-12jh007124-40905 篆字彙.pdf", page=12, output_path="plates/p12.jpg", width=2400)
+
+# 6. Multi-glyph page co-occurrence scan across a woodblock rubbing compendium
 cfg = ScanConfig(heights=(30, 42, 54), max_ink_mass_ratio=2.2, workers=4)
 hits, cooc_pages = scan_woodblock_cooccurrence(
     query_paths={"g1": "crops/g1.png", "g2": "crops/g2.png"},
@@ -233,6 +310,9 @@ src/epigraphy_kit/
 ├── skeleton_match.py # min(R,G,B) red-seal binarizer, aspect-stretched skeletonization, distance-field + 8-orient HOG, split-register part matcher
 ├── codh_match.py     # ROIS-DS CODH Tensho TE*.zip streaming indexer, U+XXXX parser, full & pool-filtered matching
 ├── ids_search.py     # cjkvi-ids ids.txt AST parser & structural decomposition searcher (operators, slots, recursion, Unicode blocks)
+├── ink_trace.py      # Native-pixel ink darkness maps, 5-band false-color contours, loop openness, maximin continuity, stem-bar detector
+├── overlay_compare.py # Shoulder-split red-on-cyan thinned-stroke overlays, mask-box component ablation, 3-band cosine ranker
+├── wikimedia_pdf.py  # Wikimedia Commons MediaWiki API single-page HD woodblock plate fetcher (iiurlparam=pageN-Wpx)
 ├── font_match.py     # TrueType/OpenType (.ttf/.otf) CJK font indexer & vectorized shift-tolerant matcher
 ├── corpus_fetch.py   # Polite, disk-cached archaic corpus client (zi.tools) & glyph matcher
 ├── sheets.py         # Visual contact sheets (woodblock column context, CODH skeleton, 3-band split-register, calibration, font, corpus)
@@ -261,7 +341,7 @@ uv run --extra dev pytest -v
 
 ## Ethical Use & Citations for Historical Archives
 
-- **Respect public digitization projects and APIs:** When querying public paleographic resources such as [zi.tools](https://zi.tools), [ROIS-DS CODH](https://codh.rois.ac.jp/), or [cjkvi-ids](https://github.com/cjkvi/cjkvi-ids), keep `--workers` modest (default `4` or lower), maintain a polite `--delay`, and preserve your local cache files across runs.
+- **Respect public digitization projects and APIs:** When querying public paleographic resources such as [Wikimedia Commons](https://commons.wikimedia.org/), [zi.tools](https://zi.tools), [ROIS-DS CODH](https://codh.rois.ac.jp/), or [cjkvi-ids](https://github.com/cjkvi/cjkvi-ids), keep `--workers` modest (default `4` or lower), maintain a polite `--delay`, send a descriptive `--user-agent`, and preserve your local cache files across runs.
 - **Cite your primary sources:** When publishing epigraphic identifications aided by `epigraphy-kit`, cite the underlying woodblock edition, museum/archive scan (e.g., ROIS-DS CODH *Tensho* Dataset, Harvard-Yenching Library, National Library of China, Internet Archive, CTEXT), font author, or paleographic database—and always verify algorithmic top-K candidates visually against the original column glosses and philological scholarship.
 
 ## License

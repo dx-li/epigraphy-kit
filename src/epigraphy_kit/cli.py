@@ -21,6 +21,27 @@ from epigraphy_kit.ids_search import (
     IdsIndex,
     format_ids_results,
 )
+from epigraphy_kit.ink_trace import (
+    InkMapConfig,
+    LoopOpennessResult,
+    StemBarProfile,
+    StrokeContinuityResult,
+    build_ink_trace_sheet,
+    compute_ink_darkness_map,
+    detect_horizontal_bars,
+    measure_loop_openness,
+    render_ink_contours,
+    score_stroke_continuity,
+)
+from epigraphy_kit.overlay_compare import (
+    OverlayComparison,
+    OverlayConfig,
+    build_overlay_comparison_sheet,
+    compare_stroke_overlay,
+    rank_overlay_codh,
+    rank_overlay_folder,
+    render_red_cyan_overlay,
+)
 from epigraphy_kit.preprocess import (
     extract_artifact_ink,
     extract_woodblock_page_ink,
@@ -40,6 +61,11 @@ from epigraphy_kit.skeleton_match import (
     PartMatch,
     binarize_color_glyph,
     match_split_register,
+)
+from epigraphy_kit.wikimedia_pdf import (
+    DEFAULT_WIKIMEDIA_USER_AGENT,
+    WikimediaCommonsClient,
+    parse_page_spec,
 )
 from epigraphy_kit.woodblock_scan import (
     ScanConfig,
@@ -515,6 +541,288 @@ def _cmd_ids_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_trace_ink(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = InkMapConfig(
+        bg_sigma=args.bg_sigma,
+        color_mode=args.color,
+    )
+    darkness = compute_ink_darkness_map(in_path, cfg)
+
+    ref_rois = [tuple(int(v) for v in r) for r in (args.ref_roi or [])]
+    loops: list[LoopOpennessResult] = []
+    for idx, roi in enumerate(args.loop_roi or [], 1):
+        res = measure_loop_openness(
+            darkness,
+            tuple(int(v) for v in roi),
+            reference_rois=ref_rois or None,
+            label=f"loop_{idx}",
+        )
+        loops.append(res)
+        print(
+            f"Loop #{idx} {res.roi}: min={res.min_darkness:.4f} p10={res.p10_darkness:.4f} "
+            f"-> {res.classification}"
+        )
+
+    continuities: list[StrokeContinuityResult] = []
+    for idx, pair in enumerate(args.continuity or [], 1):
+        x0, y0, x1, y1 = (int(v) for v in pair)
+        res = score_stroke_continuity(
+            darkness,
+            (x0, y0),
+            (x1, y1),
+            connectivity=args.connectivity,
+            label=f"path_{idx}",
+        )
+        continuities.append(res)
+        print(
+            f"Continuity #{idx} ({x0},{y0})->({x1},{y1}): "
+            f"bottleneck={res.bottleneck_darkness:.4f} mean={res.mean_path_darkness:.4f} "
+            f"len={res.path_length} continuous={res.is_continuous}"
+        )
+
+    bar_profile: StemBarProfile | None = None
+    if args.stem_roi is not None or args.detect_bars:
+        stem_roi = tuple(int(v) for v in args.stem_roi) if args.stem_roi is not None else None
+        bar_profile = detect_horizontal_bars(
+            darkness,
+            stem_roi=stem_roi,
+            darkness_threshold=args.bar_threshold,
+        )
+        pitch_str = f"{bar_profile.mean_pitch:.2f}px" if bar_profile.mean_pitch is not None else "n/a"
+        print(
+            f"Stem x={bar_profile.stem_x} (w={bar_profile.baseline_stem_width:.2f}px): "
+            f"{len(bar_profile.bars)} bars, mean_pitch={pitch_str}, "
+            f"protrudes_above_bar1={bar_profile.stem_protrudes_above_bar1} "
+            f"({bar_profile.protrusion_above_bar1_px}px)"
+        )
+
+    contour_path = out_dir / f"{in_path.stem}_contours.png"
+    render_ink_contours(
+        darkness,
+        scale=args.scale,
+        overlay_paths=[c.path for c in continuities if c.path] or None,
+        overlay_rois=(
+            [lp.roi for lp in loops] + ([bar_profile.stem_roi] if bar_profile else [])
+        )
+        or None,
+        overlay_bars=bar_profile.bars if bar_profile else None,
+        output_path=contour_path,
+    )
+    print(f"Saved ink contour map -> {contour_path}")
+
+    if not args.no_sheet:
+        sheet_path = build_ink_trace_sheet(
+            in_path,
+            darkness,
+            out_dir / f"{in_path.stem}_trace_sheet.png",
+            title=f"Ink Forensic Trace: {in_path.name}",
+            loops=loops or None,
+            continuities=continuities or None,
+            bar_profile=bar_profile,
+            scale=args.scale,
+        )
+        print(f"Saved forensic trace sheet -> {sheet_path}")
+
+    report = {
+        "input": str(in_path),
+        "shape": [int(darkness.shape[0]), int(darkness.shape[1])],
+        "loops": [lp.to_dict() for lp in loops],
+        "continuities": [ct.to_dict(include_path=False) for ct in continuities],
+        "stem_bars": bar_profile.to_dict() if bar_profile is not None else None,
+    }
+    json_path = out_dir / "trace_report.json"
+    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"Saved forensic trace JSON -> {json_path}")
+    return 0
+
+
+def _cmd_overlay_compare(args: argparse.Namespace) -> int:
+    if not args.candidates and not args.candidates_dir and not args.zips:
+        raise ValueError("Provide candidates via --candidates, --candidates-dir, or --zips.")
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    qpath = Path(args.query)
+
+    mask_box = tuple(float(v) for v in args.mask_box) if args.mask_box else None
+    cfg = OverlayConfig(
+        size=args.size,
+        blur_sigma=args.blur_sigma,
+        split_ratio=args.split_ratio,
+        mask_box=mask_box,
+        mask_target=args.mask_target,
+        rank_by=args.rank_by,
+    )
+
+    comparisons: list[OverlayComparison] = []
+    if args.candidates:
+        for cp_str in args.candidates:
+            cp = Path(cp_str)
+            label = cp.stem
+            ch = label[0] if len(label) == 1 else ""
+            comparisons.append(
+                compare_stroke_overlay(
+                    qpath,
+                    cp,
+                    label=label,
+                    char=ch,
+                    source=cp.parent.name,
+                    config=cfg,
+                    query_color_mode=args.color_query,
+                    candidate_color_mode=True,
+                )
+            )
+        comparisons.sort(key=lambda r: r.score.sort_value(cfg.rank_by), reverse=True)
+        comparisons = comparisons[: args.top_k]
+    elif args.candidates_dir:
+        comparisons = rank_overlay_folder(
+            qpath,
+            args.candidates_dir,
+            config=cfg,
+            top_k=args.top_k,
+            query_color_mode=args.color_query,
+            load_images=not args.no_sheet,
+        )
+    else:
+        pool = _read_char_pool(args.chars, args.chars_file)
+        comparisons = rank_overlay_codh(
+            qpath,
+            args.zips,
+            char_pool=pool or None,
+            config=cfg,
+            top_k=args.top_k,
+            max_per_char=args.max_per_char,
+            query_color_mode=args.color_query,
+            load_images=not args.no_sheet,
+        )
+
+    print(f"\n=== OVERLAY COMPARE {qpath.stem} (ranked by {cfg.rank_by}) ===")
+    for rank, comp in enumerate(comparisons, 1):
+        sc = comp.score
+        split_txt = ""
+        if sc.split_ratio is not None and sc.above_split_cosine is not None and sc.below_split_cosine is not None:
+            split_txt = f" above={sc.above_split_cosine:.4f} below={sc.below_split_cosine:.4f}"
+        print(
+            f"  #{rank:2d} {sc.label} full={sc.full_cosine:.4f} "
+            f"bands=({sc.top_cosine:.3f}/{sc.mid_cosine:.3f}/{sc.bot_cosine:.3f}){split_txt}"
+        )
+        if args.save_individual:
+            ov = render_red_cyan_overlay(
+                comp.query_strokes,
+                comp.candidate_strokes,
+                split_ratio=sc.split_ratio,
+                mask_box=sc.mask_box,
+            )
+            ov.save(out_dir / f"overlay_{rank:02d}_{sc.label}.png")
+
+    if not args.no_sheet and comparisons:
+        sheet_path = build_overlay_comparison_sheet(
+            qpath,
+            comparisons,
+            out_dir / f"overlay_{qpath.stem}.png",
+            query_name=qpath.stem,
+            max_items=args.top_k,
+        )
+        print(f"Saved overlay comparison sheet -> {sheet_path}")
+
+    json_path = out_dir / "overlay_scores.json"
+    json_path.write_text(
+        json.dumps([c.score.to_dict() for c in comparisons], indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    print(f"Saved overlay scores JSON -> {json_path}")
+    return 0
+
+
+def _cmd_fetch_wiki_page(args: argparse.Namespace) -> int:
+    if not args.category and not args.file:
+        raise ValueError("Provide either --category (to list volumes) or --file (to inspect/fetch).")
+
+    client = WikimediaCommonsClient(
+        user_agent=args.user_agent,
+        rate_limit_delay=args.delay,
+    )
+
+    if args.category:
+        volumes = client.list_category_volumes(
+            args.category,
+            pdf_only=not args.all_files,
+            limit=args.limit,
+            include_metadata=args.include_metadata,
+        )
+        print(f"Found {len(volumes)} volume(s) in {args.category}:")
+        for idx, vol in enumerate(volumes, 1):
+            meta = ""
+            if vol.page_count is not None:
+                meta += f" pages={vol.page_count}"
+            if vol.size_bytes is not None:
+                meta += f" size={vol.size_bytes / (1024 * 1024):.1f}MB"
+            print(f"  {idx:3d}. {vol.title}{meta}")
+        if args.json_out:
+            jp = Path(args.json_out)
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(
+                json.dumps([v.to_dict() for v in volumes], indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            print(f"Saved volume list JSON -> {jp}")
+        return 0
+
+    if args.info_only or not args.pages:
+        vol = client.get_volume_info(args.file)
+        print(
+            f"{vol.title}: pages={vol.page_count}, dim={vol.width}x{vol.height}, "
+            f"size={vol.size_bytes} bytes, mime={vol.mime}"
+        )
+        if args.json_out:
+            jp = Path(args.json_out)
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(json.dumps(vol.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"Saved volume metadata JSON -> {jp}")
+        return 0
+
+    pages = parse_page_spec(args.pages)
+    if len(pages) == 1 and args.output:
+        rendered = [
+            client.fetch_page(
+                args.file,
+                page=pages[0],
+                output_path=args.output,
+                width=args.width,
+                overwrite=args.overwrite,
+            )
+        ]
+    else:
+        out_dir = Path(args.out_dir or "wikimedia_pages")
+        rendered = client.fetch_pages(
+            args.file,
+            pages=pages,
+            output_dir=out_dir,
+            width=args.width,
+            overwrite=args.overwrite,
+        )
+
+    for item in rendered:
+        status = "cached" if item.from_cache else "downloaded"
+        print(
+            f"Page {item.page} ({item.thumb_width}x{item.thumb_height}, {status}) -> {item.output_path}"
+        )
+
+    if args.json_out:
+        jp = Path(args.json_out)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(
+            json.dumps([r.to_dict() for r in rendered], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        print(f"Saved fetch metadata JSON -> {jp}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="epigraphy-kit",
@@ -522,8 +830,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Historical Chinese epigraphy & woodblock glyph-matching toolkit: "
             "illumination-compensated ink extraction, segmentation-free FFT ZNCC scanning "
             "with multi-glyph co-occurrence, skeleton-normalized 8-orientation CODH matching, "
-            "split-register part matching, CJK IDS structural search, seal font indexing, "
-            "and cached archaic corpus matching."
+            "split-register part matching, CJK IDS structural search, native-pixel ink-density "
+            "forensics, red-on-cyan stroke overlay comparison, Wikimedia Commons HD plate "
+            "fetching, seal font indexing, and cached archaic corpus matching."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -786,6 +1095,144 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional output path (.txt character pool for --chars-file, or .json for full records).",
     )
     p_ids.set_defaults(func=_cmd_ids_search)
+
+    # 9. trace-ink
+    p_trace = sub.add_parser(
+        "trace-ink",
+        help="Native-pixel ink darkness contours, loop openness, maximin continuity, and stem-bar forensics.",
+    )
+    p_trace.add_argument("input", help="Path to source glyph/artifact image.")
+    p_trace.add_argument("-o", "--out-dir", required=True, help="Output directory for contours, sheet & JSON.")
+    p_trace.add_argument("--color", action="store_true", help="Use min(R,G,B) channel for vermilion red ink.")
+    p_trace.add_argument("--bg-sigma", type=float, default=None, help="Override Gaussian background sigma.")
+    p_trace.add_argument("--scale", type=int, default=4, help="Nearest-neighbor zoom factor (default: 4).")
+    p_trace.add_argument(
+        "--loop-roi",
+        action="append",
+        nargs=4,
+        type=int,
+        metavar=("X0", "Y0", "X1", "Y1"),
+        default=None,
+        help="Candidate loop ROI (x0 y0 x1 y1) to test enclosed-counter openness. Repeatable.",
+    )
+    p_trace.add_argument(
+        "--ref-roi",
+        action="append",
+        nargs=4,
+        type=int,
+        metavar=("X0", "Y0", "X1", "Y1"),
+        default=None,
+        help="Reference known open-counter ROI (x0 y0 x1 y1) for contrast calibration. Repeatable.",
+    )
+    p_trace.add_argument(
+        "--continuity",
+        action="append",
+        nargs=4,
+        type=int,
+        metavar=("X0", "Y0", "X1", "Y1"),
+        default=None,
+        help="Two native pixel points (x0 y0 x1 y1) to score maximin Dijkstra ink continuity. Repeatable.",
+    )
+    p_trace.add_argument(
+        "--connectivity",
+        type=int,
+        choices=(4, 8),
+        default=8,
+        help="Grid connectivity for maximin continuity search (default: 8).",
+    )
+    p_trace.add_argument(
+        "--stem-roi",
+        nargs=4,
+        type=int,
+        metavar=("X0", "Y0", "X1", "Y1"),
+        default=None,
+        help="Vertical stem ROI (x0 y0 x1 y1) for horizontal crossbar & stem-protrusion analysis.",
+    )
+    p_trace.add_argument(
+        "--detect-bars",
+        action="store_true",
+        help="Run horizontal crossbar detection across the full image if --stem-roi is omitted.",
+    )
+    p_trace.add_argument(
+        "--bar-threshold",
+        type=float,
+        default=0.35,
+        help="Ink darkness threshold for horizontal bar detection (default: 0.35).",
+    )
+    p_trace.add_argument("--no-sheet", action="store_true", help="Skip side-by-side forensic trace sheet.")
+    p_trace.set_defaults(func=_cmd_trace_ink)
+
+    # 10. overlay-compare
+    p_ov = sub.add_parser(
+        "overlay-compare",
+        help="Shoulder-split red-on-cyan thinned-stroke overlays, component ablation, and 3-band cosine ranking.",
+    )
+    p_ov.add_argument("--query", required=True, help="Path to query glyph image.")
+    p_ov.add_argument("--candidates", nargs="*", default=None, help="Explicit candidate glyph image path(s).")
+    p_ov.add_argument("--candidates-dir", default=None, help="Directory of candidate glyph images.")
+    p_ov.add_argument("--zips", nargs="*", default=None, help="CODH Tensho TE*.zip archive(s).")
+    p_ov.add_argument("--chars", default="", help="Optional CJK character pool filter (for --zips).")
+    p_ov.add_argument("--chars-file", default=None, help="Optional UTF-8 file of candidate characters.")
+    p_ov.add_argument("--out-dir", required=True, help="Output directory for overlays, sheet & JSON.")
+    p_ov.add_argument(
+        "--split-ratio",
+        type=float,
+        default=None,
+        help="Optional horizontal register split ratio in [0.05, 0.95] (e.g. 0.42) for above/below cosine.",
+    )
+    p_ov.add_argument(
+        "--mask-box",
+        type=float,
+        nargs=4,
+        metavar=("X0", "Y0", "X1", "Y1"),
+        default=None,
+        help="Optional normalized ablation mask box (x0 y0 x1 y1 in [0, 1]) to zero out a component.",
+    )
+    p_ov.add_argument(
+        "--mask-target",
+        choices=("both", "query", "candidate"),
+        default="both",
+        help="Which glyph(s) receive --mask-box ablation (default: both).",
+    )
+    p_ov.add_argument(
+        "--rank-by",
+        choices=("full", "band_mean", "above_split", "below_split", "top", "mid", "bot"),
+        default="full",
+        help="Cosine similarity metric used to rank candidates (default: full).",
+    )
+    p_ov.add_argument("--size", type=int, default=96, help="Normalized canvas size (default: 96).")
+    p_ov.add_argument("--blur-sigma", type=float, default=2.0, help="Gaussian soft-blur sigma (default: 2.0).")
+    p_ov.add_argument("--top-k", type=int, default=12, help="Top candidates to retain (default: 12).")
+    p_ov.add_argument("--max-per-char", type=int, default=2, help="Max variants per char for CODH ZIPs.")
+    p_ov.add_argument("--color-query", action="store_true", help="Use min(R,G,B) binarization for red seal query.")
+    p_ov.add_argument("--save-individual", action="store_true", help="Also save per-candidate overlay PNGs.")
+    p_ov.add_argument("--no-sheet", action="store_true", help="Skip composite overlay comparison sheet.")
+    p_ov.set_defaults(func=_cmd_overlay_compare)
+
+    # 11. fetch-wiki-page
+    p_wiki = sub.add_parser(
+        "fetch-wiki-page",
+        help="Inspect Wikimedia Commons woodblock PDF categories/volumes and download single HD pages.",
+    )
+    p_wiki.add_argument("--category", default=None, help="Wikimedia Commons category to list volumes from.")
+    p_wiki.add_argument("--all-files", action="store_true", help="Include non-PDF files when listing --category.")
+    p_wiki.add_argument(
+        "--include-metadata",
+        action="store_true",
+        help="Query page counts and file sizes when listing --category.",
+    )
+    p_wiki.add_argument("--limit", type=int, default=50, help="Max volumes to list from --category.")
+    p_wiki.add_argument("--file", default=None, help="Wikimedia Commons file title (e.g. 'File:...pdf').")
+    p_wiki.add_argument("--info-only", action="store_true", help="Only query volume page count & dimensions.")
+    p_wiki.add_argument("--pages", default=None, help="1-based page spec to fetch, e.g. '12' or '12,15-17'.")
+    p_wiki.add_argument("--width", type=int, default=2400, help="Requested HD render width in px (default: 2400).")
+    p_wiki.add_argument("-o", "--output", default=None, help="Output file path when fetching a single page.")
+    p_wiki.add_argument("--out-dir", default=None, help="Output directory when fetching multiple pages.")
+    p_wiki.add_argument("--overwrite", action="store_true", help="Re-download even if local output file exists.")
+    p_wiki.add_argument("--user-agent", default=DEFAULT_WIKIMEDIA_USER_AGENT, help="Wikimedia API User-Agent.")
+    p_wiki.add_argument("--delay", type=float, default=0.25, help="Polite delay between requests in seconds.")
+    p_wiki.add_argument("--json-out", default=None, help="Optional path to save JSON metadata report.")
+    p_wiki.set_defaults(func=_cmd_fetch_wiki_page)
 
     return parser
 

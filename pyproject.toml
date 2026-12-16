@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "epigraphy-kit"
-version = "0.2.0"
-description = "Segmentation-free FFT ZNCC woodblock scanner, skeleton-normalized 8-orientation seal matcher, CODH Tensho ZIP streamer, CJK IDS structural searcher, and archaic script toolkit for historical Chinese epigraphy."
+version = "0.3.0"
+description = "Segmentation-free FFT ZNCC woodblock scanner, skeleton-normalized 8-orientation seal matcher, native-pixel ink-density forensics, red-on-cyan stroke overlay comparator, Wikimedia Commons HD plate fetcher, CODH Tensho ZIP streamer, and CJK IDS structural searcher."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

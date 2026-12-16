@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-**面向中国古代金石铭文、陶瓷题铭与古籍刻本字形检索的开源工具包：免切分 FFT 多通道 ZNCC 整页扫描与多字共现定位、骨架归一化 8 方向梯度匹配、ROIS-DS CODH 篆书 ZIP 流式检索、上下分区部件匹配与 CJK IDS 结构检索。**
+**面向中国古代金石铭文、陶瓷题铭与古籍刻本字形检索的开源工具包：免切分 FFT 多通道 ZNCC 整页扫描与多字共现定位、骨架归一化 8 方向梯度匹配、原生像素墨色取证与连通路径追踪、红青叠图与三带余弦比对、Wikimedia Commons 单页高清刻本拉取、ROIS-DS CODH 篆书 ZIP 流式检索、上下分区部件匹配与 CJK IDS 结构检索。**
 
 [![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
@@ -26,7 +26,10 @@
 3. **骨架归一化 8 方向梯度匹配与上下分区部件匹配（`skeleton_match.py`）**：采用 `min(R, G, B)` 最小通道二值化（使朱砂红印与黑墨具备同等暗度）、紧致拉伸方框归一化、形态学骨架提取与统一膨胀、欧氏距离场软重叠及 8 方向 Sobel HOG（`1344` 维），搭配平移容差点积与高宽比温和惩罚；内置**上下重叠分区匹配器（`match_split_register`）**，分别独立打分上部 55% 与下部 55% 骨架，同时返回上部命中、下部命中与联合命中，从容应对纵向压缩与偏旁嫁接变体。
 4. **ROIS-DS CODH 篆书 ZIP 流式索引器（`codh_match.py`）**：通过 `zipfile` 直接从 CODH 篆书 `TE*.zip` 压缩包流式读取（无需解压数万张小图），自动解析 `U+XXXX` Unicode 码位与古籍书名（《金石韵府》《汗简》《汉印分韵》《新撰篆书字典》《朝阳阁字鉴》等），同时支持全库多进程检索与指定候选字池的毫秒级精排。
 5. **CJK IDS 结构分解检索器（`ids_search.py`）**：将 `cjkvi-ids` 的 `ids.txt`（支持本地文件或自动下载缓存）解析为结构语法树（AST），支持按结构运算符（`⿱`、`⿳`、`⿸`、`⿲` 等）、上/下/左/右/外框/内嵌部件槽位、递归部件展开及 Unicode 区块（`BMP`、`ExtA`–`ExtI`）精准筛选候选汉字，可直接生成 `--chars-file` 喂给 `match-codh` 或 `fetch-corpus`。
-6. **单页真值校准（`calibrate`）**、**TTF/OTF 篆书字库索引器（`font_match.py`）**、**礼貌缓存古文字库客户端（`corpus_fetch.py`）**及**可视化对照联系表（`sheets.py`）**（支持刻本竖排上下文、CODH 骨架对照、上/下/联合三带分区联系表与跨平台中文字体回退）。
+6. **原生像素墨色密度与笔划连通取证（`ink_trace.py`）**：计算两阶段背景归一化墨色暗度图（`0 = 裸底胎`，`1 = 笔划中心`）及五段伪彩色等高线图（`白 <15%`、`米白 15-35%`、`橙 35-50%`、`红 50-65%`、`黑 >65%`）；支持闭环留白度检测（对比参照留白区，区分真实留白环与聚墨团块）、最大最小瓶颈（Maximin Dijkstra）笔划连续性路径追踪，以及竖画主干上的横画数量、宽度、间距与「竖画是否出头高于第一横」判定。
+7. **肩部分界红青叠图与三带余弦比对器（`overlay_compare.py`）**：在细化骨架上生成并排及红（查询字）叠青（候选版图）的重合诊断图，支持水平分界（`split_ratio` 分别报告整字、分界上方、分界下方余弦相似度）、矩形遮罩消融对照（`mask_box` 量化单个偏旁贡献度），以及面向图像目录或 CODH ZIP 子集的上/中/下三带（`Top / Mid / Bot`）软模糊骨架余弦精排。
+8. **Wikimedia Commons 单页高清刻本拉取器（`wikimedia_pdf.py`）**：通过官方 Wikimedia Commons MediaWiki API（`action=query`、`prop=imageinfo`、`iiurlparam=pageN-Wpx`）与合规 `User-Agent`，检索分类卷册、查询页数与尺寸，并按需下载单页高清刻本图版（如 2400 px），无需整本下载 50–500 MB 古籍 PDF。
+9. **单页真值校准（`calibrate`）**、**TTF/OTF 篆书字库索引器（`font_match.py`）**、**礼貌缓存古文字库客户端（`corpus_fetch.py`）**及**可视化对照联系表（`sheets.py`）**（支持刻本竖排上下文、CODH 骨架对照、上/下/联合三带分区联系表与跨平台中文字体回退）。
 
 ---
 
@@ -59,7 +62,7 @@ pip install -e ".[skeleton]"
 
 ## 命令行快速上手
 
-`epigraphy-kit` 提供八个子命令：
+`epigraphy-kit` 提供十一个子命令：
 
 ### 1. 曲面器物或古籍刻本提墨（`extract`）
 
@@ -186,6 +189,57 @@ epigraphy-kit fetch-corpus \
   --workers 2
 ```
 
+### 9. 原生像素墨色等高线、留白环、连通路径与主干横画取证（`trace-ink`）
+
+```bash
+# 生成五段墨色伪彩等高线图，检测候选环是否真实留白、追踪两点间最大瓶颈墨迹路径，并统计主干横画与出头高度
+epigraphy-kit trace-ink crops/glyph_1.png \
+  -o ./forensic_trace \
+  --scale 4 \
+  --loop-roi 24 18 36 30 \
+  --ref-roi 52 54 64 66 \
+  --continuity 20 22 48 22 \
+  --stem-roi 16 8 64 76
+```
+
+### 10. 肩部分界红青叠图、偏旁消融与三带余弦精排（`overlay-compare`）
+
+```bash
+# 对候选刻本图版目录执行细化红青叠图与上/中/下三带及肩部分界余弦打分
+epigraphy-kit overlay-compare \
+  --query crops/glyph_1.png \
+  --candidates-dir ./woodblock_plates \
+  --split-ratio 0.45 \
+  --rank-by band_mean \
+  --save-individual \
+  --out-dir ./overlay_results
+
+# 使用归一化遮罩框（x0 y0 x1 y1）消融上部 40% 偏旁，对比 CODH ZIP 子集进行对照实验
+epigraphy-kit overlay-compare \
+  --query crops/glyph_1.png \
+  --zips ./codh/TE00001.zip \
+  --chars-file candidates.txt \
+  --mask-box 0.0 0.0 1.0 0.40 \
+  --out-dir ./ablation_results
+```
+
+### 11. Wikimedia Commons 单页高清古籍刻本图版拉取（`fetch-wiki-page`）
+
+```bash
+# 查询 Wikimedia Commons 分类下的古籍 PDF 卷册与页数元数据
+epigraphy-kit fetch-wiki-page \
+  --category "Zhuanshu_dictionaries" \
+  --include-metadata \
+  --json-out ./wiki_volumes.json
+
+# 通过官方 MediaWiki API 按页下载 2400px 高清刻本图版（无需整本下载数百 MB PDF）
+epigraphy-kit fetch-wiki-page \
+  --file "File:NLC416-12jh007124-40905 篆字彙.pdf" \
+  --pages 12,15-17 \
+  --width 2400 \
+  --out-dir ./hd_plates
+```
+
 ---
 
 ## Python API 示例
@@ -194,9 +248,16 @@ epigraphy-kit fetch-corpus \
 from epigraphy_kit import (
     CodhIndex,
     IdsIndex,
+    OverlayConfig,
     ScanConfig,
+    WikimediaCommonsClient,
     build_codh_sheet,
+    compute_ink_darkness_map,
+    detect_horizontal_bars,
+    measure_loop_openness,
+    rank_overlay_folder,
     scan_woodblock_cooccurrence,
+    score_stroke_continuity,
 )
 
 # 1. 利用 cjkvi-ids 构造受结构约束的候选字池
@@ -208,10 +269,24 @@ codh = CodhIndex.from_zips(["codh/TE00001.zip", "codh/TE00005.zip"], char_pool=p
 matches, exp_rank, qskel = codh.match_with_calibration("crops/query.png", top_k=24)
 build_codh_sheet("query", "crops/query.png", matches, "out/codh_query.png", query_skeleton=qskel)
 
-# 3. 上下分区部件骨架匹配（抵抗纵向拉伸与局部变体）
-parts = codh.match_split_register("crops/query.png", upper_frac=0.55, lower_frac=0.55, top_k=10)
+# 3. 原生像素墨色取证：闭环留白度、最大瓶颈笔划连通路径与竖干横画检测
+darkness = compute_ink_darkness_map("crops/query.png")
+loop_check = measure_loop_openness(darkness, (24, 18, 36, 30), reference_rois=[(52, 54, 64, 66)])
+continuity = score_stroke_continuity(darkness, (20, 22), (48, 22))
+stem_bars = detect_horizontal_bars(darkness, stem_roi=(16, 8, 64, 76))
 
-# 4. 整部金石拓本多字共现扫描
+# 4. 肩部分界红青叠图与上/中/下三带软模糊骨架余弦精排
+ov_hits = rank_overlay_folder(
+    "crops/query.png",
+    "woodblock_plates/",
+    config=OverlayConfig(split_ratio=0.45, rank_by="band_mean"),
+)
+
+# 5. 从 Wikimedia Commons 按页下载 2400px 高清刻本图版（无需整本下载 PDF）
+wiki = WikimediaCommonsClient()
+plate = wiki.fetch_page("File:NLC416-12jh007124-40905 篆字彙.pdf", page=12, output_path="plates/p12.jpg", width=2400)
+
+# 6. 整部金石拓本多字共现扫描
 cfg = ScanConfig(heights=(30, 42, 54), max_ink_mass_ratio=2.2, workers=4)
 hits, cooc_pages = scan_woodblock_cooccurrence(
     query_paths={"g1": "crops/g1.png", "g2": "crops/g2.png"},
@@ -233,6 +308,9 @@ src/epigraphy_kit/
 ├── skeleton_match.py # min(R,G,B) 朱红印蜕提墨、拉伸骨架归一化、距离场+8方向HOG、上下分区部件匹配
 ├── codh_match.py     # ROIS-DS CODH 篆书 TE*.zip 流式索引器、U+XXXX 解析、全库与定向字池匹配
 ├── ids_search.py     # cjkvi-ids ids.txt 语法树解析与结构分解检索（运算符、部件槽位、递归、Unicode区块）
+├── ink_trace.py      # 原生像素墨色暗度图、五段伪彩等高线、闭环留白度、最大瓶颈连通追踪、主干横画与出头检测
+├── overlay_compare.py # 肩部分界红青细化叠图、矩形遮罩偏旁消融、上/中/下三带软模糊骨架余弦精排
+├── wikimedia_pdf.py  # Wikimedia Commons MediaWiki API 单页高清古籍刻本拉取器（iiurlparam=pageN-Wpx）
 ├── font_match.py     # TrueType/OpenType (.ttf/.otf) CJK 字库索引与平移容差向量化匹配
 ├── corpus_fetch.py   # 礼貌限速、本地缓存的古文字库客户端（zi.tools）与字形比对
 ├── sheets.py         # 可视化联系表生成（刻本竖排上下文、CODH骨架、上/下/联合三带分区、校准页、字库、古文字库）
@@ -261,7 +339,7 @@ uv run --extra dev pytest -v
 
 ## 学术规范与古籍档案使用伦理
 
-- **尊重公开古籍与文字库服务器**：使用 [zi.tools](https://zi.tools)、[ROIS-DS CODH](https://codh.rois.ac.jp/) 或 [cjkvi-ids](https://github.com/cjkvi/cjkvi-ids) 等公益古文字资源时，请保持较低并发（默认 `--workers 4` 或更低）和礼貌请求间隔（`--delay`），并保留本地缓存文件避免重复拉取。
+- **尊重公开古籍与文字库服务器**：使用 [Wikimedia Commons](https://commons.wikimedia.org/)、[zi.tools](https://zi.tools)、[ROIS-DS CODH](https://codh.rois.ac.jp/) 或 [cjkvi-ids](https://github.com/cjkvi/cjkvi-ids) 等公益古文字资源时，请保持较低并发（默认 `--workers 4` 或更低）、礼貌请求间隔（`--delay`）和规范的 `--user-agent`，并保留本地缓存文件避免重复拉取。
 - **规范引用原始文献与数字化来源**：在论文、鉴考报告或公开文章中使用本工具辅助释读时，请注明底层古籍版本、馆藏数字化出处（如 ROIS-DS CODH 篆书数据集、哈佛燕京图书馆、国家图书馆、Internet Archive、中国哲学书电子化计划等）、字体作者或古文字数据库；算法输出的 Top-K 候选务必结合原书竖排小楷释文与古文字学考证进行人工核验。
 
 ## 开源协议
