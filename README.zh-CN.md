@@ -4,7 +4,7 @@
 
 **面向中国古代金石铭文、陶瓷题铭与古籍刻本字形检索的开源工具包：免切分 FFT 多通道 ZNCC 整页扫描、曲面光照补偿提墨与古文字形匹配。**
 
-[![CI](https://github.com/your-org/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/your-org/epigraphy-kit/actions/workflows/ci.yml)
+[![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 

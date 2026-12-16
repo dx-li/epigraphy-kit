@@ -9,7 +9,7 @@
 推荐使用 [uv](https://docs.astral.sh/uv/) 快速创建可复现的测试环境：
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/dx-li/epigraphy-kit.git
 cd epigraphy-kit
 uv run --with pytest pytest -v
 ```

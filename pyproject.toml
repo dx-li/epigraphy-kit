@@ -47,6 +47,11 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/dx-li/epigraphy-kit"
+Repository = "https://github.com/dx-li/epigraphy-kit"
+Issues = "https://github.com/dx-li/epigraphy-kit/issues"
+
 [project.scripts]
 epigraphy-kit = "epigraphy_kit.cli:main"
 

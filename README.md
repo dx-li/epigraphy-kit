@@ -4,7 +4,7 @@
 
 **Segmentation-free FFT ZNCC woodblock page scanning, illumination-compensated artifact ink extraction, and archaic script glyph matching for historical Chinese epigraphy.**
 
-[![CI](https://github.com/your-org/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/your-org/epigraphy-kit/actions/workflows/ci.yml)
+[![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 

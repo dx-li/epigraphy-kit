@@ -9,7 +9,7 @@ Thank you for your interest in contributing to `epigraphy-kit`!
 We recommend [uv](https://docs.astral.sh/uv/) for fast, reproducible environments:
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/dx-li/epigraphy-kit.git
 cd epigraphy-kit
 uv run --with pytest pytest
 ```
