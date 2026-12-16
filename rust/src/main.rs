@@ -17,6 +17,7 @@ use epigraphy_core::preprocess::{
 use epigraphy_core::segment::{
     scan_woodblock_segments, InkPolarity, NormalizedCropBox, SegmentScanConfig,
 };
+use epigraphy_core::window_scan::{parse_scales, scan_woodblock_windows, WindowScanConfig};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -230,6 +231,67 @@ enum Commands {
         /// Ink polarity: `dark` for black-on-white woodblocks (default) or `light` for white-on-black rubbings.
         #[arg(long, value_enum, default_value_t = PolarityArg::Dark)]
         polarity: PolarityArg,
+        /// Number of rayon worker threads (0 = all logical cores).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Optional path to write JSON scan report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+
+    /// Connectedness-independent multi-scale sliding-window woodblock & rubbing matcher.
+    WindowScan {
+        /// Directory containing woodblock or rubbing page images.
+        #[arg(long)]
+        pages_dir: PathBuf,
+        /// One or more query glyph image paths (scored simultaneously in a single pass).
+        #[arg(long, num_args = 1.., required = true)]
+        query: Vec<PathBuf>,
+        /// Comma-separated `WxH` window scales (e.g. `48x56,64x76,84x100`).
+        #[arg(long, default_value = "56x64,76x88")]
+        scales: String,
+        /// Sliding-window stride in pixels (default: adaptive `min_dim / 4`).
+        #[arg(long)]
+        stride: Option<u32>,
+        /// Minimum window foreground ink fill ratio (default: 0.08).
+        #[arg(long, default_value_t = 0.08)]
+        min_fill: f32,
+        /// Maximum window foreground ink fill ratio (default: 0.45).
+        #[arg(long, default_value_t = 0.45)]
+        max_fill: f32,
+        /// Maximum ink ratio on outer 2px border strips (`1.0` = disabled, e.g. `0.35` prefers centered complete glyphs).
+        #[arg(long, default_value_t = 1.0)]
+        max_border_ink: f32,
+        /// Strip long horizontal/vertical ruling lines before scanning (default: true).
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+        strip_lines: bool,
+        /// Per-page IoU threshold for Non-Maximum Suppression (default: 0.35).
+        #[arg(long, default_value_t = 0.35)]
+        nms_iou: f32,
+        /// Maximum hits retained per single page after NMS (0 = unlimited, default: 3).
+        #[arg(long, default_value_t = 3)]
+        max_per_page: usize,
+        /// Normalized page region `x0,y0,x1,y1` in 0.0..=1.0 to scan.
+        #[arg(long)]
+        crop_box: Option<String>,
+        /// Optional 1-based starting index into sorted pages (inclusive).
+        #[arg(long)]
+        page_from: Option<usize>,
+        /// Optional 1-based ending index into sorted pages (inclusive).
+        #[arg(long)]
+        page_to: Option<usize>,
+        /// Ink polarity: `dark` for black-on-white woodblocks (default) or `light` for white-on-black rubbings.
+        #[arg(long, value_enum, default_value_t = PolarityArg::Dark)]
+        polarity: PolarityArg,
+        /// Scoring register mode.
+        #[arg(long, value_enum, default_value_t = ModeArg::Balanced)]
+        mode: ModeArg,
+        /// Use min(R,G,B) binarization for vermilion red seal queries.
+        #[arg(long)]
+        color_query: bool,
+        /// Top matches per query globally.
+        #[arg(long, default_value_t = 50)]
+        top: usize,
         /// Number of rayon worker threads (0 = all logical cores).
         #[arg(long, default_value_t = 0)]
         threads: usize,
@@ -759,6 +821,89 @@ fn main() -> Result<()> {
             if let Some(jp) = &json_out {
                 write_json(jp, &report)?;
                 println!("Saved segment-scan JSON -> {}", jp.display());
+            }
+        }
+
+        Commands::WindowScan {
+            pages_dir,
+            query,
+            scales,
+            stride,
+            min_fill,
+            max_fill,
+            max_border_ink,
+            strip_lines,
+            nms_iou,
+            max_per_page,
+            crop_box,
+            page_from,
+            page_to,
+            polarity,
+            mode,
+            color_query,
+            top,
+            threads,
+            json_out,
+        } => {
+            configure_rayon_threads(threads);
+            let parsed_scales = parse_scales(&scales)?;
+            let parsed_crop = match crop_box.as_deref() {
+                Some(spec) => Some(parse_crop_box(spec)?),
+                None => None,
+            };
+            let cfg = WindowScanConfig {
+                scales: parsed_scales,
+                stride: stride.map(|s| s as usize),
+                min_fill,
+                max_fill,
+                max_border_ink,
+                strip_lines,
+                nms_iou,
+                max_per_page,
+                crop_box: parsed_crop,
+                page_from,
+                page_to,
+                polarity: polarity.into(),
+                mode: mode.into(),
+                top_k: top,
+                color_query,
+                ..Default::default()
+            };
+
+            let report = scan_woodblock_windows(&pages_dir, &query, &cfg)?;
+            println!(
+                "Window-scanned {}/{} page(s) (scales={}, stride={}, {} evaluated / {} scored) in {:.1} ms ({:.1} pages/sec, polarity={})",
+                report.pages_scanned,
+                report.pages_total_found,
+                report.scales.join(","),
+                report.stride,
+                report.windows_evaluated,
+                report.windows_scored,
+                report.elapsed_ms,
+                report.pages_per_sec,
+                report.polarity
+            );
+            for qr in &report.results {
+                println!("=== {} (top {}) ===", qr.query_name, qr.hits.len().min(10));
+                for (rank, h) in qr.hits.iter().take(10).enumerate() {
+                    println!(
+                        "  #{:2} {} score={:.4} box=({},{},{}x{}) scale={}x{} fill={:.2}",
+                        rank + 1,
+                        h.page,
+                        h.score,
+                        h.x,
+                        h.y,
+                        h.w,
+                        h.h,
+                        h.scale_w,
+                        h.scale_h,
+                        h.fill_ratio
+                    );
+                }
+            }
+            if let Some(jp) = &json_out {
+                write_json(jp, &report)?;
+                println!("Saved window-scan JSON -> {}", jp.display());
             }
         }
 

@@ -91,7 +91,7 @@ Full end-to-end per-glyph pipeline: local illumination background subtraction + 
 
 ## Quick-Start CLI
 
-`epigraphy-kit` exposes thirteen subcommands (with `--engine auto|rust|python` acceleration on `match-codh`, `trace-ink`, and `segment-scan`):
+`epigraphy-kit` exposes fourteen subcommands (with `--engine auto|rust|python` acceleration on `match-codh`, `trace-ink`, `segment-scan`, and `window-scan`):
 
 ### 1. Extract ink from a curved artifact or aged woodblock page (`extract`)
 
@@ -308,7 +308,42 @@ epigraphy-rs trace-ink --image crops/glyph_1.png --loop-roi 24,18,36,30 --contin
 epigraphy-rs bench --n 5000
 ```
 
-### 13. Offline Rust vs. Python synthetic benchmark (`rust-bench`)
+### 13. Connectedness-independent multi-scale sliding-window woodblock matcher (`window-scan`, v0.5.0+)
+
+Multi-part archaic Chinese glyphs often have detached radicals (e.g., upper roof + middle arch + lower base) that connected-component labeling splits unless dilated—yet aggressive dilation merges glyphs into adjacent two-line *kaishu* glosses. `window-scan` bypasses connected-component fragility completely using a **2D integral image (summed-area table)** for O(1) ink-fill & outer-border rejection, multi-scale sliding windows scored against all queries in a single pass via 245-d Sobel HOG + thinned density, and per-page IoU NMS (~24–60 pages/sec on Apple Silicon):
+
+```bash
+# Scan woodblock dictionary pages across multiple window scales with O(1) fill/border gating & IoU NMS
+epigraphy-kit window-scan \
+  --pages-dir ./woodblock_pages \
+  --queries crops/glyph_1.png crops/glyph_2.png \
+  --scales 48x56,64x76,84x100 \
+  --stride 12 \
+  --min-fill 0.08 --max-fill 0.45 \
+  --max-border-ink 0.35 \
+  --nms-iou 0.35 \
+  --max-per-page 3 \
+  --crop-box 0.05,0.08,0.95,0.75 \
+  --page-from 1 --page-to 200 \
+  --mode balanced \
+  --engine auto \
+  --out-dir ./window_results
+
+# Or call the standalone Rust binary directly:
+epigraphy-rs window-scan \
+  --pages-dir ./woodblock_pages \
+  --query crops/glyph_1.png crops/glyph_2.png \
+  --scales 48x56,64x76,84x100 \
+  --stride 12 \
+  --min-fill 0.08 --max-fill 0.45 \
+  --max-border-ink 0.35 \
+  --nms-iou 0.35 \
+  --max-per-page 3 \
+  --top 50 \
+  --json-out window_results.json
+```
+
+### 14. Offline Rust vs. Python synthetic benchmark (`rust-bench`)
 
 ```bash
 epigraphy-kit rust-bench --n 5000 --compare-python --json-out bench.json
@@ -383,7 +418,8 @@ rust/                                   # High-performance Rust compute engine (
 │   ├── codh.rs                         # Parallel rayon CODH Tensho ZIP scanner, blob/sliver filter, native Rust contact-sheet PNG
 │   ├── ink_trace.rs                    # Native-pixel ink darkness, 5-band contour PNG, Dijkstra maximin continuity, loop & crossbar forensics
 │   ├── segment.rs                      # Run-length grid-line removal, dilation, 8-connected components & batch 4-orient matching
-│   └── main.rs                         # `epigraphy-rs` CLI (match-codh, trace-ink, segment-scan, bench)
+│   ├── window_scan.rs                  # 2D integral-image multi-scale sliding-window matcher, O(1) fill/border gating & IoU NMS
+│   └── main.rs                         # `epigraphy-rs` CLI (match-codh, trace-ink, segment-scan, window-scan, bench)
 └── tests/cli_integration.rs            # End-to-end offline Rust CLI integration tests
 
 src/epigraphy_kit/
@@ -418,10 +454,10 @@ src/epigraphy_kit/
 All tests run 100% offline using purely synthetic generated artifact images, synthetic vermilion red & black seal glyphs inside in-memory ZIP archives, synthetic multi-glyph woodblock pages, synthetic `ids.txt` decompositions, mock HTTP openers, and a dynamically constructed minimal TrueType font via `fontTools`:
 
 ```bash
-# Python test suite (47 tests, 100% offline)
+# Python test suite (49 tests, 100% offline)
 uv run --extra dev pytest -v
 
-# Rust unit & CLI integration test suite (15 tests, 100% offline)
+# Rust unit & CLI integration test suite (18 tests, 100% offline)
 cd rust && cargo test --release
 ```
 

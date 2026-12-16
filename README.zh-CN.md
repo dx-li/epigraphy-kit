@@ -91,7 +91,7 @@ epigraphy-kit rust-bench --n 5000 --compare-python
 
 ## 命令行快速上手
 
-`epigraphy-kit` 提供十三个子命令（`match-codh`、`trace-ink` 与 `segment-scan` 均支持 `--engine auto|rust|python`）：
+`epigraphy-kit` 提供十四个子命令（`match-codh`、`trace-ink`、`segment-scan` 与 `window-scan` 均支持 `--engine auto|rust|python`）：
 
 ### 1. 曲面器物或古籍刻本提墨（`extract`）
 
@@ -306,7 +306,42 @@ epigraphy-rs trace-ink --image crops/glyph_1.png --loop-roi 24,18,36,30 --contin
 epigraphy-rs bench --n 5000
 ```
 
-### 13. 离线 Rust 与 Python 性能基准对比（`rust-bench`）
+### 13. 免连通域多尺度滑窗古籍匹配器（`window-scan`，v0.5.0+）
+
+古文字合体字常包含彼此断开的偏旁部件（如上部冠盖、中部拱框与下部底座），连通域切字（`segment-scan`）在不膨胀时会将其切碎，而过度膨胀又会与邻近双行小楷释文粘连。`window-scan` 基于 **二维积分图（Summed-Area Table）** 在 O(1) 时间内过滤窗口墨迹填充率与四边压线率，多尺度滑窗单趟同时对多个查询字计算 245 维四方向 Sobel HOG + 细化密度并执行单页 IoU NMS 去重（Apple Silicon 实测 24–60 页/秒）：
+
+```bash
+# 多尺度滑窗扫描古籍页面（O(1) 积分图去空白/黑圆 + 边界压线门控 + IoU NMS）
+epigraphy-kit window-scan \
+  --pages-dir ./woodblock_pages \
+  --queries crops/glyph_1.png crops/glyph_2.png \
+  --scales 48x56,64x76,84x100 \
+  --stride 12 \
+  --min-fill 0.08 --max-fill 0.45 \
+  --max-border-ink 0.35 \
+  --nms-iou 0.35 \
+  --max-per-page 3 \
+  --crop-box 0.05,0.08,0.95,0.75 \
+  --page-from 1 --page-to 200 \
+  --mode balanced \
+  --engine auto \
+  --out-dir ./window_results
+
+# 或直接调用独立 Rust 命令行：
+epigraphy-rs window-scan \
+  --pages-dir ./woodblock_pages \
+  --query crops/glyph_1.png crops/glyph_2.png \
+  --scales 48x56,64x76,84x100 \
+  --stride 12 \
+  --min-fill 0.08 --max-fill 0.45 \
+  --max-border-ink 0.35 \
+  --nms-iou 0.35 \
+  --max-per-page 3 \
+  --top 50 \
+  --json-out window_results.json
+```
+
+### 14. 离线 Rust 与 Python 性能基准对比（`rust-bench`）
 
 ```bash
 epigraphy-kit rust-bench --n 5000 --compare-python --json-out bench.json
@@ -381,7 +416,8 @@ rust/                                   # 高性能 Rust 计算引擎（`epigrap
 │   ├── codh.rs                         # rayon 多核并行 CODH 篆书 ZIP 扫描器、墨团/细条过滤、纯 Rust 联系表 PNG 渲染
 │   ├── ink_trace.rs                    # 原生像素墨色暗度图、五段伪彩等高线 PNG、Dijkstra 最大瓶颈路径、闭环与横画检测
 │   ├── segment.rs                      # 游程去界栏线、形态学膨胀、8 连通域提取与批量四方向并行匹配
-│   └── main.rs                         # `epigraphy-rs` 命令行入口（match-codh、trace-ink、segment-scan、bench）
+│   ├── window_scan.rs                  # 二维积分图多尺度滑窗匹配器、O(1) 填充率与四边压线过滤及 IoU NMS
+│   └── main.rs                         # `epigraphy-rs` 命令行入口（match-codh、trace-ink、segment-scan、window-scan、bench）
 └── tests/cli_integration.rs            # 100% 离线 Rust 命令行端到端集成测试
 
 src/epigraphy_kit/
@@ -416,10 +452,10 @@ src/epigraphy_kit/
 全部单元测试均使用代码动态合成的曲面光照样本、内存 ZIP 封装的朱红/黑墨篆书样本、模拟多字共现古籍页、合成 `ids.txt` 结构表、离线 HTTP 桩函数及内存合成的最小 TrueType 字体，**100% 离线运行，不依赖任何私有图像或外部网络**：
 
 ```bash
-# Python 单元测试（47 项测试，100% 离线）
+# Python 单元测试（49 项测试，100% 离线）
 uv run --extra dev pytest -v
 
-# Rust 单元测试与命令行集成测试（15 项测试，100% 离线）
+# Rust 单元测试与命令行集成测试（18 项测试，100% 离线）
 cd rust && cargo test --release
 ```
 

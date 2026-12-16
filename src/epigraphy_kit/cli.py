@@ -55,6 +55,7 @@ from epigraphy_kit.rust_bridge import (
     run_rust_match_codh,
     run_rust_segment_scan,
     run_rust_trace_ink,
+    run_rust_window_scan,
 )
 from epigraphy_kit.sheets import (
     build_calibration_sheet,
@@ -1199,6 +1200,264 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_scales_str(spec: str) -> list[tuple[int, int]]:
+    scales: list[tuple[int, int]] = []
+    for tok in spec.replace(" ", ",").split(","):
+        tok = tok.strip().lower()
+        if not tok:
+            continue
+        if "x" not in tok:
+            raise ValueError(f"Invalid scale {tok!r}; expected WxH (e.g. 56x64).")
+        ws, hs = tok.split("x", 1)
+        w, h = int(ws), int(hs)
+        if w < 12 or h < 12:
+            raise ValueError(f"Scale {tok!r} too small (minimum 12x12).")
+        scales.append((w, h))
+    if not scales:
+        raise ValueError("Provide at least one WxH scale in --scales.")
+    return scales
+
+
+def _bbox_iou_xywh(a: dict[str, object], b: dict[str, object]) -> float:
+    ax, ay, aw, ah = int(a["x"]), int(a["y"]), int(a["w"]), int(a["h"])  # type: ignore[arg-type]
+    bx, by, bw, bh = int(b["x"]), int(b["y"]), int(b["w"]), int(b["h"])  # type: ignore[arg-type]
+    x0 = max(ax, bx)
+    y0 = max(ay, by)
+    x1 = min(ax + aw, bx + bw)
+    y1 = min(ay + ah, by + bh)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    inter = float((x1 - x0) * (y1 - y0))
+    union = float(aw * ah + bw * bh) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _cmd_window_scan(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir) if args.out_dir else None
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    json_path = Path(args.json_out) if args.json_out else ((out_dir or Path(".")) / "window_scan.json")
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+
+    engine = _resolve_engine(args.engine)
+    parsed_crop = _parse_crop_box_str(args.crop_box)
+    scales = _parse_scales_str(args.scales)
+    strip_lines = not args.no_strip_lines
+
+    if engine == "rust":
+        report = run_rust_window_scan(
+            args.pages_dir,
+            args.queries,
+            scales=scales,
+            stride=args.stride,
+            min_fill=args.min_fill,
+            max_fill=args.max_fill,
+            max_border_ink=args.max_border_ink,
+            strip_lines=strip_lines,
+            nms_iou=args.nms_iou,
+            max_per_page=args.max_per_page,
+            crop_box=parsed_crop,
+            page_from=args.page_from,
+            page_to=args.page_to,
+            polarity=args.polarity,
+            mode=args.mode,
+            color_query=args.color_query,
+            top_k=args.top_k,
+            threads=args.threads,
+            json_out=json_path,
+        )
+        print(
+            f"Window-scanned {report['pages_scanned']}/{report.get('pages_total_found', report['pages_scanned'])} page(s) "
+            f"({report['windows_evaluated']} eval / {report['windows_scored']} scored) in {report['elapsed_ms']:.1f}ms "
+            f"[rust, polarity={report.get('polarity', args.polarity)}]"
+        )
+        for qr in report.get("results", []):
+            print(f"=== {qr['query_name']} (top {min(10, len(qr['hits']))}) ===")
+            for rank, h in enumerate(qr["hits"][:10], 1):
+                print(
+                    f"  #{rank:2d} {h['page']} score={h['score']:.4f} "
+                    f"box=({h['x']},{h['y']},{h['w']}x{h['h']}) scale={h['scale_w']}x{h['scale_h']} fill={h['fill_ratio']:.2f}"
+                )
+        print(f"Saved window-scan JSON -> {json_path}")
+        return 0
+
+    # Pure-Python fallback via 2D NumPy integral image + descriptor scoring + IoU NMS
+    import math
+    import time
+    from scipy import ndimage
+    from epigraphy_kit.features import compute_glyph_descriptor, score_descriptor_batch
+    from epigraphy_kit.preprocess import extract_artifact_mask, load_grayscale
+
+    t0 = time.perf_counter()
+    all_pages = _collect_pages(Path(args.pages_dir))
+    if not all_pages:
+        raise ValueError(f"No page images found in {args.pages_dir}")
+
+    start_1 = max(1, args.page_from or 1)
+    end_1 = args.page_to if args.page_to is not None else len(all_pages)
+    if start_1 > end_1:
+        raise ValueError(f"Invalid page range: --page-from ({start_1}) > --page-to ({end_1})")
+    pages = all_pages[start_1 - 1 : end_1]
+    if not pages:
+        raise ValueError("No pages matched the requested --page-from / --page-to slice.")
+
+    stride = args.stride if args.stride is not None else max(4, min(min(w, h) for w, h in scales) // 4)
+    q_prepared = []
+    for q in args.queries:
+        qpath = Path(q)
+        qmask = binarize_color_glyph(qpath) if args.color_query else extract_artifact_mask(qpath)
+        qnorm, qasp = normalize_square(qmask, size=48)
+        if qnorm is None:
+            raise ValueError(f"Query glyph has too few foreground pixels: {qpath}")
+        q_prepared.append((qpath, qpath.stem, qnorm, qasp))
+
+    merged_hits: list[list[dict[str, object]]] = [[] for _ in q_prepared]
+    total_eval = 0
+    total_scored = 0
+
+    for p in pages:
+        lum = load_grayscale(p)
+        if args.polarity == "light":
+            lum = 255.0 - lum
+        ph, pw = lum.shape
+        off_x, off_y = 0, 0
+        if parsed_crop is not None:
+            cx0 = min(pw - 1, max(0, int(math.floor(parsed_crop[0] * pw))))
+            cy0 = min(ph - 1, max(0, int(math.floor(parsed_crop[1] * ph))))
+            cx1 = min(pw, max(cx0 + 1, int(math.ceil(parsed_crop[2] * pw))))
+            cy1 = min(ph, max(cy0 + 1, int(math.ceil(parsed_crop[3] * ph))))
+            lum = lum[cy0:cy1, cx0:cx1]
+            off_x, off_y = cx0, cy0
+
+        bg = ndimage.gaussian_filter(lum, sigma=16.0)
+        ink = np.clip((bg - lum - 10.0) / 55.0, 0.0, 1.0)
+        mask = ink >= 0.28
+        mh, mw = mask.shape
+
+        # 2D summed-area table
+        sat = np.zeros((mh + 1, mw + 1), dtype=np.int32)
+        sat[1:, 1:] = np.cumsum(np.cumsum(mask.astype(np.int32), axis=0), axis=1)
+
+        win_meta: list[tuple[int, int, int, int, int, int, float, float, float, int]] = []
+        d_fine, d_coarse, d_grad, d_asp = [], [], [], []
+
+        for sw, sh in scales:
+            if sw > mw or sh > mh:
+                continue
+            win_area = float(sw * sh)
+            bw = 2
+            border_area = float(sw * sh - max(0, sw - 2 * bw) * max(0, sh - 2 * bw))
+            min_iw = max(8, sw // 3)
+            min_ih = max(8, sh // 3)
+            for y in range(0, mh - sh + 1, stride):
+                for x in range(0, mw - sw + 1, stride):
+                    total_eval += 1
+                    ink_cnt = int(sat[y + sh, x + sw] - sat[y, x + sw] - sat[y + sh, x] + sat[y, x])
+                    fill = ink_cnt / win_area
+                    if fill < args.min_fill or fill > args.max_fill:
+                        continue
+                    if sw > 2 * bw and sh > 2 * bw and border_area > 0:
+                        inner_cnt = int(
+                            sat[y + sh - bw, x + sw - bw]
+                            - sat[y + bw, x + sw - bw]
+                            - sat[y + sh - bw, x + bw]
+                            + sat[y + bw, x + bw]
+                        )
+                        border_ink = (ink_cnt - inner_cnt) / border_area
+                    else:
+                        border_ink = 0.0
+                    if args.max_border_ink < 0.999 and border_ink > args.max_border_ink:
+                        continue
+                    crop = mask[y : y + sh, x : x + sw]
+                    ys, xs = np.where(crop)
+                    if ys.size < 12:
+                        continue
+                    iy0, iy1 = int(ys.min()), int(ys.max()) + 1
+                    ix0, ix1 = int(xs.min()), int(xs.max()) + 1
+                    iw, ih = ix1 - ix0, iy1 - iy0
+                    if iw < min_iw or ih < min_ih:
+                        continue
+                    norm, asp = normalize_square(crop[iy0:iy1, ix0:ix1], size=48)
+                    if norm is None:
+                        continue
+                    total_scored += 1
+                    desc = compute_glyph_descriptor(norm.astype(np.float32))
+                    d_fine.append(desc.blur_fine)
+                    d_coarse.append(desc.blur_coarse)
+                    d_grad.append(desc.grad_orient)
+                    d_asp.append(asp)
+                    win_meta.append(
+                        (off_x + x + ix0, off_y + y + iy0, iw, ih, sw, sh, asp, fill, border_ink, ink_cnt)
+                    )
+
+        if not win_meta:
+            continue
+        mf = np.vstack(d_fine)
+        mc = np.vstack(d_coarse)
+        mg = np.vstack(d_grad)
+        ma = np.asarray(d_asp, dtype=np.float32)
+
+        for q_idx, (_, _, qnorm, qasp) in enumerate(q_prepared):
+            scores = score_descriptor_batch(mf, mc, mg, ma, qnorm, qasp)
+            raw_hits: list[dict[str, object]] = []
+            for idx, (hx, hy, hw, hh, sw, sh, asp, fill, bink, icnt) in enumerate(win_meta):
+                sc = round(float(scores[idx]), 4)
+                raw_hits.append(
+                    {
+                        "page": p.stem,
+                        "page_path": str(p),
+                        "x": hx,
+                        "y": hy,
+                        "w": hw,
+                        "h": hh,
+                        "scale_w": sw,
+                        "scale_h": sh,
+                        "score": sc,
+                        "full_score": sc,
+                        "top_score": sc,
+                        "bot_score": sc,
+                        "aspect": round(float(asp), 3),
+                        "fill_ratio": round(float(fill), 3),
+                        "border_ink": round(float(bink), 3),
+                        "ink_pixels": icnt,
+                    }
+                )
+            raw_hits.sort(key=lambda h: float(h["score"]), reverse=True)  # type: ignore[arg-type]
+            kept: list[dict[str, object]] = []
+            for cand in raw_hits:
+                if any(_bbox_iou_xywh(k, cand) >= args.nms_iou for k in kept):
+                    continue
+                kept.append(cand)
+                if args.max_per_page > 0 and len(kept) >= args.max_per_page:
+                    break
+            merged_hits[q_idx].extend(kept)
+
+    results = []
+    for (qpath, qname, _, _), hits in zip(q_prepared, merged_hits):
+        hits.sort(key=lambda h: float(h["score"]), reverse=True)  # type: ignore[arg-type]
+        results.append({"query": str(qpath), "query_name": qname, "hits": hits[: args.top_k]})
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    report_py = {
+        "engine": "python",
+        "pages_dir": str(args.pages_dir),
+        "mode": args.mode,
+        "polarity": args.polarity,
+        "scales": [f"{w}x{h}" for w, h in scales],
+        "stride": stride,
+        "pages_total_found": len(all_pages),
+        "pages_scanned": len(pages),
+        "windows_evaluated": total_eval,
+        "windows_scored": total_scored,
+        "elapsed_ms": elapsed_ms,
+        "pages_per_sec": round(len(pages) / max(1e-6, elapsed_ms / 1000.0), 1),
+        "results": results,
+    }
+    json_path.write_text(json.dumps(report_py, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"Window-scanned {len(pages)}/{len(all_pages)} page(s) in {elapsed_ms:.1f}ms [python] -> {json_path}")
+    return 0
+
+
 def _cmd_rust_bench(args: argparse.Namespace) -> int:
     bin_path = find_rust_binary()
     if bin_path is None:
@@ -1765,7 +2024,63 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_seg.set_defaults(func=_cmd_segment_scan)
 
-    # 13. rust-bench
+    # 13. window-scan
+    p_win = sub.add_parser(
+        "window-scan",
+        help="Connectedness-independent multi-scale sliding-window woodblock & rubbing matcher (Rust accelerated).",
+    )
+    p_win.add_argument("--pages-dir", required=True, help="Directory of woodblock or rubbing page images.")
+    p_win.add_argument("--queries", "--query", dest="queries", nargs="+", required=True, help="Query glyph image path(s).")
+    p_win.add_argument("--out-dir", default=None, help="Output directory for window_scan.json.")
+    p_win.add_argument("--json-out", default=None, help="Explicit path to save JSON report (overrides --out-dir/window_scan.json).")
+    p_win.add_argument(
+        "--scales",
+        default="56x64,76x88",
+        help="Comma-separated WxH window scales (e.g. `48x56,64x76,84x100`; default: `56x64,76x88`).",
+    )
+    p_win.add_argument("--stride", type=int, default=None, help="Window stride in pixels (default: adaptive min_dim / 4).")
+    p_win.add_argument("--min-fill", type=float, default=0.08, help="Minimum window ink fill ratio (default: 0.08).")
+    p_win.add_argument("--max-fill", type=float, default=0.45, help="Maximum window ink fill ratio (default: 0.45).")
+    p_win.add_argument(
+        "--max-border-ink",
+        type=float,
+        default=1.0,
+        help="Maximum ink ratio on outer 2px border strips (`1.0` = disabled, e.g. `0.35` prefers centered complete glyphs).",
+    )
+    p_win.add_argument("--no-strip-lines", action="store_true", help="Disable run-length ruling-line removal before scanning.")
+    p_win.add_argument("--nms-iou", type=float, default=0.35, help="Per-page IoU threshold for NMS (default: 0.35).")
+    p_win.add_argument("--max-per-page", type=int, default=3, help="Max hits per page after NMS (0 = unlimited, default: 3).")
+    p_win.add_argument(
+        "--crop-box",
+        default=None,
+        help="Normalized page region `x0,y0,x1,y1` in 0.0..=1.0 to scan.",
+    )
+    p_win.add_argument("--page-from", type=int, default=None, help="1-based start index into sorted pages (inclusive).")
+    p_win.add_argument("--page-to", type=int, default=None, help="1-based end index into sorted pages (inclusive).")
+    p_win.add_argument(
+        "--polarity",
+        choices=("dark", "light"),
+        default="dark",
+        help="Ink polarity: `dark` (woodblocks, default) or `light` (white-on-black rubbings).",
+    )
+    p_win.add_argument(
+        "--mode",
+        choices=("full", "top", "bot", "balanced"),
+        default="balanced",
+        help="Register scoring mode (default: balanced).",
+    )
+    p_win.add_argument("--color-query", action="store_true", help="Use min(R,G,B) binarization for vermilion queries.")
+    p_win.add_argument("--top-k", "--top", dest="top_k", type=int, default=50, help="Top matches per query globally (default: 50).")
+    p_win.add_argument("--threads", type=int, default=0, help="Rayon thread count (0 = all logical cores).")
+    p_win.add_argument(
+        "--engine",
+        choices=("auto", "rust", "python"),
+        default="auto",
+        help="Execution engine (default: auto).",
+    )
+    p_win.set_defaults(func=_cmd_window_scan)
+
+    # 14. rust-bench
     p_bench = sub.add_parser(
         "rust-bench",
         help="Run the offline synthetic glyph benchmark on the compiled epigraphy-rs Rust engine (optionally comparing vs Python).",

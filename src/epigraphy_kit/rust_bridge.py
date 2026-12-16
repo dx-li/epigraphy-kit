@@ -285,6 +285,89 @@ def run_rust_segment_scan(
         return json.loads(out_json.read_text(encoding="utf-8"))
 
 
+def run_rust_window_scan(
+    pages_dir: PathLike[str] | str,
+    query_paths: Sequence[PathLike[str] | str],
+    *,
+    scales: str | Sequence[tuple[int, int]] = "56x64,76x88",
+    stride: int | None = None,
+    min_fill: float = 0.08,
+    max_fill: float = 0.45,
+    max_border_ink: float = 1.0,
+    strip_lines: bool = True,
+    nms_iou: float = 0.35,
+    max_per_page: int = 3,
+    crop_box: Sequence[float] | str | None = None,
+    page_from: int | None = None,
+    page_to: int | None = None,
+    polarity: str = "dark",
+    mode: str = "balanced",
+    color_query: bool = False,
+    top_k: int = 50,
+    threads: int = 0,
+    json_out: PathLike[str] | str | None = None,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Run connectedness-independent multi-scale sliding-window scan via `epigraphy-rs window-scan`."""
+    bin_path = _require_rust_binary(rust_bin)
+    if isinstance(scales, str):
+        scales_spec = scales
+    else:
+        scales_spec = ",".join(f"{int(w)}x{int(h)}" for w, h in scales)
+
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_win_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "window.json")
+        cmd: list[str] = [
+            "window-scan",
+            "--pages-dir",
+            str(pages_dir),
+            "--query",
+            *[str(q) for q in query_paths],
+            "--scales",
+            scales_spec,
+            "--min-fill",
+            str(float(min_fill)),
+            "--max-fill",
+            str(float(max_fill)),
+            "--max-border-ink",
+            str(float(max_border_ink)),
+            "--strip-lines",
+            "true" if strip_lines else "false",
+            "--nms-iou",
+            str(float(nms_iou)),
+            "--max-per-page",
+            str(int(max_per_page)),
+            "--polarity",
+            polarity,
+            "--mode",
+            mode,
+            "--top",
+            str(int(top_k)),
+            "--threads",
+            str(int(threads)),
+            "--json-out",
+            str(out_json),
+        ]
+        if stride is not None:
+            cmd.extend(["--stride", str(int(stride))])
+        if color_query:
+            cmd.append("--color-query")
+        if crop_box is not None:
+            crop_spec = (
+                crop_box
+                if isinstance(crop_box, str)
+                else ",".join(str(float(v)) for v in crop_box)
+            )
+            cmd.extend(["--crop-box", crop_spec])
+        if page_from is not None:
+            cmd.extend(["--page-from", str(int(page_from))])
+        if page_to is not None:
+            cmd.extend(["--page-to", str(int(page_to))])
+
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
 def run_rust_bench(
     n: int = 5000,
     *,

@@ -89,6 +89,7 @@ from epigraphy_kit.rust_bridge import (
     run_rust_match_codh,
     run_rust_segment_scan,
     run_rust_trace_ink,
+    run_rust_window_scan,
 )
 from epigraphy_kit.sheets import (
     build_calibration_sheet,
@@ -141,7 +142,7 @@ from epigraphy_kit.woodblock_scan import (
     scan_woodblock_pages,
 )
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
@@ -248,6 +249,7 @@ __all__ = [
     "run_rust_match_codh",
     "run_rust_segment_scan",
     "run_rust_trace_ink",
+    "run_rust_window_scan",
     "scan_single_page",
     "scan_woodblock_cooccurrence",
     "scan_woodblock_pages",

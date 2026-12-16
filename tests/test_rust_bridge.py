@@ -443,3 +443,142 @@ def test_segment_scan_v041_filters_rust_engine(tmp_path: Path) -> None:
     assert rdata["polarity"] == "light"
     assert rdata["results"][0]["hits"][0]["score"] > 0.75
 
+
+def _stamp_detached_3part(arr: np.ndarray, ox: int, oy: int, fg: int) -> None:
+    # 44x56 glyph with 8px vertical gaps between roof, arch, and base
+    arr[oy : oy + 5, ox + 4 : ox + 40] = fg
+    arr[oy : oy + 9, ox + 20 : ox + 24] = fg
+    arr[oy + 17 : oy + 21, ox + 6 : ox + 38] = fg
+    arr[oy + 21 : oy + 35, ox + 6 : ox + 10] = fg
+    arr[oy + 21 : oy + 35, ox + 34 : ox + 38] = fg
+    arr[oy + 43 : oy + 47, ox + 10 : ox + 34] = fg
+    arr[oy + 52 : oy + 56, ox + 10 : ox + 34] = fg
+    arr[oy + 47 : oy + 52, ox + 10 : ox + 14] = fg
+    arr[oy + 47 : oy + 52, ox + 30 : ox + 34] = fg
+
+
+def _build_window_scan_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
+    pages_dir = tmp_path / "win_pages"
+    pages_dir.mkdir()
+
+    p1 = np.full((280, 280), 236, dtype=np.uint8)
+    _stamp_detached_3part(p1, 60, 48, 20)
+    _stamp_arch(p1, 180, 52, 20)
+    Image.fromarray(p1, mode="L").save(pages_dir / "p-001.png")
+
+    p2 = np.full((280, 280), 236, dtype=np.uint8)
+    _stamp_detached_3part(p2, 90, 60, 20)
+    Image.fromarray(p2, mode="L").save(pages_dir / "p-002.png")
+
+    q1 = np.full((80, 80), 240, dtype=np.uint8)
+    _stamp_detached_3part(q1, 18, 12, 20)
+    q1_path = tmp_path / "detached_q.png"
+    Image.fromarray(q1, mode="L").save(q1_path)
+
+    q2 = np.full((64, 64), 240, dtype=np.uint8)
+    _stamp_arch(q2, 16, 14, 20)
+    q2_path = tmp_path / "arch_q.png"
+    Image.fromarray(q2, mode="L").save(q2_path)
+
+    return pages_dir, q1_path, q2_path
+
+
+def test_window_scan_v050_python_engine(tmp_path: Path) -> None:
+    pages_dir, q1_path, q2_path = _build_window_scan_fixtures(tmp_path)
+    out_dir = tmp_path / "win_py"
+    rc = main(
+        [
+            "window-scan",
+            "--pages-dir",
+            str(pages_dir),
+            "--queries",
+            str(q1_path),
+            str(q2_path),
+            "--out-dir",
+            str(out_dir),
+            "--scales",
+            "56x68,68x80",
+            "--stride",
+            "12",
+            "--min-fill",
+            "0.08",
+            "--max-fill",
+            "0.45",
+            "--nms-iou",
+            "0.35",
+            "--max-per-page",
+            "2",
+            "--crop-box",
+            "0.0,0.0,1.0,0.75",
+            "--page-from",
+            "1",
+            "--page-to",
+            "1",
+            "--engine",
+            "python",
+        ]
+    )
+    assert rc == 0
+    data = json.loads((out_dir / "window_scan.json").read_text(encoding="utf-8"))
+    assert data["engine"] == "python"
+    assert data["pages_total_found"] == 2
+    assert data["pages_scanned"] == 1
+    assert len(data["results"]) == 2
+    top_hit = data["results"][0]["hits"][0]
+    assert top_hit["page"] == "p-001"
+    assert top_hit["h"] >= 48
+
+
+@pytest.mark.skipif(not rust_bridge.has_rust_engine(), reason="epigraphy-rs release binary not built")
+def test_window_scan_v050_rust_engine(tmp_path: Path) -> None:
+    pages_dir, q1_path, q2_path = _build_window_scan_fixtures(tmp_path)
+    out_dir = tmp_path / "win_rs"
+    rc = main(
+        [
+            "window-scan",
+            "--pages-dir",
+            str(pages_dir),
+            "--queries",
+            str(q1_path),
+            str(q2_path),
+            "--out-dir",
+            str(out_dir),
+            "--scales",
+            "56x68,68x80",
+            "--stride",
+            "8",
+            "--min-fill",
+            "0.08",
+            "--max-fill",
+            "0.45",
+            "--max-border-ink",
+            "0.35",
+            "--nms-iou",
+            "0.35",
+            "--max-per-page",
+            "2",
+            "--crop-box",
+            "0.0,0.0,1.0,0.75",
+            "--page-from",
+            "1",
+            "--page-to",
+            "1",
+            "--engine",
+            "rust",
+        ]
+    )
+    assert rc == 0
+    data = json.loads((out_dir / "window_scan.json").read_text(encoding="utf-8"))
+    assert data["engine"] == "rust"
+    assert data["pages_total_found"] == 2
+    assert data["pages_scanned"] == 1
+    assert len(data["results"]) == 2
+    top1 = data["results"][0]["hits"][0]
+    assert top1["page"] == "p-001"
+    assert top1["h"] >= 48
+    assert top1["score"] > 0.78
+    # Query 2 localized simultaneously in same pass
+    top2 = data["results"][1]["hits"][0]
+    assert abs(top2["x"] - 180) <= 16
+    assert top2["score"] > 0.75
+

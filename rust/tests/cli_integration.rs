@@ -392,6 +392,124 @@ fn test_cli_segment_scan_v041_filters_and_light_polarity() {
 }
 
 #[test]
+fn test_cli_window_scan_end_to_end() {
+    let dir = tempdir().unwrap();
+    let pages_dir = dir.path().join("pages");
+    std::fs::create_dir_all(&pages_dir).unwrap();
+
+    // Draw a 3-part detached archaic glyph (44x56 with 8px vertical gaps)
+    let stamp_detached = |img: &mut GrayImage, ox: u32, oy: u32, fg: u8| {
+        for y in 0..5 {
+            for x in 4..40 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 0..9 {
+            for x in 20..24 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 17..21 {
+            for x in 6..38 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 21..35 {
+            for x in 6..10 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+            for x in 34..38 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 43..47 {
+            for x in 10..34 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 52..56 {
+            for x in 10..34 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 47..52 {
+            for x in 10..14 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+            for x in 30..34 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+    };
+
+    let mut p1 = GrayImage::from_pixel(280, 280, Luma([236]));
+    stamp_detached(&mut p1, 60, 48, 20);
+    p1.save(pages_dir.join("p-001.png")).unwrap();
+
+    let mut p2 = GrayImage::from_pixel(280, 280, Luma([236]));
+    stamp_detached(&mut p2, 100, 70, 20);
+    p2.save(pages_dir.join("p-002.png")).unwrap();
+
+    let mut q1 = GrayImage::from_pixel(80, 80, Luma([240]));
+    stamp_detached(&mut q1, 18, 12, 20);
+    let q1_path = dir.path().join("detached_q.png");
+    q1.save(&q1_path).unwrap();
+
+    let q2_path = dir.path().join("arch_q.png");
+    std::fs::write(&q2_path, make_glyph_png(true, false)).unwrap();
+
+    let json_out = dir.path().join("win.json");
+    let out = Command::new(epigraphy_bin())
+        .args([
+            "window-scan",
+            "--pages-dir",
+            pages_dir.to_str().unwrap(),
+            "--query",
+            q1_path.to_str().unwrap(),
+            q2_path.to_str().unwrap(),
+            "--scales",
+            "56x68,68x80",
+            "--stride",
+            "8",
+            "--min-fill",
+            "0.08",
+            "--max-fill",
+            "0.45",
+            "--max-border-ink",
+            "0.35",
+            "--nms-iou",
+            "0.35",
+            "--max-per-page",
+            "2",
+            "--crop-box",
+            "0.0,0.0,1.0,0.75",
+            "--page-from",
+            "1",
+            "--page-to",
+            "1",
+            "--json-out",
+            json_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let data: Value = serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(data["engine"], "rust");
+    assert_eq!(data["pages_total_found"], 2);
+    assert_eq!(data["pages_scanned"], 1);
+    assert_eq!(data["results"].as_array().unwrap().len(), 2);
+    let top_hit = &data["results"][0]["hits"][0];
+    assert_eq!(top_hit["page"], "p-001");
+    assert!(top_hit["h"].as_u64().unwrap() >= 48);
+    assert!(top_hit["score"].as_f64().unwrap() > 0.78);
+}
+
+#[test]
 fn test_cli_bench_end_to_end() {
     let dir = tempdir().unwrap();
     let json_out = dir.path().join("bench.json");
