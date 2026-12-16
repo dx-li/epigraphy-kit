@@ -271,20 +271,38 @@ epigraphy-kit fetch-wiki-page \
 
 ### 12. 古籍刻本连通域切字与批量四方向匹配（`segment-scan`）
 
+真实古籍篆韵字典（《订正六书通》《金文编》《广金石韵府》《钟鼎字源》《汗简》《历代钟鼎彝器款识》等）页面常混排大号古文字头、小号楷书释文与黑底白字圆圈字头。自 **v0.4.1** 起，`segment-scan`（Rust 与 Python 双引擎）新增尺寸上下限、墨迹填充率过滤（如 `--max-fill 0.48` 剔除实心黑圆字头）、宽高比门控、归一化裁切区域（`--crop-box` 仅扫上部篆文/金文区）、按排序页码切片（`--page-from`/`--page-to`）、单页命中上限（`--max-per-page`）及黑底白字拓片极性（`--polarity light`）：
+
 ```bash
-# 游程去界栏线 + 形态学膨胀合拢离析偏旁 + 245 维四方向 Sobel HOG 并行匹配（Rust 加速）
+# 仅扫描页面上部古文字区，剔除小号楷书释文与实心黑圆字头
 epigraphy-kit segment-scan \
   --pages-dir ./woodblock_pages \
   --queries crops/glyph_1.png crops/glyph_2.png \
   --mode balanced \
+  --min-width 36 --max-width 180 \
+  --min-height 36 --max-height 180 \
+  --min-fill 0.08 --max-fill 0.48 \
+  --min-aspect 0.4 --max-aspect 2.2 \
+  --crop-box 0.05,0.08,0.95,0.65 \
+  --page-from 1 --page-to 165 \
+  --max-per-page 3 \
   --top-k 50 \
   --engine auto \
   --out-dir ./segment_results
 
-# 或直接运行独立 Rust 命令行执行 CODH 扫描、墨色取证与刻本切字匹配：
+# 扫描黑底白字青铜器/碑刻拓片（`--polarity light`）
+epigraphy-rs segment-scan \
+  --pages-dir ./bronze_rubbings \
+  --query crops/glyph_1.png \
+  --polarity light \
+  --max-fill 0.50 \
+  --max-per-page 3 \
+  --top 50 \
+  --json-out rubbings.json
+
+# 独立 Rust 命令行执行 CODH 扫描、墨色取证与离线基准：
 epigraphy-rs match-codh --query crops/glyph_1.png --zips ./codh/TE*.zip --mode balanced --top 50 --json-out codh.json --sheet-out codh.png
 epigraphy-rs trace-ink --image crops/glyph_1.png --loop-roi 24,18,36,30 --continuity 20,22,48,22 --stem-roi 16,8,64,76 --json-out trace.json --contour-out contours.png
-epigraphy-rs segment-scan --pages-dir ./woodblock_pages --query crops/glyph_1.png --top 50 --json-out seg.json
 epigraphy-rs bench --n 5000
 ```
 
@@ -398,10 +416,10 @@ src/epigraphy_kit/
 全部单元测试均使用代码动态合成的曲面光照样本、内存 ZIP 封装的朱红/黑墨篆书样本、模拟多字共现古籍页、合成 `ids.txt` 结构表、离线 HTTP 桩函数及内存合成的最小 TrueType 字体，**100% 离线运行，不依赖任何私有图像或外部网络**：
 
 ```bash
-# Python 单元测试（45 项测试，100% 离线）
+# Python 单元测试（47 项测试，100% 离线）
 uv run --extra dev pytest -v
 
-# Rust 单元测试与命令行集成测试（13 项测试，100% 离线）
+# Rust 单元测试与命令行集成测试（15 项测试，100% 离线）
 cd rust && cargo test --release
 ```
 

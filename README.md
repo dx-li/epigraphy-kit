@@ -273,20 +273,38 @@ epigraphy-kit fetch-wiki-page \
 
 ### 12. Fast connected-component woodblock segmentation & batch matching (`segment-scan`)
 
+On real historical woodblock dictionaries (*Liushu Tong*, *Jinwen Bian*, *Guang Jinshi Yunfu*, *Zhongding Ziyuan*, *Han Jian*) and bronze rubbings, pages mix large archaic headforms with smaller regular-script (*kaishu*) commentary and solid inverted-circle headwords. As of **v0.4.1**, `segment-scan` supports bounding-box size, ink-fill, aspect-ratio, normalized page-region (`--crop-box`), 1-based page-slice (`--page-from`/`--page-to`), per-page hit cap (`--max-per-page`), and `--polarity dark|light` filters (both in `epigraphy-rs` and `epigraphy-kit`):
+
 ```bash
-# Grid-line removal + morphological dilation + parallel 245-d Sobel HOG matching (Rust accelerated)
+# Scan upper archaic-glyph register only, rejecting small kaishu commentary & solid black headword circles
 epigraphy-kit segment-scan \
   --pages-dir ./woodblock_pages \
   --queries crops/glyph_1.png crops/glyph_2.png \
   --mode balanced \
+  --min-width 36 --max-width 180 \
+  --min-height 36 --max-height 180 \
+  --min-fill 0.08 --max-fill 0.48 \
+  --min-aspect 0.4 --max-aspect 2.2 \
+  --crop-box 0.05,0.08,0.95,0.65 \
+  --page-from 1 --page-to 165 \
+  --max-per-page 3 \
   --top-k 50 \
   --engine auto \
   --out-dir ./segment_results
 
-# Or run the standalone Rust binary directly for CODH, ink tracing, or woodblock segmentation:
+# Scan white-on-black bronze/stone rubbings (`--polarity light`)
+epigraphy-rs segment-scan \
+  --pages-dir ./bronze_rubbings \
+  --query crops/glyph_1.png \
+  --polarity light \
+  --max-fill 0.50 \
+  --max-per-page 3 \
+  --top 50 \
+  --json-out rubbings.json
+
+# Standalone Rust binary examples for CODH, ink tracing, and offline benchmark:
 epigraphy-rs match-codh --query crops/glyph_1.png --zips ./codh/TE*.zip --mode balanced --top 50 --json-out codh.json --sheet-out codh.png
 epigraphy-rs trace-ink --image crops/glyph_1.png --loop-roi 24,18,36,30 --continuity 20,22,48,22 --stem-roi 16,8,64,76 --json-out trace.json --contour-out contours.png
-epigraphy-rs segment-scan --pages-dir ./woodblock_pages --query crops/glyph_1.png --top 50 --json-out seg.json
 epigraphy-rs bench --n 5000
 ```
 
@@ -400,10 +418,10 @@ src/epigraphy_kit/
 All tests run 100% offline using purely synthetic generated artifact images, synthetic vermilion red & black seal glyphs inside in-memory ZIP archives, synthetic multi-glyph woodblock pages, synthetic `ids.txt` decompositions, mock HTTP openers, and a dynamically constructed minimal TrueType font via `fontTools`:
 
 ```bash
-# Python test suite (45 tests, 100% offline)
+# Python test suite (47 tests, 100% offline)
 uv run --extra dev pytest -v
 
-# Rust unit & CLI integration test suite (13 tests, 100% offline)
+# Rust unit & CLI integration test suite (15 tests, 100% offline)
 cd rust && cargo test --release
 ```
 

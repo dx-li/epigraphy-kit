@@ -1,6 +1,6 @@
 //! Fast connected-component woodblock page glyph segmenter with run-length grid-line
-//! removal, morphological dilation, component extraction, and parallel `rayon`
-//! 4-orientation descriptor matching against query glyphs.
+//! removal, morphological dilation, box-size/fill/region/polarity filters, component
+//! extraction, and parallel `rayon` 4-orientation descriptor matching against query glyphs.
 
 use crate::codh::extract_query_mask_from_path;
 use crate::descriptor::{
@@ -9,7 +9,7 @@ use crate::descriptor::{
 };
 use crate::preprocess::{
     dilate_binary_box, extract_grayscale, extract_woodblock_page_ink, load_image_path, BBox,
-    BinarizeConfig, BinaryMask,
+    BinarizeConfig, BinaryMask, GrayImageF32,
 };
 use anyhow::{anyhow, Result};
 use rayon::prelude::*;
@@ -21,6 +21,67 @@ use std::time::Instant;
 use walkdir::WalkDir;
 
 const PAGE_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"];
+
+/// Ink polarity for woodblock scans (`Dark`: black ink on light paper) vs rubbings (`Light`: white ink on dark ground).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InkPolarity {
+    Dark,
+    Light,
+}
+
+impl InkPolarity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InkPolarity::Dark => "dark",
+            InkPolarity::Light => "light",
+        }
+    }
+}
+
+/// Normalized `[x0, y0, x1, y1]` page crop region with each coordinate in `0.0..=1.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedCropBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl NormalizedCropBox {
+    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Self> {
+        if !(0.0..=1.0).contains(&x0)
+            || !(0.0..=1.0).contains(&y0)
+            || !(0.0..=1.0).contains(&x1)
+            || !(0.0..=1.0).contains(&y1)
+        {
+            return Err(anyhow!(
+                "crop-box values must lie in [0.0, 1.0], got ({x0}, {y0}, {x1}, {y1})"
+            ));
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return Err(anyhow!(
+                "crop-box requires x0 < x1 and y0 < y1, got ({x0}, {y0}, {x1}, {y1})"
+            ));
+        }
+        Ok(Self { x0, y0, x1, y1 })
+    }
+
+    pub fn to_pixel_bbox(&self, width: usize, height: usize) -> BBox {
+        let px0 = ((self.x0 * width as f32).floor() as usize).min(width.saturating_sub(1));
+        let py0 = ((self.y0 * height as f32).floor() as usize).min(height.saturating_sub(1));
+        let px1 = ((self.x1 * width as f32).ceil() as usize)
+            .clamp(px0 + 1, width);
+        let py1 = ((self.y1 * height as f32).ceil() as usize)
+            .clamp(py0 + 1, height);
+        BBox {
+            x0: px0,
+            y0: py0,
+            x1: px1,
+            y1: py1,
+        }
+    }
+}
 
 /// Configuration for woodblock page segmentation and component matching.
 #[derive(Clone, Debug)]
@@ -35,12 +96,20 @@ pub struct SegmentScanConfig {
     pub min_hline_px: usize,
     pub min_vline_px: usize,
     pub dilate_radius: usize,
-    pub min_comp_dim: usize,
-    pub max_comp_dim: usize,
+    pub min_width: usize,
+    pub max_width: usize,
+    pub min_height: usize,
+    pub max_height: usize,
     pub min_ink_pixels: usize,
+    pub min_fill_ratio: f32,
     pub max_fill_ratio: f32,
     pub min_aspect: f32,
     pub max_aspect: f32,
+    pub crop_box: Option<NormalizedCropBox>,
+    pub page_from: Option<usize>,
+    pub page_to: Option<usize>,
+    pub max_per_page: usize,
+    pub polarity: InkPolarity,
     pub mode: MatchMode,
     pub top_k: usize,
     pub color_query: bool,
@@ -61,12 +130,20 @@ impl Default for SegmentScanConfig {
             min_hline_px: 60,
             min_vline_px: 70,
             dilate_radius: 2,
-            min_comp_dim: 14,
-            max_comp_dim: 220,
+            min_width: 14,
+            max_width: 220,
+            min_height: 14,
+            max_height: 220,
             min_ink_pixels: 24,
+            min_fill_ratio: 0.0,
             max_fill_ratio: 0.65,
             min_aspect: 0.25,
             max_aspect: 4.0,
+            crop_box: None,
+            page_from: None,
+            page_to: None,
+            max_per_page: 0,
+            polarity: InkPolarity::Dark,
             mode: MatchMode::Balanced,
             top_k: 50,
             color_query: false,
@@ -76,11 +153,12 @@ impl Default for SegmentScanConfig {
     }
 }
 
-/// A segmented candidate glyph region on a woodblock page.
+/// A segmented candidate glyph region on a woodblock page (bbox in original full-page coordinates).
 #[derive(Clone, Debug)]
 pub struct SegmentedComponent {
     pub bbox: BBox,
     pub ink_pixels: usize,
+    pub fill_ratio: f32,
     pub mask: BinaryMask,
 }
 
@@ -98,6 +176,7 @@ pub struct SegmentHit {
     pub top_score: f32,
     pub bot_score: f32,
     pub aspect: f32,
+    pub fill_ratio: f32,
     pub ink_pixels: usize,
 }
 
@@ -115,6 +194,8 @@ pub struct SegmentScanReport {
     pub engine: String,
     pub pages_dir: String,
     pub mode: String,
+    pub polarity: String,
+    pub pages_total_found: usize,
     pub pages_scanned: usize,
     pub components_extracted: usize,
     pub elapsed_ms: f64,
@@ -194,22 +275,50 @@ pub fn remove_grid_lines(
     }
 }
 
-/// Segment candidate glyph components from a single woodblock page image.
+fn crop_gray_f32(img: &GrayImageF32, bbox: BBox) -> GrayImageF32 {
+    let w = bbox.width();
+    let h = bbox.height();
+    let mut data = Vec::with_capacity(w * h);
+    for y in bbox.y0..bbox.y1 {
+        let start = y * img.width + bbox.x0;
+        data.extend_from_slice(&img.data[start..start + w]);
+    }
+    GrayImageF32::from_vec(w, h, data)
+}
+
+/// Segment candidate glyph components from a single woodblock or rubbing page image.
 pub fn segment_page_components(
     page_path: &Path,
     cfg: &SegmentScanConfig,
 ) -> Result<Vec<SegmentedComponent>> {
     let img = load_image_path(page_path)?;
-    let lum = extract_grayscale(&img);
+    let mut lum = extract_grayscale(&img);
+
+    // Invert grayscale for white-on-black bronze/stone rubbings (`--polarity light`)
+    if cfg.polarity == InkPolarity::Light {
+        for v in &mut lum.data {
+            *v = 255.0 - *v;
+        }
+    }
+
+    // Optional normalized page crop region (remember offset so output bboxes stay in full-page coords)
+    let (offset_x, offset_y, margin) = if let Some(cbox) = cfg.crop_box {
+        let px_box = cbox.to_pixel_bbox(lum.width, lum.height);
+        lum = crop_gray_f32(&lum, px_box);
+        (px_box.x0, px_box.y0, 0usize)
+    } else {
+        (0usize, 0usize, cfg.margin_px)
+    };
+
     let ink = extract_woodblock_page_ink(
         &lum,
         cfg.bg_sigma,
         cfg.noise_floor,
         cfg.contrast_scale,
-        cfg.margin_px,
-        cfg.margin_px,
-        cfg.margin_px,
-        cfg.margin_px,
+        margin,
+        margin,
+        margin,
+        margin,
     );
 
     let w = ink.width;
@@ -225,10 +334,10 @@ pub fn segment_page_components(
 
     let min_hline = cfg
         .min_hline_px
-        .min(((w as f32 * cfg.min_hline_frac) as usize).max(24));
+        .max((w as f32 * cfg.min_hline_frac) as usize);
     let min_vline = cfg
         .min_vline_px
-        .min(((h as f32 * cfg.min_vline_frac) as usize).max(24));
+        .max((h as f32 * cfg.min_vline_frac) as usize);
     let clean = remove_grid_lines(&raw_bin, min_hline, min_vline);
 
     // Dilate to bridge split radicals into unified glyph bounding boxes
@@ -288,18 +397,18 @@ pub fn segment_page_components(
                 }
             }
 
-            let bbox = BBox {
+            let local_bbox = BBox {
                 x0: min_x,
                 y0: min_y,
                 x1: max_x + 1,
                 y1: max_y + 1,
             };
-            let bw = bbox.width();
-            let bh = bbox.height();
-            if bw < cfg.min_comp_dim
-                || bh < cfg.min_comp_dim
-                || bw > cfg.max_comp_dim
-                || bh > cfg.max_comp_dim
+            let bw = local_bbox.width();
+            let bh = local_bbox.height();
+            if bw < cfg.min_width
+                || bw > cfg.max_width
+                || bh < cfg.min_height
+                || bh > cfg.max_height
             {
                 continue;
             }
@@ -308,20 +417,28 @@ pub fn segment_page_components(
                 continue;
             }
 
-            // Extract sharp, un-dilated ink crop inside bbox
-            let crop = clean.crop(bbox);
+            // Extract sharp, un-dilated ink crop inside local_bbox
+            let crop = clean.crop(local_bbox);
             let ink_pixels = crop.count_ones();
             if ink_pixels < cfg.min_ink_pixels {
                 continue;
             }
             let fill = ink_pixels as f32 / (bw * bh) as f32;
-            if fill > cfg.max_fill_ratio {
+            if fill < cfg.min_fill_ratio || fill > cfg.max_fill_ratio {
                 continue;
             }
 
+            let full_bbox = BBox {
+                x0: local_bbox.x0 + offset_x,
+                y0: local_bbox.y0 + offset_y,
+                x1: local_bbox.x1 + offset_x,
+                y1: local_bbox.y1 + offset_y,
+            };
+
             components.push(SegmentedComponent {
-                bbox,
+                bbox: full_bbox,
                 ink_pixels,
+                fill_ratio: fill,
                 mask: crop,
             });
         }
@@ -355,6 +472,27 @@ pub fn collect_page_images(pages_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Apply optional 1-based inclusive `[page_from, page_to]` slice to sorted pages.
+pub fn slice_pages_1based(
+    pages: &[PathBuf],
+    page_from: Option<usize>,
+    page_to: Option<usize>,
+) -> Result<Vec<PathBuf>> {
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let start_1 = page_from.unwrap_or(1).max(1);
+    let end_1 = page_to.unwrap_or(pages.len());
+    if start_1 > end_1 {
+        return Err(anyhow!(
+            "invalid page range: --page-from ({start_1}) > --page-to ({end_1})"
+        ));
+    }
+    let start_idx = (start_1 - 1).min(pages.len());
+    let end_idx = end_1.min(pages.len());
+    Ok(pages[start_idx..end_idx].to_vec())
+}
+
 /// Scan a directory of woodblock pages in parallel, extracting candidate components and matching
 /// them against one or more query glyphs via 4-orientation descriptors.
 pub fn scan_woodblock_segments(
@@ -367,11 +505,22 @@ pub fn scan_woodblock_segments(
         return Err(anyhow!("provide at least one --query glyph image"));
     }
 
-    let pages = collect_page_images(pages_dir)?;
-    if pages.is_empty() {
+    let all_pages = collect_page_images(pages_dir)?;
+    let pages_total_found = all_pages.len();
+    if pages_total_found == 0 {
         return Err(anyhow!(
             "no page images found in directory: {}",
             pages_dir.display()
+        ));
+    }
+
+    let pages = slice_pages_1based(&all_pages, cfg.page_from, cfg.page_to)?;
+    if pages.is_empty() {
+        return Err(anyhow!(
+            "no pages remained after applying --page-from/{:?} --page-to/{:?} to {} found pages",
+            cfg.page_from,
+            cfg.page_to,
+            pages_total_found
         ));
     }
 
@@ -434,6 +583,7 @@ pub fn scan_woodblock_segments(
                         top_score: (bd.top_score * 10000.0).round() / 10000.0,
                         bot_score: (bd.bot_score * 10000.0).round() / 10000.0,
                         aspect: (desc.aspect * 1000.0).round() / 1000.0,
+                        fill_ratio: (comp.fill_ratio * 1000.0).round() / 1000.0,
                         ink_pixels: comp.ink_pixels,
                     });
                 }
@@ -452,11 +602,29 @@ pub fn scan_woodblock_segments(
     let mut results = Vec::with_capacity(queries.len());
     for ((qp, qname, _), mut hits) in queries.into_iter().zip(merged.into_iter()) {
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-        hits.truncate(cfg.top_k);
+        let final_hits = if cfg.max_per_page > 0 {
+            let mut kept = Vec::with_capacity(cfg.top_k.min(hits.len()));
+            let mut per_page: HashMap<String, usize> = HashMap::new();
+            for h in hits {
+                let cnt = per_page.entry(h.page_path.clone()).or_insert(0);
+                if *cnt >= cfg.max_per_page {
+                    continue;
+                }
+                *cnt += 1;
+                kept.push(h);
+                if kept.len() >= cfg.top_k {
+                    break;
+                }
+            }
+            kept
+        } else {
+            hits.truncate(cfg.top_k);
+            hits
+        };
         results.push(QuerySegmentResults {
             query: qp.to_string_lossy().to_string(),
             query_name: qname,
-            hits,
+            hits: final_hits,
         });
     }
 
@@ -473,6 +641,8 @@ pub fn scan_woodblock_segments(
         engine: "rust".to_string(),
         pages_dir: pages_dir.to_string_lossy().to_string(),
         mode: cfg.mode.as_str().to_string(),
+        polarity: cfg.polarity.as_str().to_string(),
+        pages_total_found,
         pages_scanned,
         components_extracted,
         elapsed_ms: (elapsed_secs * 1000.0 * 100.0).round() / 100.0,
@@ -487,34 +657,55 @@ mod tests {
     use image::{GrayImage, Luma};
     use tempfile::tempdir;
 
-    fn draw_arch(img: &mut GrayImage, ox: u32, oy: u32) {
-        // 32x36 arch glyph
+    fn draw_arch(img: &mut GrayImage, ox: u32, oy: u32, fg: u8) {
         for y in 0..4 {
             for x in 0..32 {
-                img.put_pixel(ox + x, oy + y, Luma([20]));
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
             }
         }
         for y in 4..36 {
             for x in 0..4 {
-                img.put_pixel(ox + x, oy + y, Luma([20]));
-                img.put_pixel(ox + 28 + x, oy + y, Luma([20]));
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+                img.put_pixel(ox + 28 + x, oy + y, Luma([fg]));
             }
             for x in 14..18 {
-                img.put_pixel(ox + x, oy + y, Luma([20]));
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
             }
         }
         for y in 18..22 {
             for x in 4..28 {
-                img.put_pixel(ox + x, oy + y, Luma([20]));
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
             }
         }
     }
 
-    fn draw_x_glyph(img: &mut GrayImage, ox: u32, oy: u32) {
+    fn draw_small_kaishu_stub(img: &mut GrayImage, ox: u32, oy: u32, fg: u8) {
+        // 16x16 small regular-script commentary stub
+        for x in 0..16 {
+            img.put_pixel(ox + x, oy + 2, Luma([fg]));
+            img.put_pixel(ox + x, oy + 13, Luma([fg]));
+        }
+        for y in 2..14 {
+            img.put_pixel(ox + 7, oy + y, Luma([fg]));
+            img.put_pixel(ox + 8, oy + y, Luma([fg]));
+        }
+    }
+
+    fn draw_solid_headword_circle(img: &mut GrayImage, cx: i32, cy: i32, r: i32, fg: u8) {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dy * dy <= r * r {
+                    img.put_pixel((cx + dx) as u32, (cy + dy) as u32, Luma([fg]));
+                }
+            }
+        }
+    }
+
+    fn draw_x_glyph(img: &mut GrayImage, ox: u32, oy: u32, fg: u8) {
         for i in 0..32u32 {
             for d in 0..4u32 {
-                img.put_pixel(ox + (i + d).min(34), oy + i, Luma([20]));
-                img.put_pixel(ox + 34 - (i + d).min(34), oy + i, Luma([20]));
+                img.put_pixel(ox + (i + d).min(34), oy + i, Luma([fg]));
+                img.put_pixel(ox + 34 - (i + d).min(34), oy + i, Luma([fg]));
             }
         }
     }
@@ -525,16 +716,13 @@ mod tests {
         let pages_dir = dir.path().join("pages");
         std::fs::create_dir_all(&pages_dir).unwrap();
 
-        // Build a synthetic ruled woodblock page (260x260) with border frame, vertical divider, and 2 glyphs
         let mut page = GrayImage::from_pixel(260, 260, Luma([236]));
-        // Top & bottom border lines
         for x in 20..240 {
             for t in 0..2 {
                 page.put_pixel(x, 20 + t, Luma([25]));
                 page.put_pixel(x, 238 + t, Luma([25]));
             }
         }
-        // Vertical frame & column divider lines
         for y in 20..240 {
             for t in 0..2 {
                 page.put_pixel(20 + t, y, Luma([25]));
@@ -542,16 +730,14 @@ mod tests {
                 page.put_pixel(238 + t, y, Luma([25]));
             }
         }
-        // Target arch glyph in left column (x=55, y=90) and distractor X glyph in right column (x=170, y=90)
-        draw_arch(&mut page, 55, 90);
-        draw_x_glyph(&mut page, 170, 90);
+        draw_arch(&mut page, 55, 90, 20);
+        draw_x_glyph(&mut page, 170, 90, 20);
 
         let page_path = pages_dir.join("p-001.png");
         page.save(&page_path).unwrap();
 
-        // Standalone query image
         let mut query = GrayImage::from_pixel(64, 64, Luma([240]));
-        draw_arch(&mut query, 16, 14);
+        draw_arch(&mut query, 16, 14, 20);
         let query_path = dir.path().join("arch_query.png");
         query.save(&query_path).unwrap();
 
@@ -561,12 +747,88 @@ mod tests {
         assert!(report.components_extracted >= 2);
         let hits = &report.results[0].hits;
         assert!(!hits.is_empty());
-        // Top hit must localize the target arch glyph around (55, 90)
         assert!(
             (hits[0].x as isize - 55).abs() <= 10 && (hits[0].y as isize - 90).abs() <= 10,
             "unexpected top hit bbox: {:?}",
             hits[0]
         );
         assert!(hits[0].score > 0.75, "top hit score too low: {}", hits[0].score);
+    }
+
+    #[test]
+    fn test_filters_crop_box_fill_size_page_range_max_per_page_and_light_polarity() {
+        let dir = tempdir().unwrap();
+        let pages_dir = dir.path().join("pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+
+        // Page 1: upper archaic glyph (y=40), solid black circle headword (y=40, x=175), lower kaishu caption (y=210)
+        let mut p1 = GrayImage::from_pixel(260, 280, Luma([236]));
+        draw_arch(&mut p1, 45, 40, 20);
+        draw_solid_headword_circle(&mut p1, 180, 58, 18, 15);
+        draw_small_kaishu_stub(&mut p1, 60, 215, 20);
+        draw_arch(&mut p1, 160, 205, 20); // lower-register distractor excluded by crop-box
+        p1.save(pages_dir.join("p-001.png")).unwrap();
+
+        // Page 2: two identical arch glyphs to test --max-per-page 1
+        let mut p2 = GrayImage::from_pixel(260, 280, Luma([236]));
+        draw_arch(&mut p2, 45, 45, 20);
+        draw_arch(&mut p2, 160, 45, 20);
+        p2.save(pages_dir.join("p-002.png")).unwrap();
+
+        // Page 3: outside --page-to 2 slice
+        let mut p3 = GrayImage::from_pixel(260, 280, Luma([236]));
+        draw_arch(&mut p3, 80, 50, 20);
+        p3.save(pages_dir.join("p-003.png")).unwrap();
+
+        let mut query = GrayImage::from_pixel(64, 64, Luma([240]));
+        draw_arch(&mut query, 16, 14, 20);
+        let qpath = dir.path().join("q.png");
+        query.save(&qpath).unwrap();
+
+        let cfg = SegmentScanConfig {
+            min_width: 24,
+            max_width: 80,
+            min_height: 24,
+            max_height: 80,
+            max_fill_ratio: 0.48, // rejects solid circle headword (fill ~0.78)
+            crop_box: Some(NormalizedCropBox::new(0.0, 0.0, 1.0, 0.55).unwrap()),
+            page_from: Some(1),
+            page_to: Some(2),
+            max_per_page: 1,
+            ..Default::default()
+        };
+        let report = scan_woodblock_segments(&pages_dir, &[qpath.clone()], &cfg).unwrap();
+        assert_eq!(report.pages_total_found, 3);
+        assert_eq!(report.pages_scanned, 2);
+        let hits = &report.results[0].hits;
+        // Max 1 hit per page across 2 scanned pages -> exactly 2 hits, both in upper register (y < 154)
+        assert_eq!(hits.len(), 2, "hits={hits:?}");
+        for h in hits {
+            assert!(h.y < 154, "hit outside upper crop-box: {h:?}");
+            assert!(h.fill_ratio <= 0.48, "solid circle not filtered: {h:?}");
+            assert!(h.w >= 24 && h.h >= 24, "small stub not filtered: {h:?}");
+            assert_ne!(h.page, "p-003", "page 3 should be excluded by page_to=2");
+        }
+
+        // Now test white-on-black rubbing (`--polarity light`)
+        let rub_dir = dir.path().join("rubbings");
+        std::fs::create_dir_all(&rub_dir).unwrap();
+        let mut rub = GrayImage::from_pixel(220, 220, Luma([24]));
+        draw_arch(&mut rub, 90, 80, 235);
+        rub.save(rub_dir.join("rub-001.png")).unwrap();
+
+        let rub_cfg = SegmentScanConfig {
+            polarity: InkPolarity::Light,
+            ..Default::default()
+        };
+        let rub_report = scan_woodblock_segments(&rub_dir, &[qpath], &rub_cfg).unwrap();
+        assert_eq!(rub_report.polarity, "light");
+        assert!(!rub_report.results[0].hits.is_empty());
+        let top_rub = &rub_report.results[0].hits[0];
+        assert!(
+            (top_rub.x as isize - 90).abs() <= 10 && (top_rub.y as isize - 80).abs() <= 10,
+            "unexpected rubbing hit: {top_rub:?}"
+        );
+        assert!(top_rub.score > 0.75, "rubbing score too low: {}", top_rub.score);
     }
 }

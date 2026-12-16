@@ -988,11 +988,24 @@ def _cmd_fetch_wiki_page(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_crop_box_str(spec: str | None) -> tuple[float, float, float, float] | None:
+    if not spec:
+        return None
+    parts = [p for p in spec.replace(":", ",").replace(" ", ",").split(",") if p]
+    if len(parts) != 4:
+        raise ValueError(f"Expected 4 floats x0,y0,x1,y1 for --crop-box, got {spec!r}")
+    x0, y0, x1, y1 = (float(v) for v in parts)
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        raise ValueError(f"--crop-box coordinates must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1, got {spec!r}")
+    return x0, y0, x1, y1
+
+
 def _cmd_segment_scan(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     engine = _resolve_engine(args.engine)
     json_path = out_dir / "segment_scan.json"
+    parsed_crop = _parse_crop_box_str(args.crop_box)
 
     if engine == "rust":
         report = run_rust_segment_scan(
@@ -1002,43 +1015,126 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
             top_k=args.top_k,
             color_query=args.color_query,
             dilate_radius=args.dilate_radius,
+            min_width=args.min_width,
+            max_width=args.max_width,
+            min_height=args.min_height,
+            max_height=args.max_height,
+            min_fill=args.min_fill,
+            max_fill=args.max_fill,
+            min_aspect=args.min_aspect,
+            max_aspect=args.max_aspect,
+            crop_box=parsed_crop,
+            page_from=args.page_from,
+            page_to=args.page_to,
+            max_per_page=args.max_per_page,
+            polarity=args.polarity,
             threads=args.threads,
             json_out=json_path,
         )
         print(
-            f"Scanned {report['pages_scanned']} page(s), {report['components_extracted']} component(s) "
-            f"in {report['elapsed_ms']:.1f}ms [rust]"
+            f"Scanned {report['pages_scanned']}/{report.get('pages_total_found', report['pages_scanned'])} page(s), "
+            f"{report['components_extracted']} component(s) in {report['elapsed_ms']:.1f}ms "
+            f"[rust, polarity={report.get('polarity', args.polarity)}]"
         )
         for qr in report.get("results", []):
             print(f"=== {qr['query_name']} (top {min(10, len(qr['hits']))}) ===")
             for rank, h in enumerate(qr["hits"][:10], 1):
-                print(f"  #{rank:2d} {h['page']} score={h['score']:.4f} box=({h['x']},{h['y']},{h['w']}x{h['h']})")
+                fill_txt = f" fill={h['fill_ratio']:.2f}" if "fill_ratio" in h else ""
+                print(
+                    f"  #{rank:2d} {h['page']} score={h['score']:.4f} "
+                    f"box=({h['x']},{h['y']},{h['w']}x{h['h']}){fill_txt}"
+                )
         print(f"Saved segment-scan JSON -> {json_path}")
         return 0
 
-    # Pure-Python fallback via framed woodblock segmenter + descriptor batch scoring
+    # Pure-Python fallback via connected-component / woodblock segmentation + descriptor batch scoring
+    import math
     import time
+    from scipy import ndimage
     from epigraphy_kit.features import compute_glyph_descriptor, score_descriptor_batch
-    from epigraphy_kit.preprocess import extract_artifact_mask
+    from epigraphy_kit.preprocess import extract_artifact_mask, load_grayscale
 
     t0 = time.perf_counter()
-    pages = _collect_pages(Path(args.pages_dir))
-    if not pages:
+    all_pages = _collect_pages(Path(args.pages_dir))
+    if not all_pages:
         raise ValueError(f"No page images found in {args.pages_dir}")
 
-    seg_records = []
+    start_1 = max(1, args.page_from or 1)
+    end_1 = args.page_to if args.page_to is not None else len(all_pages)
+    if start_1 > end_1:
+        raise ValueError(f"Invalid page range: --page-from ({start_1}) > --page-to ({end_1})")
+    pages = all_pages[start_1 - 1 : end_1]
+    if not pages:
+        raise ValueError("No pages matched the requested --page-from / --page-to slice.")
+
+    min_w = args.min_width if args.min_width is not None else 14
+    max_w = args.max_width if args.max_width is not None else 220
+    min_h = args.min_height if args.min_height is not None else 14
+    max_h = args.max_height if args.max_height is not None else 220
+    min_fill = args.min_fill if args.min_fill is not None else 0.0
+    max_fill = args.max_fill if args.max_fill is not None else 0.65
+    min_asp = args.min_aspect if args.min_aspect is not None else 0.25
+    max_asp = args.max_aspect if args.max_aspect is not None else 4.0
+
+    seg_records: list[tuple[Path, tuple[int, int, int, int], float, float, int]] = []
     descs_fine = []
     descs_coarse = []
     descs_grad = []
     aspects = []
+
     for p in pages:
-        for sg in segment_woodblock_page(p, page_id=p.stem):
-            d = compute_glyph_descriptor(sg.normalized.astype(np.float32))
-            seg_records.append((p, sg))
+        lum = load_grayscale(p)
+        if args.polarity == "light":
+            lum = 255.0 - lum
+        ph, pw = lum.shape
+        off_x, off_y = 0, 0
+        if parsed_crop is not None:
+            cx0 = min(pw - 1, max(0, int(math.floor(parsed_crop[0] * pw))))
+            cy0 = min(ph - 1, max(0, int(math.floor(parsed_crop[1] * ph))))
+            cx1 = min(pw, max(cx0 + 1, int(math.ceil(parsed_crop[2] * pw))))
+            cy1 = min(ph, max(cy0 + 1, int(math.ceil(parsed_crop[3] * ph))))
+            lum = lum[cy0:cy1, cx0:cx1]
+            off_x, off_y = cx0, cy0
+
+        bg = ndimage.gaussian_filter(lum, sigma=16.0)
+        ink = np.clip((bg - lum - 10.0) / 55.0, 0.0, 1.0)
+        clean = ink >= 0.28
+        if args.dilate_radius > 0:
+            struct = np.ones((2 * args.dilate_radius + 1, 2 * args.dilate_radius + 1), dtype=bool)
+            dilated = ndimage.binary_dilation(clean, structure=struct)
+        else:
+            dilated = clean
+
+        lbl, n_comp = ndimage.label(dilated, structure=np.ones((3, 3), dtype=int))
+        slices = ndimage.find_objects(lbl)
+        for sl in slices:
+            if sl is None:
+                continue
+            ys, xs = sl
+            bw = xs.stop - xs.start
+            bh = ys.stop - ys.start
+            if bw < min_w or bw > max_w or bh < min_h or bh > max_h:
+                continue
+            asp = float(bw) / float(bh)
+            if asp < min_asp or asp > max_asp:
+                continue
+            crop = clean[ys, xs]
+            ink_px = int(crop.sum())
+            if ink_px < 24:
+                continue
+            fill = float(ink_px) / float(bw * bh)
+            if fill < min_fill or fill > max_fill:
+                continue
+            norm, norm_asp = normalize_square(crop, size=48)
+            if norm is None:
+                continue
+            d = compute_glyph_descriptor(norm.astype(np.float32))
+            bbox = (off_x + xs.start, off_y + ys.start, off_x + xs.stop, off_y + ys.stop)
+            seg_records.append((p, bbox, norm_asp, fill, ink_px))
             descs_fine.append(d.blur_fine)
             descs_coarse.append(d.blur_coarse)
             descs_grad.append(d.grad_orient)
-            aspects.append(sg.aspect)
+            aspects.append(norm_asp)
 
     results = []
     for q in args.queries:
@@ -1055,15 +1151,19 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
                 qnorm,
                 qasp,
             )
-            order = np.argsort(-scores)[: args.top_k]
+            order = np.argsort(-scores)
+            per_page: dict[str, int] = {}
             for idx in order:
-                p, sg = seg_records[int(idx)]
-                x0, y0, x1, y1 = sg.bbox
+                p, (x0, y0, x1, y1), asp, fill, ink_px = seg_records[int(idx)]
+                p_str = str(p)
+                if args.max_per_page > 0 and per_page.get(p_str, 0) >= args.max_per_page:
+                    continue
+                per_page[p_str] = per_page.get(p_str, 0) + 1
                 sc = round(float(scores[int(idx)]), 4)
                 hits_list.append(
                     {
                         "page": p.stem,
-                        "page_path": str(p),
+                        "page_path": p_str,
                         "x": x0,
                         "y": y0,
                         "w": x1 - x0,
@@ -1072,10 +1172,13 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
                         "full_score": sc,
                         "top_score": sc,
                         "bot_score": sc,
-                        "aspect": round(float(sg.aspect), 3),
-                        "ink_pixels": int(sg.normalized.sum()),
+                        "aspect": round(float(asp), 3),
+                        "fill_ratio": round(float(fill), 3),
+                        "ink_pixels": ink_px,
                     }
                 )
+                if len(hits_list) >= args.top_k:
+                    break
         results.append({"query": str(qpath), "query_name": qpath.stem, "hits": hits_list})
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1083,6 +1186,8 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
         "engine": "python",
         "pages_dir": str(args.pages_dir),
         "mode": args.mode,
+        "polarity": args.polarity,
+        "pages_total_found": len(all_pages),
         "pages_scanned": len(pages),
         "components_extracted": len(seg_records),
         "elapsed_ms": elapsed_ms,
@@ -1090,7 +1195,7 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
         "results": results,
     }
     json_path.write_text(json.dumps(report_py, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"Scanned {len(pages)} page(s) in {elapsed_ms:.1f}ms [python] -> {json_path}")
+    print(f"Scanned {len(pages)}/{len(all_pages)} page(s) in {elapsed_ms:.1f}ms [python] -> {json_path}")
     return 0
 
 
@@ -1626,9 +1731,31 @@ def build_parser() -> argparse.ArgumentParser:
         default="balanced",
         help="Register scoring mode (default: balanced).",
     )
-    p_seg.add_argument("--top-k", type=int, default=50, help="Top matches per query (default: 50).")
+    p_seg.add_argument("--top-k", "--top", dest="top_k", type=int, default=50, help="Top matches per query (default: 50).")
     p_seg.add_argument("--color-query", action="store_true", help="Use min(R,G,B) binarization for vermilion queries.")
     p_seg.add_argument("--dilate-radius", type=int, default=2, help="Morphological dilation radius in px (default: 2).")
+    p_seg.add_argument("--min-width", type=int, default=None, help="Minimum component width in px (default: 14).")
+    p_seg.add_argument("--max-width", type=int, default=None, help="Maximum component width in px (default: 220).")
+    p_seg.add_argument("--min-height", type=int, default=None, help="Minimum component height in px (default: 14).")
+    p_seg.add_argument("--max-height", type=int, default=None, help="Maximum component height in px (default: 220).")
+    p_seg.add_argument("--min-fill", type=float, default=None, help="Minimum foreground ink fill ratio in bbox (default: 0.0).")
+    p_seg.add_argument("--max-fill", type=float, default=None, help="Maximum foreground ink fill ratio in bbox (default: 0.65; e.g. 0.48 rejects solid headword circles).")
+    p_seg.add_argument("--min-aspect", type=float, default=None, help="Minimum width/height aspect ratio (default: 0.25).")
+    p_seg.add_argument("--max-aspect", type=float, default=None, help="Maximum width/height aspect ratio (default: 4.0).")
+    p_seg.add_argument(
+        "--crop-box",
+        default=None,
+        help="Normalized page region `x0,y0,x1,y1` in 0.0..=1.0 to scan (e.g. `0.05,0.08,0.95,0.65`).",
+    )
+    p_seg.add_argument("--page-from", type=int, default=None, help="1-based start index into sorted pages (inclusive).")
+    p_seg.add_argument("--page-to", type=int, default=None, help="1-based end index into sorted pages (inclusive).")
+    p_seg.add_argument("--max-per-page", type=int, default=0, help="Cap hits per single page in top-K (0 = unlimited).")
+    p_seg.add_argument(
+        "--polarity",
+        choices=("dark", "light"),
+        default="dark",
+        help="Ink polarity: `dark` for black-on-white woodblocks (default) or `light` for white-on-black rubbings.",
+    )
     p_seg.add_argument("--threads", type=int, default=0, help="Rayon thread count (0 = all logical cores).")
     p_seg.add_argument(
         "--engine",

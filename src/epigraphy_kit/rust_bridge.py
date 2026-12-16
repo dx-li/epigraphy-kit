@@ -210,6 +210,19 @@ def run_rust_segment_scan(
     top_k: int = 50,
     color_query: bool = False,
     dilate_radius: int = 2,
+    min_width: int | None = None,
+    max_width: int | None = None,
+    min_height: int | None = None,
+    max_height: int | None = None,
+    min_fill: float | None = None,
+    max_fill: float | None = None,
+    min_aspect: float | None = None,
+    max_aspect: float | None = None,
+    crop_box: Sequence[float] | str | None = None,
+    page_from: int | None = None,
+    page_to: int | None = None,
+    max_per_page: int = 0,
+    polarity: str = "dark",
     threads: int = 0,
     json_out: PathLike[str] | str | None = None,
     rust_bin: PathLike[str] | str | None = None,
@@ -230,6 +243,8 @@ def run_rust_segment_scan(
             str(int(top_k)),
             "--dilate-radius",
             str(int(dilate_radius)),
+            "--polarity",
+            polarity,
             "--threads",
             str(int(threads)),
             "--json-out",
@@ -237,6 +252,34 @@ def run_rust_segment_scan(
         ]
         if color_query:
             cmd.append("--color-query")
+        if min_width is not None:
+            cmd.extend(["--min-width", str(int(min_width))])
+        if max_width is not None:
+            cmd.extend(["--max-width", str(int(max_width))])
+        if min_height is not None:
+            cmd.extend(["--min-height", str(int(min_height))])
+        if max_height is not None:
+            cmd.extend(["--max-height", str(int(max_height))])
+        if min_fill is not None:
+            cmd.extend(["--min-fill", str(float(min_fill))])
+        if max_fill is not None:
+            cmd.extend(["--max-fill", str(float(max_fill))])
+        if min_aspect is not None:
+            cmd.extend(["--min-aspect", str(float(min_aspect))])
+        if max_aspect is not None:
+            cmd.extend(["--max-aspect", str(float(max_aspect))])
+        if crop_box is not None:
+            if isinstance(crop_box, str):
+                crop_spec = crop_box
+            else:
+                crop_spec = ",".join(str(float(v)) for v in crop_box)
+            cmd.extend(["--crop-box", crop_spec])
+        if page_from is not None:
+            cmd.extend(["--page-from", str(int(page_from))])
+        if page_to is not None:
+            cmd.extend(["--page-to", str(int(page_to))])
+        if max_per_page and int(max_per_page) > 0:
+            cmd.extend(["--max-per-page", str(int(max_per_page))])
 
         _run_rust_cli(bin_path, cmd)
         return json.loads(out_json.read_text(encoding="utf-8"))

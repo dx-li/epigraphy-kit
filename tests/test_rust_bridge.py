@@ -256,3 +256,190 @@ def test_rust_bridge_segment_scan_and_bench(
     bench_data = json.loads(bench_json.read_text(encoding="utf-8"))
     assert bench_data["rust"]["parallel_glyphs_per_sec"] > 500.0
     assert bench_data["python"]["rust_parallel_speedup"] > 1.0
+
+
+def _stamp_arch(arr: np.ndarray, ox: int, oy: int, fg: int) -> None:
+    arr[oy : oy + 4, ox : ox + 32] = fg
+    arr[oy + 4 : oy + 36, ox : ox + 4] = fg
+    arr[oy + 4 : oy + 36, ox + 28 : ox + 32] = fg
+    arr[oy + 4 : oy + 36, ox + 14 : ox + 18] = fg
+    arr[oy + 18 : oy + 22, ox + 4 : ox + 28] = fg
+
+
+def _build_v041_filter_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
+    pages_dir = tmp_path / "v041_pages"
+    pages_dir.mkdir()
+
+    # Page 1: upper arch + solid black circle headword + lower-register arch + tiny stub
+    p1 = np.full((260, 240), 236, dtype=np.uint8)
+    _stamp_arch(p1, 40, 35, 20)
+    yy, xx = np.ogrid[:260, :240]
+    p1[(xx - 165) ** 2 + (yy - 52) ** 2 <= 16**2] = 15  # solid headword circle
+    _stamp_arch(p1, 140, 195, 20)  # lower register, excluded by --crop-box
+    p1[110:122, 110:122] = 20  # tiny commentary stub
+    Image.fromarray(p1, mode="L").save(pages_dir / "p-001.png")
+
+    # Page 2: two arches (capped to 1 by --max-per-page 1)
+    p2 = np.full((260, 240), 236, dtype=np.uint8)
+    _stamp_arch(p2, 40, 35, 20)
+    _stamp_arch(p2, 150, 35, 20)
+    Image.fromarray(p2, mode="L").save(pages_dir / "p-002.png")
+
+    # Page 3: excluded by --page-to 2
+    p3 = np.full((260, 240), 236, dtype=np.uint8)
+    _stamp_arch(p3, 80, 40, 20)
+    Image.fromarray(p3, mode="L").save(pages_dir / "p-003.png")
+
+    # Light-on-dark bronze rubbing page
+    rub_dir = tmp_path / "v041_rubbings"
+    rub_dir.mkdir()
+    rub = np.full((220, 220), 22, dtype=np.uint8)
+    _stamp_arch(rub, 90, 80, 236)
+    Image.fromarray(rub, mode="L").save(rub_dir / "rub-001.png")
+
+    # Query image
+    q = np.full((64, 64), 240, dtype=np.uint8)
+    _stamp_arch(q, 16, 14, 20)
+    qpath = tmp_path / "arch_q.png"
+    Image.fromarray(q, mode="L").save(qpath)
+    return pages_dir, rub_dir, qpath
+
+
+def test_segment_scan_v041_filters_python_engine(tmp_path: Path) -> None:
+    pages_dir, rub_dir, qpath = _build_v041_filter_fixtures(tmp_path)
+
+    out_dir = tmp_path / "py_filtered"
+    rc = main(
+        [
+            "segment-scan",
+            "--pages-dir",
+            str(pages_dir),
+            "--queries",
+            str(qpath),
+            "--out-dir",
+            str(out_dir),
+            "--min-width",
+            "24",
+            "--max-width",
+            "80",
+            "--min-height",
+            "24",
+            "--max-height",
+            "80",
+            "--min-fill",
+            "0.10",
+            "--max-fill",
+            "0.48",
+            "--crop-box",
+            "0.0,0.0,1.0,0.55",
+            "--page-from",
+            "1",
+            "--page-to",
+            "2",
+            "--max-per-page",
+            "1",
+            "--engine",
+            "python",
+        ]
+    )
+    assert rc == 0
+    data = json.loads((out_dir / "segment_scan.json").read_text(encoding="utf-8"))
+    assert data["engine"] == "python"
+    assert data["pages_total_found"] == 3
+    assert data["pages_scanned"] == 2
+    hits = data["results"][0]["hits"]
+    assert len(hits) == 2
+    for h in hits:
+        assert h["y"] < 145
+        assert h["fill_ratio"] <= 0.48
+        assert h["w"] >= 24 and h["h"] >= 24
+        assert h["page"] != "p-003"
+
+    # Light polarity rubbing test in Python fallback
+    rub_out = tmp_path / "py_rub"
+    rc = main(
+        [
+            "segment-scan",
+            "--pages-dir",
+            str(rub_dir),
+            "--queries",
+            str(qpath),
+            "--out-dir",
+            str(rub_out),
+            "--polarity",
+            "light",
+            "--engine",
+            "python",
+        ]
+    )
+    assert rc == 0
+    rdata = json.loads((rub_out / "segment_scan.json").read_text(encoding="utf-8"))
+    assert rdata["polarity"] == "light"
+    assert len(rdata["results"][0]["hits"]) >= 1
+
+
+@pytest.mark.skipif(not rust_bridge.has_rust_engine(), reason="epigraphy-rs release binary not built")
+def test_segment_scan_v041_filters_rust_engine(tmp_path: Path) -> None:
+    pages_dir, rub_dir, qpath = _build_v041_filter_fixtures(tmp_path)
+
+    out_dir = tmp_path / "rs_filtered"
+    rc = main(
+        [
+            "segment-scan",
+            "--pages-dir",
+            str(pages_dir),
+            "--queries",
+            str(qpath),
+            "--out-dir",
+            str(out_dir),
+            "--min-width",
+            "24",
+            "--max-width",
+            "80",
+            "--min-height",
+            "24",
+            "--max-height",
+            "80",
+            "--min-fill",
+            "0.10",
+            "--max-fill",
+            "0.48",
+            "--min-aspect",
+            "0.4",
+            "--max-aspect",
+            "2.0",
+            "--crop-box",
+            "0.0,0.0,1.0,0.55",
+            "--page-from",
+            "1",
+            "--page-to",
+            "2",
+            "--max-per-page",
+            "1",
+            "--engine",
+            "rust",
+        ]
+    )
+    assert rc == 0
+    data = json.loads((out_dir / "segment_scan.json").read_text(encoding="utf-8"))
+    assert data["engine"] == "rust"
+    assert data["pages_total_found"] == 3
+    assert data["pages_scanned"] == 2
+    hits = data["results"][0]["hits"]
+    assert len(hits) == 2
+    for h in hits:
+        assert h["y"] < 145
+        assert h["fill_ratio"] <= 0.48
+        assert h["w"] >= 24 and h["h"] >= 24
+        assert h["page"] != "p-003"
+
+    # Light polarity rubbing test via Rust bridge
+    rdata = rust_bridge.run_rust_segment_scan(
+        rub_dir,
+        [qpath],
+        polarity="light",
+        top_k=5,
+    )
+    assert rdata["polarity"] == "light"
+    assert rdata["results"][0]["hits"][0]["score"] > 0.75
+

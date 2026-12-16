@@ -14,7 +14,9 @@ use epigraphy_core::ink_trace::{
 use epigraphy_core::preprocess::{
     binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, ThinningMethod,
 };
-use epigraphy_core::segment::{scan_woodblock_segments, SegmentScanConfig};
+use epigraphy_core::segment::{
+    scan_woodblock_segments, InkPolarity, NormalizedCropBox, SegmentScanConfig,
+};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -62,6 +64,21 @@ impl From<ThinningArg> for ThinningMethod {
         match t {
             ThinningArg::ZhangSuen => ThinningMethod::ZhangSuen,
             ThinningArg::GuoHall => ThinningMethod::GuoHall,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PolarityArg {
+    Dark,
+    Light,
+}
+
+impl From<PolarityArg> for InkPolarity {
+    fn from(p: PolarityArg) -> Self {
+        match p {
+            PolarityArg::Dark => InkPolarity::Dark,
+            PolarityArg::Light => InkPolarity::Light,
         }
     }
 }
@@ -174,6 +191,45 @@ enum Commands {
         /// Morphological dilation radius in pixels to connect split radicals.
         #[arg(long, default_value_t = 2)]
         dilate_radius: usize,
+        /// Minimum candidate component width in pixels (default: 14).
+        #[arg(long)]
+        min_width: Option<u32>,
+        /// Maximum candidate component width in pixels (default: 220).
+        #[arg(long)]
+        max_width: Option<u32>,
+        /// Minimum candidate component height in pixels (default: 14).
+        #[arg(long)]
+        min_height: Option<u32>,
+        /// Maximum candidate component height in pixels (default: 220).
+        #[arg(long)]
+        max_height: Option<u32>,
+        /// Minimum foreground ink fill ratio inside component bbox (default: 0.0).
+        #[arg(long)]
+        min_fill: Option<f32>,
+        /// Maximum foreground ink fill ratio inside component bbox (default: 0.65; e.g. 0.48 rejects solid headword circles).
+        #[arg(long)]
+        max_fill: Option<f32>,
+        /// Minimum component width/height aspect ratio (default: 0.25).
+        #[arg(long)]
+        min_aspect: Option<f32>,
+        /// Maximum component width/height aspect ratio (default: 4.0).
+        #[arg(long)]
+        max_aspect: Option<f32>,
+        /// Normalized page region `x0,y0,x1,y1` in 0.0..=1.0 to scan (e.g. `0.05,0.08,0.95,0.65`).
+        #[arg(long)]
+        crop_box: Option<String>,
+        /// Optional 1-based starting index into sorted pages (inclusive).
+        #[arg(long)]
+        page_from: Option<usize>,
+        /// Optional 1-based ending index into sorted pages (inclusive).
+        #[arg(long)]
+        page_to: Option<usize>,
+        /// Optional maximum number of hits per page in top-K (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_per_page: usize,
+        /// Ink polarity: `dark` for black-on-white woodblocks (default) or `light` for white-on-black rubbings.
+        #[arg(long, value_enum, default_value_t = PolarityArg::Dark)]
+        polarity: PolarityArg,
         /// Number of rayon worker threads (0 = all logical cores).
         #[arg(long, default_value_t = 0)]
         threads: usize,
@@ -220,6 +276,24 @@ fn parse_quad(spec: &str) -> Result<Roi> {
         parts[2].parse::<usize>()?,
         parts[3].parse::<usize>()?,
     ])
+}
+
+fn parse_crop_box(spec: &str) -> Result<NormalizedCropBox> {
+    let parts: Vec<&str> = spec
+        .split(|c: char| c == ',' || c == ':' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 4 {
+        return Err(anyhow!(
+            "expected 4 floats `x0,y0,x1,y1` in 0.0..=1.0, got `{spec}`"
+        ));
+    }
+    NormalizedCropBox::new(
+        parts[0].parse::<f32>()?,
+        parts[1].parse::<f32>()?,
+        parts[2].parse::<f32>()?,
+        parts[3].parse::<f32>()?,
+    )
 }
 
 fn load_char_pool(chars: Option<&str>, chars_file: Option<&Path>) -> Result<Option<HashSet<char>>> {
@@ -600,37 +674,85 @@ fn main() -> Result<()> {
             top,
             color_query,
             dilate_radius,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
+            min_fill,
+            max_fill,
+            min_aspect,
+            max_aspect,
+            crop_box,
+            page_from,
+            page_to,
+            max_per_page,
+            polarity,
             threads,
             json_out,
         } => {
             configure_rayon_threads(threads);
-            let cfg = SegmentScanConfig {
+            let mut cfg = SegmentScanConfig {
                 mode: mode.into(),
                 top_k: top,
                 color_query,
                 dilate_radius,
+                page_from,
+                page_to,
+                max_per_page,
+                polarity: polarity.into(),
                 ..Default::default()
             };
+            if let Some(v) = min_width {
+                cfg.min_width = v as usize;
+            }
+            if let Some(v) = max_width {
+                cfg.max_width = v as usize;
+            }
+            if let Some(v) = min_height {
+                cfg.min_height = v as usize;
+            }
+            if let Some(v) = max_height {
+                cfg.max_height = v as usize;
+            }
+            if let Some(v) = min_fill {
+                cfg.min_fill_ratio = v;
+            }
+            if let Some(v) = max_fill {
+                cfg.max_fill_ratio = v;
+            }
+            if let Some(v) = min_aspect {
+                cfg.min_aspect = v;
+            }
+            if let Some(v) = max_aspect {
+                cfg.max_aspect = v;
+            }
+            if let Some(spec) = crop_box.as_deref() {
+                cfg.crop_box = Some(parse_crop_box(spec)?);
+            }
+
             let report = scan_woodblock_segments(&pages_dir, &query, &cfg)?;
             println!(
-                "Scanned {} page(s), {} candidate components in {:.1} ms ({:.1} pages/sec)",
+                "Scanned {}/{} page(s), {} candidate components in {:.1} ms ({:.1} pages/sec, polarity={})",
                 report.pages_scanned,
+                report.pages_total_found,
                 report.components_extracted,
                 report.elapsed_ms,
-                report.pages_per_sec
+                report.pages_per_sec,
+                report.polarity
             );
             for qr in &report.results {
                 println!("=== {} (top {}) ===", qr.query_name, qr.hits.len().min(10));
                 for (rank, h) in qr.hits.iter().take(10).enumerate() {
                     println!(
-                        "  #{:2} {} score={:.4} box=({},{},{}x{})",
+                        "  #{:2} {} score={:.4} box=({},{},{}x{}) fill={:.2}",
                         rank + 1,
                         h.page,
                         h.score,
                         h.x,
                         h.y,
                         h.w,
-                        h.h
+                        h.h,
+                        h.fill_ratio
                     );
                 }
             }

@@ -250,6 +250,148 @@ fn test_cli_segment_scan_end_to_end() {
 }
 
 #[test]
+fn test_cli_segment_scan_v041_filters_and_light_polarity() {
+    let dir = tempdir().unwrap();
+    let pages_dir = dir.path().join("pages");
+    std::fs::create_dir_all(&pages_dir).unwrap();
+
+    // Helper to stamp a 32x36 arch glyph
+    let stamp_arch = |img: &mut GrayImage, ox: u32, oy: u32, fg: u8| {
+        for y in 0..4 {
+            for x in 0..32 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 4..36 {
+            for x in 0..4 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+                img.put_pixel(ox + 28 + x, oy + y, Luma([fg]));
+            }
+            for x in 14..18 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 18..22 {
+            for x in 4..28 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+    };
+
+    // Page 1: upper arch + solid circle headword + lower arch (excluded by --crop-box)
+    let mut p1 = GrayImage::from_pixel(240, 260, Luma([236]));
+    stamp_arch(&mut p1, 40, 35, 20);
+    for dy in -16i32..=16 {
+        for dx in -16i32..=16 {
+            if dx * dx + dy * dy <= 16 * 16 {
+                p1.put_pixel((165 + dx) as u32, (52 + dy) as u32, Luma([15]));
+            }
+        }
+    }
+    stamp_arch(&mut p1, 140, 195, 20);
+    p1.save(pages_dir.join("p-001.png")).unwrap();
+
+    // Page 2: two arches (capped to 1 by --max-per-page 1)
+    let mut p2 = GrayImage::from_pixel(240, 260, Luma([236]));
+    stamp_arch(&mut p2, 40, 35, 20);
+    stamp_arch(&mut p2, 150, 35, 20);
+    p2.save(pages_dir.join("p-002.png")).unwrap();
+
+    // Page 3: excluded by --page-to 2
+    let mut p3 = GrayImage::from_pixel(240, 260, Luma([236]));
+    stamp_arch(&mut p3, 80, 40, 20);
+    p3.save(pages_dir.join("p-003.png")).unwrap();
+
+    let qpath = dir.path().join("q_arch.png");
+    std::fs::write(&qpath, make_glyph_png(true, false)).unwrap();
+
+    let json_out = dir.path().join("seg_filtered.json");
+    let out = Command::new(epigraphy_bin())
+        .args([
+            "segment-scan",
+            "--pages-dir",
+            pages_dir.to_str().unwrap(),
+            "--query",
+            qpath.to_str().unwrap(),
+            "--min-width",
+            "24",
+            "--max-width",
+            "80",
+            "--min-height",
+            "24",
+            "--max-height",
+            "80",
+            "--min-fill",
+            "0.10",
+            "--max-fill",
+            "0.48",
+            "--min-aspect",
+            "0.4",
+            "--max-aspect",
+            "2.0",
+            "--crop-box",
+            "0.0,0.0,1.0,0.55",
+            "--page-from",
+            "1",
+            "--page-to",
+            "2",
+            "--max-per-page",
+            "1",
+            "--json-out",
+            json_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let data: Value = serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(data["pages_total_found"], 3);
+    assert_eq!(data["pages_scanned"], 2);
+    let hits = data["results"][0]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    for h in hits {
+        assert!(h["y"].as_u64().unwrap() < 145);
+        assert!(h["fill_ratio"].as_f64().unwrap() <= 0.48);
+        assert_ne!(h["page"], "p-003");
+    }
+
+    // Light-on-dark bronze rubbing test (`--polarity light`)
+    let rub_dir = dir.path().join("rubbings");
+    std::fs::create_dir_all(&rub_dir).unwrap();
+    let mut rub = GrayImage::from_pixel(220, 220, Luma([22]));
+    stamp_arch(&mut rub, 90, 80, 236);
+    rub.save(rub_dir.join("rub-001.png")).unwrap();
+
+    let rub_json = dir.path().join("rub.json");
+    let out_rub = Command::new(epigraphy_bin())
+        .args([
+            "segment-scan",
+            "--pages-dir",
+            rub_dir.to_str().unwrap(),
+            "--query",
+            qpath.to_str().unwrap(),
+            "--polarity",
+            "light",
+            "--json-out",
+            rub_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_rub.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_rub.stderr)
+    );
+    let rdata: Value = serde_json::from_str(&std::fs::read_to_string(&rub_json).unwrap()).unwrap();
+    assert_eq!(rdata["polarity"], "light");
+    assert!(rdata["results"][0]["hits"][0]["score"].as_f64().unwrap() > 0.75);
+}
+
+#[test]
 fn test_cli_bench_end_to_end() {
     let dir = tempdir().unwrap();
     let json_out = dir.path().join("bench.json");
