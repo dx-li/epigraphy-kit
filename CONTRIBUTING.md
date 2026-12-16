@@ -1,5 +1,7 @@
 # Contributing to epigraphy-kit
 
+**English** | [简体中文](CONTRIBUTING.zh-CN.md)
+
 Thank you for your interest in contributing to `epigraphy-kit`!
 
 ## Development Setup

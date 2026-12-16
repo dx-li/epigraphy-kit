@@ -1,5 +1,7 @@
 # epigraphy-kit
 
+**English** | [简体中文](README.zh-CN.md)
+
 **Segmentation-free FFT ZNCC woodblock page scanning, illumination-compensated artifact ink extraction, and archaic script glyph matching for historical Chinese epigraphy.**
 
 [![CI](https://github.com/your-org/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/your-org/epigraphy-kit/actions/workflows/ci.yml)
@@ -174,6 +176,14 @@ src/epigraphy_kit/
 ### How the 5-Channel FFT ZNCC Scanner Works
 
 For each scanned page, `woodblock_scan.py` computes 5 continuous spatial maps (`[smoothed_ink, grad_0°, grad_45°, grad_90°, grad_135°]`) and precomputes local window sums and stabilized local standard deviations ($\sqrt{\text{Var}} + \epsilon$) via `scipy.signal.fftconvolve` **once per template size**, sharing them across all query glyphs. Each template channel is zero-mean and L2-normalized, so the weighted sum of FFT cross-correlations yields a true multi-channel Zero-Mean Normalized Cross-Correlation (ZNCC) map across every pixel on the page. An ink-mass gate rejects sparse dust specks and tiny regular-script gloss characters before spatial Non-Maximum Suppression (NMS) extracts the top peaks.
+
+---
+
+## Documentation
+
+- **Practical Workflow & Tuning Guide:** [docs/guide.md](docs/guide.md) | [中文指南 (docs/guide.zh-CN.md)](docs/guide.zh-CN.md)
+- **Algorithms & Architecture:** [docs/architecture.md](docs/architecture.md) | [算法与架构说明 (docs/architecture.zh-CN.md)](docs/architecture.zh-CN.md)
+- **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) | [贡献指南 (CONTRIBUTING.zh-CN.md)](CONTRIBUTING.zh-CN.md)
 
 ---
 
