@@ -122,7 +122,7 @@ class ZiToolsClient:
         base_url: str = "https://zi.tools/api/zi/",
         timeout: float = 10.0,
         rate_limit_delay: float = 0.15,
-        user_agent: str = "epigraphy-kit/0.1 (research client)",
+        user_agent: str = "epigraphy-kit/0.2 (research client)",
         opener: Callable[[urllib.request.Request, float], bytes] | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir)

@@ -65,6 +65,7 @@ class ScanConfig:
     channel_weights: tuple[float, ...] = DEFAULT_CHANNEL_WEIGHTS
     min_score: float = 0.35
     ink_mass_ratio: float = 0.35
+    max_ink_mass_ratio: float | None = None
     variance_floor: float = 0.50
     nms_radius: int = 18
     max_hits_per_page: int = 4
@@ -73,6 +74,28 @@ class ScanConfig:
     workers: int = 4
     page_config: PageExtractConfig = field(default_factory=PageExtractConfig)
     artifact_config: ArtifactExtractConfig = field(default_factory=ArtifactExtractConfig)
+
+
+@dataclass(frozen=True)
+class PageCooccurrence:
+    """Aggregate multi-glyph co-occurrence ranking entry for a single scanned page."""
+
+    page: str
+    page_path: str
+    total_score: float
+    matched_queries: int
+    query_scores: dict[str, float]
+    query_hits: dict[str, ScanHit]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "page": self.page,
+            "page_path": self.page_path,
+            "total_score": round(float(self.total_score), 4),
+            "matched_queries": int(self.matched_queries),
+            "query_scores": {k: round(float(v), 4) for k, v in self.query_scores.items()},
+            "query_hits": {k: hit.to_dict() for k, hit in self.query_hits.items()},
+        }
 
 
 @dataclass(frozen=True)
@@ -192,6 +215,7 @@ def score_template_on_page(
     ink_sum: np.ndarray,
     denoms: Sequence[np.ndarray],
     ink_mass_ratio: float = 0.35,
+    max_ink_mass_ratio: float | None = None,
 ) -> np.ndarray:
     """Evaluate a 5-channel ZNCC score map for one template across a page via FFT."""
     h, w = page_chans[0].shape
@@ -201,6 +225,8 @@ def score_template_on_page(
         smap += wt * (num / den)
     if ink_mass_ratio > 0.0:
         smap[ink_sum < template.ink_mass * ink_mass_ratio] = -1.0
+    if max_ink_mass_ratio is not None and max_ink_mass_ratio > 0.0:
+        smap[ink_sum > template.ink_mass * max_ink_mass_ratio] = -1.0
     return smap
 
 
@@ -234,7 +260,12 @@ def scan_single_page(
                 continue
             ink_sum, denoms = stats[size_key]
             smap = score_template_on_page(
-                page_chans, tmpl, ink_sum, denoms, ink_mass_ratio=cfg.ink_mass_ratio
+                page_chans,
+                tmpl,
+                ink_sum,
+                denoms,
+                ink_mass_ratio=cfg.ink_mass_ratio,
+                max_ink_mass_ratio=cfg.max_ink_mass_ratio,
             )
             if smap.size == 0:
                 continue
@@ -304,24 +335,75 @@ def prepare_query_templates(
     return templates, crops
 
 
-def scan_woodblock_pages(
+def rank_page_cooccurrence(
+    hits_by_query: Mapping[str, Sequence[ScanHit]],
+    *,
+    min_query_score: float = 0.0,
+    top_k: int = 20,
+) -> list[PageCooccurrence]:
+    """Rank pages by aggregate multi-glyph co-occurrence score across all queries.
+
+    For each page, takes the highest-scoring detection of each query glyph (if its
+    score is at least ``min_query_score``) and sums them to surface single vessels,
+    stelae, or woodblock plates that contain multiple query characters together.
+    """
+    query_names = list(hits_by_query.keys())
+    page_best: dict[str, dict[str, ScanHit]] = {}
+    page_paths: dict[str, str] = {}
+
+    for qname, hits in hits_by_query.items():
+        for hit in hits:
+            if hit.score < min_query_score:
+                continue
+            page_paths[hit.page] = hit.page_path
+            qmap = page_best.setdefault(hit.page, {})
+            prev = qmap.get(qname)
+            if prev is None or hit.score > prev.score:
+                qmap[qname] = hit
+
+    ranked: list[PageCooccurrence] = []
+    for page, qmap in page_best.items():
+        q_scores = {q: (float(qmap[q].score) if q in qmap else 0.0) for q in query_names}
+        total = float(sum(q_scores.values()))
+        matched = sum(1 for q in query_names if q in qmap)
+        ranked.append(
+            PageCooccurrence(
+                page=page,
+                page_path=page_paths[page],
+                total_score=total,
+                matched_queries=matched,
+                query_scores=q_scores,
+                query_hits=dict(qmap),
+            )
+        )
+
+    ranked.sort(key=lambda item: (-item.total_score, -item.matched_queries, item.page))
+    return ranked[:top_k]
+
+
+def scan_woodblock_cooccurrence(
     query_paths: Mapping[str, PathLike[str] | str],
     page_paths: Sequence[PathLike[str] | str],
     config: ScanConfig | None = None,
+    *,
+    top_k_pages: int = 20,
+    min_query_score: float = 0.0,
     progress_callback: Callable[[int, int], None] | None = None,
-) -> dict[str, list[ScanHit]]:
-    """Scan a collection of woodblock page images for one or more query glyphs.
+) -> tuple[dict[str, list[ScanHit]], list[PageCooccurrence]]:
+    """Scan pages for multiple query glyphs and rank pages by multi-glyph co-occurrence.
 
-    Uses a worker process pool when ``config.workers > 1`` and multiple pages are
-    provided, sharing per-page FFT variance statistics across all queries.
+    Unlike calling ``rank_page_cooccurrence`` on globally truncated ``scan_woodblock_pages``
+    output, this preserves every page's per-query best hit before truncating per-query
+    lists to ``config.top_k_global``.
     """
     cfg = config or ScanConfig()
     pages = [str(Path(p)) for p in page_paths]
     query_templates, _ = prepare_query_templates(query_paths, cfg)
     all_hits: dict[str, list[ScanHit]] = {q: [] for q in query_paths}
+    per_page_hits: dict[str, list[ScanHit]] = {q: [] for q in query_paths}
 
     if not pages:
-        return all_hits
+        return all_hits, []
 
     total = len(pages)
     if cfg.workers <= 1 or total == 1:
@@ -329,6 +411,8 @@ def scan_woodblock_pages(
             res = scan_single_page(p, query_templates, cfg)
             for q in query_paths:
                 all_hits[q].extend(res[q])
+                if res[q]:
+                    per_page_hits[q].append(res[q][0])
             if progress_callback is not None:
                 progress_callback(idx, total)
     else:
@@ -344,13 +428,42 @@ def scan_woodblock_pages(
             ):
                 for q in query_paths:
                     all_hits[q].extend(res[q])
+                    if res[q]:
+                        per_page_hits[q].append(res[q][0])
                 if progress_callback is not None:
                     progress_callback(idx, total)
 
     for q in query_paths:
         all_hits[q].sort(key=lambda h: h.score, reverse=True)
         all_hits[q] = all_hits[q][: cfg.top_k_global]
-    return all_hits
+
+    cooccurrence = rank_page_cooccurrence(
+        per_page_hits,
+        min_query_score=min_query_score,
+        top_k=top_k_pages,
+    )
+    return all_hits, cooccurrence
+
+
+def scan_woodblock_pages(
+    query_paths: Mapping[str, PathLike[str] | str],
+    page_paths: Sequence[PathLike[str] | str],
+    config: ScanConfig | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> dict[str, list[ScanHit]]:
+    """Scan a collection of woodblock page images for one or more query glyphs.
+
+    Uses a worker process pool when ``config.workers > 1`` and multiple pages are
+    provided, sharing per-page FFT variance statistics across all queries.
+    """
+    hits, _ = scan_woodblock_cooccurrence(
+        query_paths=query_paths,
+        page_paths=page_paths,
+        config=config,
+        top_k_pages=0,
+        progress_callback=progress_callback,
+    )
+    return hits
 
 
 def calibrate_page(
@@ -373,6 +486,7 @@ def calibrate_page(
         channel_weights=base_cfg.channel_weights,
         min_score=-1.0,
         ink_mass_ratio=base_cfg.ink_mass_ratio,
+        max_ink_mass_ratio=base_cfg.max_ink_mass_ratio,
         variance_floor=base_cfg.variance_floor,
         nms_radius=base_cfg.nms_radius,
         max_hits_per_page=top_k,
@@ -411,13 +525,15 @@ def calibrate_page(
 def export_hits_json(
     results: Mapping[str, Sequence[ScanHit]],
     output_path: PathLike[str] | str,
+    cooccurrence_pages: Sequence[PageCooccurrence] | None = None,
 ) -> Path:
-    """Serialize scan hits to a human-readable JSON file."""
+    """Serialize scan hits (and optional page co-occurrence rankings) to a JSON file."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        name: [hit.to_dict() for hit in hits]
-        for name, hits in results.items()
-    }
+    payload: dict[str, object] = {}
+    if cooccurrence_pages is not None:
+        payload["top_cooccurrence_pages"] = [item.to_dict() for item in cooccurrence_pages]
+    for name, hits in results.items():
+        payload[name] = [hit.to_dict() for hit in hits]
     out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return out

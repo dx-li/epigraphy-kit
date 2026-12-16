@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "epigraphy-kit"
-version = "0.1.0"
-description = "Segmentation-free FFT ZNCC woodblock scanner, illumination-compensated artifact ink extractor, and archaic script glyph matcher for historical Chinese epigraphy."
+version = "0.2.0"
+description = "Segmentation-free FFT ZNCC woodblock scanner, skeleton-normalized 8-orientation seal matcher, CODH Tensho ZIP streamer, CJK IDS structural searcher, and archaic script toolkit for historical Chinese epigraphy."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -18,6 +18,9 @@ keywords = [
     "chinese",
     "woodblock",
     "seal-script",
+    "tensho",
+    "skeletonization",
+    "cjk-ids",
     "computer-vision",
     "zncc",
     "fft",
@@ -43,8 +46,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+skeleton = [
+    "scikit-image>=0.22.0",
+]
+all = [
+    "scikit-image>=0.22.0",
+]
 dev = [
     "pytest>=8.0.0",
+    "scikit-image>=0.22.0",
 ]
 
 [project.urls]

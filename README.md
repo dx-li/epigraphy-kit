@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Segmentation-free FFT ZNCC woodblock page scanning, illumination-compensated artifact ink extraction, and archaic script glyph matching for historical Chinese epigraphy.**
+**Segmentation-free FFT ZNCC woodblock & rubbing scanning with multi-glyph co-occurrence, skeleton-normalized 8-orientation seal matching, ROIS-DS CODH *Tensho* ZIP streaming, split-register part matching, and CJK IDS structural search for historical Chinese epigraphy.**
 
 [![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
@@ -12,20 +12,21 @@
 
 ## Motivation
 
-Deciphering stylized archaic inscriptions—hand-painted seal script on curved porcelain, cast bronze graphs, carved stone rubbings, or decorative woodblock variants—against historical paleographic compendia (*Liushu Tong* 六書通, *Guwen Si Sheng Yun* 古文四聲韻, *Jinshi Dazidian*, etc.) breaks standard OCR pipelines:
+Deciphering stylized archaic inscriptions—hand-painted seal script on curved porcelain, cast bronze graphs, carved stone rubbings, vermilion red seal impressions, or decorative woodblock variants—against historical paleographic compendia (*Liushu Tong* 六書通, *Guwen Si Sheng Yun* 古文四聲韻, *Jiguzhai Zhongding Yiqi Kuanshi* 積古齋鐘鼎彝器款識, ROIS-DS CODH *Tensho* archives, etc.) breaks standard OCR pipelines:
 
 - **Curved & unevenly lit artifacts** defeat global thresholding because specular highlights and shadow gradients span a wider brightness range than the ink strokes themselves.
+- **Vermilion red seal ink & varying brush weights** cause standard grayscale matchers to lose contrast on red impressions and confuse thick bronze/seal strokes with fine woodblock cuts.
 - **Historical woodblock dictionary scans** mix tiny double-column regular-script commentary (*kaishu* glosses) with larger seal/archaic headforms, faded ruling lines, foxing, and split radicals—causing bounding-box segmenters to miss or shatter target glyphs.
-- **Hand-painted calligraphic variance** shifts stroke thickness and aspect ratio relative to carved woodblock blocks or digital fonts.
+- **Vertical compression & hybrid studio adaptations** deform upper/lower compound proportions relative to orthodox dictionary prototypes.
 
-`epigraphy-kit` solves these problems with fast, zero-training, classical computer vision primitives built purely on `numpy`, `scipy`, `Pillow`, and `fontTools`:
+`epigraphy-kit` solves these problems with fast, zero-training, classical computer vision & structural search primitives built on `numpy`, `scipy`, `Pillow`, `fontTools`, and optional `scikit-image`:
 
 1. **Illumination-compensated ink extraction (`preprocess.py`)** — Local Gaussian background subtraction + percentile adaptive thresholding + connected-component border filtering for curved artifacts, plus aged-paper background removal for woodblock scans and framed-column glyph segmentation.
-2. **5-Channel Sliding-Window FFT ZNCC (`features.py`, `woodblock_scan.py`)** — Combines smoothed ink intensity with 4 undirected Sobel stroke-orientation channels (`0°`, `45°`, `90°`, `135°`), stabilized local-variance normalization, and ink-mass gating to scan hundreds of unsegmented woodblock pages in seconds across multiple CPU cores—without brittle OCR or box segmentation.
-3. **Ground-Truth Calibration (`calibrate`)** — Measure rank and IoU of known inscription characters on known dictionary pages before scanning an entire volume.
-4. **TrueType/OpenType Seal Font Indexer (`font_match.py`)** — Indexes any CJK `.ttf`/`.otf` seal or archaic script font into compact vectorized multi-scale blurred NCC + orientation descriptors for millisecond shift-tolerant matching.
-5. **Polite Cached Archaic Corpus Client (`corpus_fetch.py`)** — Queries public paleographic endpoints (e.g. `zi.tools` *chuanchao*, *jinwen*, *chujian*, *jiaguwen* forms) with local JSON disk caching, rate limiting, and script filtering.
-6. **Visual Contact Sheets (`sheets.py`)** — Automatically renders inspection grids pairing each candidate match with its surrounding vertical woodblock column context (critical for reading headword glosses!) and cross-platform CJK labels.
+2. **5-Channel Sliding-Window FFT ZNCC + Multi-Glyph Co-Occurrence (`features.py`, `woodblock_scan.py`)** — Combines smoothed ink intensity with 4 undirected Sobel stroke-orientation channels (`0°`, `45°`, `90°`, `135°`), stabilized local-variance normalization, lower/upper ink-mass gating, and multi-glyph page co-occurrence ranking to pinpoint single vessels/plates containing multiple query glyphs across hundreds of unsegmented pages.
+3. **Skeleton-Normalized 8-Orientation Gradient & Split-Register Part Matcher (`skeleton_match.py`)** — Uses `min(R, G, B)` channel extraction (making vermilion red seal ink match black ink), tight aspect-stretched skeletonization + uniform dilation, Euclidean distance-field soft overlap, and 8-orientation Sobel HOG (`1344-d`) with shift-tolerant scoring and aspect-ratio gating. Includes an overlapping **upper/lower split-register matcher** (`match_split_register`) that scores top and bottom radicals independently to survive vertical stretching and hybrid variants.
+4. **ROIS-DS CODH *Tensho* ZIP Archive Streamer (`codh_match.py`)** — Streams directly from CODH *Tensho* `TE*.zip` archives via `zipfile` (never unpacking tens of thousands of tiny JPEGs), parses `U+XXXX` codepoints and book titles (*Jinshi Yunfu*, *Han Jian*, *Han Yin Fen Yun*, *Xinzuan Zhuanshu Zidian*, *Chaoyangge*, etc.), and supports both full-archive multiprocessing search and instant targeted character-pool ranking.
+5. **CJK IDS Structural Decomposition Searcher (`ids_search.py`)** — Parses `cjkvi-ids` `ids.txt` (local file or auto-downloaded cache) into structural ASTs to filter Unicode characters by layout operators (`⿱`, `⿳`, `⿸`, `⿲`, etc.), positional component slots (top/bottom/left/right/enclosing/enclosed), recursive component expansion, and Unicode CJK blocks (`BMP`, `ExtA`–`ExtI`).
+6. **Ground-Truth Calibration (`calibrate`)**, **TTF/OTF Seal Font Indexer (`font_match.py`)**, **Polite Cached Archaic Corpus Client (`corpus_fetch.py`)**, and **Visual Contact Sheets (`sheets.py`)** with vertical column context, skeleton overlays, and cross-platform CJK labels.
 
 ---
 
@@ -34,7 +35,12 @@ Deciphering stylized archaic inscriptions—hand-painted seal script on curved p
 ### With `uv` (recommended)
 
 ```bash
+# Install with scikit-image for fast Cython morphological skeletonization (recommended)
+uv pip install -e ".[skeleton]"
+
+# Or minimal core install (uses built-in pure-NumPy Zhang-Suen thinning fallback)
 uv pip install -e .
+
 # Or run directly without installing globally:
 uv run epigraphy-kit --help
 ```
@@ -44,7 +50,7 @@ uv run epigraphy-kit --help
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -e .
+pip install -e ".[skeleton]"
 ```
 
 > **Optional dependency for direct PDF scanning:** `scan-woodblock --pdf` uses `pdftoppm` from Poppler (`brew install poppler` on macOS, `apt install poppler-utils` on Ubuntu/Debian). Scanning pre-rendered PNG/TIFF/JPEG page directories requires no external binaries.
@@ -53,7 +59,7 @@ pip install -e .
 
 ## Quick-Start CLI
 
-`epigraphy-kit` exposes five subcommands:
+`epigraphy-kit` exposes eight subcommands:
 
 ### 1. Extract ink from a curved artifact or aged woodblock page (`extract`)
 
@@ -71,8 +77,6 @@ epigraphy-kit extract page_042.png -o page_042_ink.png --mode page
 
 ### 2. Calibrate on a known character & woodblock page (`calibrate`)
 
-Verify your template heights, aspect tolerances, and ink-mass gate on a known ground-truth glyph before running a full multi-hundred-page scan:
-
 ```bash
 epigraphy-kit calibrate \
   --query crops/known_char.png \
@@ -82,18 +86,20 @@ epigraphy-kit calibrate \
   --sheet calibration_preview.png
 ```
 
-### 3. Scan an entire woodblock volume (`scan-woodblock`)
+### 3. Scan woodblock / rubbing books & rank multi-glyph page co-occurrence (`scan-woodblock`)
 
 ```bash
-# Scan a directory of page images across 4 worker processes
+# Multi-query scan across a rubbing or woodblock book (automatically ranks multi-glyph co-occurrence pages!)
 epigraphy-kit scan-woodblock \
-  --queries crops/glyph_1.png crops/glyph_2.png \
-  --pages-dir ./woodblock_pages \
+  --queries crops/glyph_1.png crops/glyph_2.png crops/glyph_3.png \
+  --pages-dir ./rubbing_pages \
   --out-dir ./scan_results \
-  --heights 24 29 \
+  --heights 30 42 54 \
   --aspect-factors 0.88 1.04 \
   --min-score 0.35 \
   --ink-mass-ratio 0.35 \
+  --max-ink-mass-ratio 2.2 \
+  --cooccurrence-top-k 20 \
   --workers 4
 
 # Or render directly from a historical PDF archive via pdftoppm
@@ -103,9 +109,61 @@ epigraphy-kit scan-woodblock \
   --out-dir ./scan_results
 ```
 
-Outputs `scan_summary.json` plus a high-resolution visual contact sheet (`sheet_<query>.png`) showing each top detection's zoomed glyph crop alongside its surrounding vertical woodblock column context with a red bounding box.
+Outputs `scan_summary.json` (including `top_cooccurrence_pages` when scanning 2+ queries or passing `--cooccurrence`) plus visual contact sheets (`sheet_<query>.png`) showing each top detection's zoomed glyph alongside its vertical column context.
 
-### 4. Match against a TrueType/OpenType seal or archaic font (`match-font`)
+### 4. Search CJK characters by IDS structural decomposition (`ids-search`)
+
+```bash
+# Find BMP/ExtA characters with ⿸ (upper-left surround) and 虍 enclosing radical, saving a pool file
+epigraphy-kit ids-search \
+  --ids-file ./ids.txt \
+  --operators "⿸" \
+  --enclosing "虍" \
+  --blocks BMP ExtA \
+  -o tiger_candidates.txt
+
+# Recursive decomposition search (e.g. top 宀 + bottom containing 田 anywhere inside its sub-components)
+epigraphy-kit ids-search \
+  --cache-path ~/.cache/epigraphy-kit/ids.txt \
+  --operators "⿱" \
+  --top "宀" \
+  --bottom "田" \
+  --recursive \
+  --blocks BMP \
+  -o roof_field.json
+```
+
+### 5. Stream & match ROIS-DS CODH *Tensho* ZIP archives (`match-codh`)
+
+```bash
+# Full-archive skeleton-normalized 8-orientation HOG search across multiple CODH TE*.zip archives
+epigraphy-kit match-codh \
+  --zips ./codh/TE00001.zip ./codh/TE00002.zip ./codh/TE00005.zip \
+  --queries crops/glyph_1.png crops/glyph_2.png \
+  --expected 富 虎 \
+  --out-dir ./codh_results \
+  --workers 4
+
+# Targeted character-pool ranking (pipe directly from ids-search!)
+epigraphy-kit match-codh \
+  --zips ./codh/TE00001.zip ./codh/TE00024.zip \
+  --chars-file tiger_candidates.txt \
+  --queries crops/glyph_1.png \
+  --out-dir ./codh_pool_results
+```
+
+### 6. Split-register (upper/lower) part-based skeleton matching (`match-parts`)
+
+```bash
+# Independently score upper 55%, lower 55%, and joint combined registers against CODH ZIPs or an image dir
+epigraphy-kit match-parts \
+  --zips ./codh/TE00001.zip ./codh/TE00005.zip \
+  --queries crops/glyph_1.png \
+  --upper-frac 0.55 --lower-frac 0.55 \
+  --out-dir ./parts_results
+```
+
+### 7. Match against a TrueType/OpenType seal or archaic font (`match-font`)
 
 ```bash
 epigraphy-kit match-font \
@@ -115,11 +173,11 @@ epigraphy-kit match-font \
   --top-k 24
 ```
 
-### 5. Fetch & match cached archaic glyph forms (`fetch-corpus`)
+### 8. Fetch & match cached archaic glyph forms (`fetch-corpus`)
 
 ```bash
 epigraphy-kit fetch-corpus \
-  --chars "虎盧虛虞處虔獻" \
+  --chars-file tiger_candidates.txt \
   --cache-dir ./zitools_cache \
   --scripts chuanchao jinwen chujian qinjian \
   --queries crops/glyph_1.png \
@@ -134,28 +192,33 @@ epigraphy-kit fetch-corpus \
 
 ```python
 from epigraphy_kit import (
+    CodhIndex,
+    IdsIndex,
     ScanConfig,
-    build_woodblock_sheet,
-    calibrate_page,
-    extract_artifact_ink,
-    scan_woodblock_pages,
+    build_codh_sheet,
+    scan_woodblock_cooccurrence,
 )
 
-# 1. Single-page calibration
-cal = calibrate_page("crops/query.png", "pages/p-120.png", expected_box=(210, 145, 28, 30))
-print(f"Matched rank: {cal.matched_rank}, best IoU: {cal.best_iou:.3f}")
+# 1. Build a structurally constrained candidate pool from cjkvi-ids
+ids = IdsIndex.load_or_download("~/.cache/epigraphy-kit/ids.txt")
+pool = ids.search_chars(operators="⿱", top="宀", bottom="田", recursive=True, blocks=["BMP"])
 
-# 2. Full volume scan
-cfg = ScanConfig(heights=(24, 29), aspect_factors=(0.88, 1.04), workers=4)
-hits = scan_woodblock_pages(
-    query_paths={"glyph_1": "crops/query.png"},
-    page_paths=["pages/p-004.png", "pages/p-005.png"],
+# 2. Stream CODH Tensho ZIP archives directly & run skeleton-normalized 8-orientation matching
+codh = CodhIndex.from_zips(["codh/TE00001.zip", "codh/TE00005.zip"], char_pool=pool, workers=4)
+matches, exp_rank, qskel = codh.match_with_calibration("crops/query.png", top_k=24)
+build_codh_sheet("query", "crops/query.png", matches, "out/codh_query.png", query_skeleton=qskel)
+
+# 3. Split-register upper/lower matching (resilient to vertical stretching & hybrid radicals)
+parts = codh.match_split_register("crops/query.png", upper_frac=0.55, lower_frac=0.55, top_k=10)
+
+# 4. Multi-glyph page co-occurrence scan across a woodblock rubbing compendium
+cfg = ScanConfig(heights=(30, 42, 54), max_ink_mass_ratio=2.2, workers=4)
+hits, cooc_pages = scan_woodblock_cooccurrence(
+    query_paths={"g1": "crops/g1.png", "g2": "crops/g2.png"},
+    page_paths=["pages/p-025.png", "pages/p-026.png"],
     config=cfg,
 )
-
-# 3. Render visual contact sheet with column context
-ink = extract_artifact_ink("crops/query.png")
-build_woodblock_sheet("glyph_1", "crops/query.png", hits["glyph_1"], "out/sheet_glyph_1.png", query_ink=ink)
+print(cooc_pages[0].page, cooc_pages[0].total_score)
 ```
 
 ---
@@ -166,16 +229,15 @@ build_woodblock_sheet("glyph_1", "crops/query.png", hits["glyph_1"], "out/sheet_
 src/epigraphy_kit/
 ├── preprocess.py     # Illumination-compensated artifact & page ink extraction, square normalization, framed woodblock segmentation
 ├── features.py       # 5-channel ink + Sobel gradient maps, ZNCC template builder, multi-scale glyph descriptors
-├── woodblock_scan.py # Multiprocessing FFT ZNCC scanner, local variance & ink-mass gating, NMS, calibration, pdftoppm helper
+├── woodblock_scan.py # Multiprocessing FFT ZNCC scanner, lower/upper ink-mass gating, multi-glyph page co-occurrence, NMS, calibration
+├── skeleton_match.py # min(R,G,B) red-seal binarizer, aspect-stretched skeletonization, distance-field + 8-orient HOG, split-register part matcher
+├── codh_match.py     # ROIS-DS CODH Tensho TE*.zip streaming indexer, U+XXXX parser, full & pool-filtered matching
+├── ids_search.py     # cjkvi-ids ids.txt AST parser & structural decomposition searcher (operators, slots, recursion, Unicode blocks)
 ├── font_match.py     # TrueType/OpenType (.ttf/.otf) CJK font indexer & vectorized shift-tolerant matcher
 ├── corpus_fetch.py   # Polite, disk-cached archaic corpus client (zi.tools) & glyph matcher
-├── sheets.py         # Visual contact sheets (woodblock column context, calibration, font, corpus, side-by-side comparison)
+├── sheets.py         # Visual contact sheets (woodblock column context, CODH skeleton, 3-band split-register, calibration, font, corpus)
 └── cli.py            # `epigraphy-kit` command-line interface
 ```
-
-### How the 5-Channel FFT ZNCC Scanner Works
-
-For each scanned page, `woodblock_scan.py` computes 5 continuous spatial maps (`[smoothed_ink, grad_0°, grad_45°, grad_90°, grad_135°]`) and precomputes local window sums and stabilized local standard deviations ($\sqrt{\text{Var}} + \epsilon$) via `scipy.signal.fftconvolve` **once per template size**, sharing them across all query glyphs. Each template channel is zero-mean and L2-normalized, so the weighted sum of FFT cross-correlations yields a true multi-channel Zero-Mean Normalized Cross-Correlation (ZNCC) map across every pixel on the page. An ink-mass gate rejects sparse dust specks and tiny regular-script gloss characters before spatial Non-Maximum Suppression (NMS) extracts the top peaks.
 
 ---
 
@@ -189,18 +251,18 @@ For each scanned page, `woodblock_scan.py` computes 5 continuous spatial maps (`
 
 ## Development & Testing
 
-All tests run 100% offline using purely synthetic generated artifact images, synthetic aged woodblock pages with planted glyphs, mock HTTP openers, and a dynamically constructed minimal TrueType font via `fontTools`:
+All tests run 100% offline using purely synthetic generated artifact images, synthetic vermilion red & black seal glyphs inside in-memory ZIP archives, synthetic multi-glyph woodblock pages, synthetic `ids.txt` decompositions, mock HTTP openers, and a dynamically constructed minimal TrueType font via `fontTools`:
 
 ```bash
-uv run --with pytest pytest -v
+uv run --extra dev pytest -v
 ```
 
 ---
 
 ## Ethical Use & Citations for Historical Archives
 
-- **Respect public digitization projects and APIs:** When querying public paleographic resources such as [zi.tools](https://zi.tools), keep `--workers` modest (default `4` or lower), maintain a polite `--delay`, and preserve your local `--cache-dir` across runs so characters are fetched at most once.
-- **Cite your primary sources:** When publishing epigraphic identifications aided by `epigraphy-kit`, cite the underlying woodblock edition, museum/archive scan (e.g., Harvard-Yenching Library, National Library of China, Internet Archive, CTEXT), font author, or paleographic database—and always verify algorithmic top-K candidates visually against the original column glosses and philological scholarship.
+- **Respect public digitization projects and APIs:** When querying public paleographic resources such as [zi.tools](https://zi.tools), [ROIS-DS CODH](https://codh.rois.ac.jp/), or [cjkvi-ids](https://github.com/cjkvi/cjkvi-ids), keep `--workers` modest (default `4` or lower), maintain a polite `--delay`, and preserve your local cache files across runs.
+- **Cite your primary sources:** When publishing epigraphic identifications aided by `epigraphy-kit`, cite the underlying woodblock edition, museum/archive scan (e.g., ROIS-DS CODH *Tensho* Dataset, Harvard-Yenching Library, National Library of China, Internet Archive, CTEXT), font author, or paleographic database—and always verify algorithmic top-K candidates visually against the original column glosses and philological scholarship.
 
 ## License
 
