@@ -6,6 +6,7 @@ use crate::preprocess::{
     dilate_binary_cross, gaussian_blur_f32, normalize_square_stretch, shift_f32, skeletonize,
     tight_bbox, BBox, BinaryMask, GrayImageF32, ThinningMethod,
 };
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
@@ -56,6 +57,10 @@ pub struct DescriptorConfig {
     pub compute_3band: bool,
     pub aspect_tolerance: f32,
     pub aspect_penalty: f32,
+    /// Spatial & register weight for the upper half (default `1.0`).
+    pub top_weight: f32,
+    /// Spatial & register weight for the lower half (default `1.0`).
+    pub bot_weight: f32,
 }
 
 impl Default for DescriptorConfig {
@@ -76,8 +81,55 @@ impl Default for DescriptorConfig {
             compute_3band: false,
             aspect_tolerance: 1.8,
             aspect_penalty: 0.06,
+            top_weight: 1.0,
+            bot_weight: 1.0,
         }
     }
+}
+
+impl DescriptorConfig {
+    /// Validate that `top_weight` and `bot_weight` are finite, non-negative, and not both zero.
+    pub fn validate_weights(&self) -> Result<()> {
+        validate_register_weights(self.top_weight, self.bot_weight)
+    }
+}
+
+/// Validate upper/lower register weights: both must be finite, >= 0.0, and sum > 0.0.
+pub fn validate_register_weights(top_weight: f32, bot_weight: f32) -> Result<()> {
+    if !top_weight.is_finite() || !bot_weight.is_finite() {
+        return Err(anyhow!(
+            "register weights must be finite numbers, got top_weight={top_weight}, bot_weight={bot_weight}"
+        ));
+    }
+    if top_weight < 0.0 || bot_weight < 0.0 {
+        return Err(anyhow!(
+            "register weights must be >= 0.0, got top_weight={top_weight}, bot_weight={bot_weight}"
+        ));
+    }
+    if top_weight + bot_weight <= 1e-6 {
+        return Err(anyhow!(
+            "at least one of --top-weight or --bot-weight must be > 0.0"
+        ));
+    }
+    Ok(())
+}
+
+/// Return true if upper/lower register weighting deviates from uniform (`top_weight == bot_weight`).
+#[inline]
+pub fn has_custom_register_weights(top_weight: f32, bot_weight: f32) -> bool {
+    (top_weight - bot_weight).abs() > 1e-6
+}
+
+/// Map `(top_weight, bot_weight)` onto the 7 spatial rows of the `7 x 7` descriptor grid.
+///
+/// Rows `0..3` receive `top_weight`, middle row `3` receives `0.5 * (top_weight + bot_weight)`,
+/// and rows `4..7` receive `bot_weight`.
+#[inline]
+pub fn spatial_row_weights(top_weight: f32, bot_weight: f32) -> [f32; DESC_GRID] {
+    let tw = top_weight.max(0.0);
+    let bw = bot_weight.max(0.0);
+    let mid = 0.5 * (tw + bw);
+    [tw, tw, tw, mid, bw, bw, bw]
 }
 
 /// Complete `5 x 7 x 7 = 245-d` descriptor bundle for a glyph.
@@ -104,6 +156,13 @@ pub struct QueryDescriptors {
     pub aspect: f32,
 }
 
+/// Precomputed shifted query descriptors for both original and optional mirrored (`反書`) orientations.
+#[derive(Clone, Debug)]
+pub struct DualQueryDescriptors {
+    pub orig: QueryDescriptors,
+    pub mirrored: Option<QueryDescriptors>,
+}
+
 /// Detailed score breakdown across full and split registers.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
@@ -111,6 +170,8 @@ pub struct ScoreBreakdown {
     pub full_score: f32,
     pub top_score: f32,
     pub bot_score: f32,
+    #[serde(default)]
+    pub mirrored: bool,
 }
 
 /// SIMD-friendly unrolled dot product over 245-element descriptor vectors.
@@ -188,7 +249,8 @@ pub fn prepare_thick_skeleton(
     Some((thick.to_f32(), aspect))
 }
 
-/// Compute a single unit-L2-norm `5 x 7 x 7 = 245-d` descriptor from a thick skeleton canvas.
+/// Compute a single unit-L2-norm `5 x 7 x 7 = 245-d` descriptor from a thick skeleton canvas
+/// with uniform spatial grid weights.
 ///
 /// Channel 0: smoothed thinned stroke density pooled on a `7 x 7` spatial grid.
 /// Channels 1..4: 4 undirected Sobel gradient orientation bins (`0°, 45°, 90°, 135°`)
@@ -196,6 +258,35 @@ pub fn prepare_thick_skeleton(
 pub fn compute_descriptor_from_canvas(
     thick: &GrayImageF32,
     cfg: &DescriptorConfig,
+) -> [f32; DESC_DIM] {
+    compute_descriptor_from_canvas_weighted(thick, cfg, None)
+}
+
+/// Compute a full-glyph `245-d` descriptor applying `cfg.top_weight` / `cfg.bot_weight`
+/// spatial row weights to the `7 x 7` grid when custom register weights are configured.
+///
+/// When `top_weight == bot_weight` (default `1.0 / 1.0`), this is identical to
+/// `compute_descriptor_from_canvas`.
+pub fn compute_full_descriptor_from_canvas(
+    thick: &GrayImageF32,
+    cfg: &DescriptorConfig,
+) -> [f32; DESC_DIM] {
+    if has_custom_register_weights(cfg.top_weight, cfg.bot_weight) {
+        let rw = spatial_row_weights(cfg.top_weight, cfg.bot_weight);
+        compute_descriptor_from_canvas_weighted(thick, cfg, Some(&rw))
+    } else {
+        compute_descriptor_from_canvas_weighted(thick, cfg, None)
+    }
+}
+
+/// Compute a `5 x 7 x 7 = 245-d` descriptor with optional per-row spatial weights `[f32; 7]`.
+///
+/// Row weights apply weighted mean centering and `sqrt(w_row)` cell scaling before L2 normalization,
+/// so the dot product of two weighted unit descriptors equals their exact weighted Pearson cosine.
+pub fn compute_descriptor_from_canvas_weighted(
+    thick: &GrayImageF32,
+    cfg: &DescriptorConfig,
+    row_weights: Option<&[f32; DESC_GRID]>,
 ) -> [f32; DESC_DIM] {
     let w = thick.width;
     let h = thick.height;
@@ -268,10 +359,14 @@ pub fn compute_descriptor_from_canvas(
         }
     }
 
-    // Zero-mean & L2-normalize channel 0 (thinned density)
-    normalize_block(&mut out[0..DESC_CELLS], cfg.density_weight);
-    // Zero-mean & L2-normalize channels 1..4 (4-orientation Sobel HOG) jointly
-    normalize_block(&mut out[DESC_CELLS..DESC_DIM], cfg.orient_weight);
+    // Zero-mean & L2-normalize channel 0 (thinned density) and channels 1..4 (Sobel HOG)
+    if let Some(rw) = row_weights {
+        normalize_block_weighted(&mut out[0..DESC_CELLS], cfg.density_weight, rw);
+        normalize_block_weighted(&mut out[DESC_CELLS..DESC_DIM], cfg.orient_weight, rw);
+    } else {
+        normalize_block(&mut out[0..DESC_CELLS], cfg.density_weight);
+        normalize_block(&mut out[DESC_CELLS..DESC_DIM], cfg.orient_weight);
+    }
 
     // Final unit L2 normalization of the 245-d vector
     let norm = dot_245(&out, &out).sqrt();
@@ -306,6 +401,63 @@ fn normalize_block(slice: &mut [f32], weight: f32) {
     }
 }
 
+#[inline]
+fn normalize_block_weighted(slice: &mut [f32], weight: f32, row_weights: &[f32; DESC_GRID]) {
+    if slice.is_empty() {
+        return;
+    }
+    let n_ch = slice.len() / DESC_CELLS;
+    debug_assert_eq!(n_ch * DESC_CELLS, slice.len());
+
+    let mut w_sum = 0.0f32;
+    let mut val_sum = 0.0f32;
+    for ch in 0..n_ch {
+        let base = ch * DESC_CELLS;
+        for (cy, &rw) in row_weights.iter().enumerate() {
+            if rw <= 0.0 {
+                continue;
+            }
+            let row_base = base + cy * DESC_GRID;
+            for cx in 0..DESC_GRID {
+                val_sum += rw * slice[row_base + cx];
+                w_sum += rw;
+            }
+        }
+    }
+    if w_sum <= 1e-9 {
+        slice.fill(0.0);
+        return;
+    }
+    let mean = val_sum / w_sum;
+
+    let mut sq = 0.0f32;
+    for ch in 0..n_ch {
+        let base = ch * DESC_CELLS;
+        for (cy, &rw) in row_weights.iter().enumerate() {
+            let sqrt_rw = if rw > 0.0 { rw.sqrt() } else { 0.0 };
+            let row_base = base + cy * DESC_GRID;
+            for cx in 0..DESC_GRID {
+                let v = if rw > 0.0 {
+                    sqrt_rw * (slice[row_base + cx] - mean)
+                } else {
+                    0.0
+                };
+                slice[row_base + cx] = v;
+                sq += v * v;
+            }
+        }
+    }
+    let norm = sq.sqrt();
+    if norm > 1e-6 {
+        let scale = weight / norm;
+        for v in slice.iter_mut() {
+            *v *= scale;
+        }
+    } else {
+        slice.fill(0.0);
+    }
+}
+
 /// Crop a horizontal band `[y_frac_lo, y_frac_hi]` from a tightly cropped mask.
 fn crop_vertical_band(mask: &BinaryMask, bbox: BBox, y_frac_lo: f32, y_frac_hi: f32) -> BinaryMask {
     let ch = bbox.height();
@@ -328,7 +480,7 @@ pub fn compute_glyph_descriptor(
 ) -> Option<GlyphDescriptor245> {
     let bbox = tight_bbox(mask)?;
     let (full_canvas, aspect) = prepare_thick_skeleton(mask, cfg)?;
-    let full = compute_descriptor_from_canvas(&full_canvas, cfg);
+    let full = compute_full_descriptor_from_canvas(&full_canvas, cfg);
 
     // Overlapping upper & lower registers
     let top_mask = crop_vertical_band(mask, bbox, 0.0, cfg.upper_frac);
@@ -385,7 +537,7 @@ pub fn build_query_descriptors(
         .iter()
         .map(|&(dy, dx)| {
             let shifted = shift_f32(&full_canvas, dy, dx);
-            compute_descriptor_from_canvas(&shifted, cfg)
+            compute_full_descriptor_from_canvas(&shifted, cfg)
         })
         .collect();
 
@@ -443,6 +595,24 @@ pub fn build_query_descriptors(
     })
 }
 
+/// Precompute original and (when `mirror == true`) horizontally mirrored (`反書`) query descriptors once.
+///
+/// Avoids any redundant flipping or thinning inside candidate scanning hot loops.
+pub fn build_dual_query_descriptors(
+    mask: &BinaryMask,
+    cfg: &DescriptorConfig,
+    mirror: bool,
+) -> Option<DualQueryDescriptors> {
+    let orig = build_query_descriptors(mask, cfg)?;
+    let mirrored = if mirror {
+        let flipped = mask.flip_horizontal();
+        build_query_descriptors(&flipped, cfg)
+    } else {
+        None
+    };
+    Some(DualQueryDescriptors { orig, mirrored })
+}
+
 #[inline]
 fn best_shift_dot(shifts: &[[f32; DESC_DIM]], cand: &[f32; DESC_DIM]) -> f32 {
     let mut best = -1.0f32;
@@ -455,7 +625,7 @@ fn best_shift_dot(shifts: &[[f32; DESC_DIM]], cand: &[f32; DESC_DIM]) -> f32 {
     best
 }
 
-/// Score a candidate glyph against precomputed shifted query descriptors.
+/// Score a candidate glyph against precomputed shifted query descriptors (default uniform `1.0/1.0` weights).
 #[inline]
 pub fn score_candidate(
     query: &QueryDescriptors,
@@ -463,6 +633,31 @@ pub fn score_candidate(
     mode: MatchMode,
     aspect_tolerance: f32,
     aspect_penalty: f32,
+) -> ScoreBreakdown {
+    score_candidate_weighted(
+        query,
+        cand,
+        mode,
+        aspect_tolerance,
+        aspect_penalty,
+        1.0,
+        1.0,
+        false,
+    )
+}
+
+/// Score a candidate glyph against precomputed shifted query descriptors with decoupled upper/lower weights.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn score_candidate_weighted(
+    query: &QueryDescriptors,
+    cand: &GlyphDescriptor245,
+    mode: MatchMode,
+    aspect_tolerance: f32,
+    aspect_penalty: f32,
+    top_weight: f32,
+    bot_weight: f32,
+    mirrored: bool,
 ) -> ScoreBreakdown {
     let full_raw = best_shift_dot(&query.full_shifts, &cand.full);
     let top_raw = if query.has_top && cand.has_top {
@@ -488,7 +683,15 @@ pub fn score_candidate(
         MatchMode::Balanced => {
             let t = if top_raw > -0.99 { top_raw } else { full_raw };
             let b = if bot_raw > -0.99 { bot_raw } else { full_raw };
-            0.40 * full_raw + 0.30 * t + 0.30 * b - penalty * 0.5
+            let tw = top_weight.max(0.0);
+            let bw = bot_weight.max(0.0);
+            let wsum = tw + bw;
+            let (wt, wb) = if wsum > 1e-6 {
+                (0.60 * (tw / wsum), 0.60 * (bw / wsum))
+            } else {
+                (0.30, 0.30)
+            };
+            0.40 * full_raw + wt * t + wb * b - penalty * 0.5
         }
     };
 
@@ -497,7 +700,45 @@ pub fn score_candidate(
         full_score: full_raw,
         top_score: top_raw,
         bot_score: bot_raw,
+        mirrored,
     }
+}
+
+/// Score a candidate against both original and optional precomputed mirrored (`反書`) query descriptors,
+/// keeping the higher score and tagging `mirrored = true/false`.
+#[inline]
+pub fn score_candidate_dual(
+    query: &DualQueryDescriptors,
+    cand: &GlyphDescriptor245,
+    mode: MatchMode,
+    cfg: &DescriptorConfig,
+) -> ScoreBreakdown {
+    let orig_bd = score_candidate_weighted(
+        &query.orig,
+        cand,
+        mode,
+        cfg.aspect_tolerance,
+        cfg.aspect_penalty,
+        cfg.top_weight,
+        cfg.bot_weight,
+        false,
+    );
+    if let Some(ref mir_q) = query.mirrored {
+        let mir_bd = score_candidate_weighted(
+            mir_q,
+            cand,
+            mode,
+            cfg.aspect_tolerance,
+            cfg.aspect_penalty,
+            cfg.top_weight,
+            cfg.bot_weight,
+            true,
+        );
+        if mir_bd.score > orig_bd.score {
+            return mir_bd;
+        }
+    }
+    orig_bd
 }
 
 #[cfg(test)]
@@ -581,5 +822,190 @@ mod tests {
             s_same,
             s_diff
         );
+    }
+
+    fn make_asymmetric_glyph(size: usize) -> BinaryMask {
+        // Strongly left-right asymmetric glyph: left vertical spine + diagonal stroke (45°)
+        // + upper-right hook, so mirroring reverses both spatial mass and diagonal Sobel bin!
+        let mut m = BinaryMask::zeros(size, size);
+        // Left vertical spine
+        for y in 6..size - 6 {
+            for x in 10..15 {
+                m.set(x, y, true);
+            }
+        }
+        // Top-left to bottom-right diagonal leg
+        for i in 0..size - 16 {
+            for d in 0..4 {
+                m.set(12 + i + d, 8 + i, true);
+            }
+        }
+        // Middle bar extending only right
+        for y in size / 2 - 2..size / 2 + 2 {
+            for x in 10..size - 12 {
+                m.set(x, y, true);
+            }
+        }
+        m
+    }
+
+    fn make_compound_glyph(size: usize, upper_roof: bool, lower_box: bool) -> BinaryMask {
+        let mut m = BinaryMask::zeros(size, size);
+        if upper_roof {
+            // Distinct upper horizontal roof + center vertical crest
+            for y in 6..10 {
+                for x in 8..size - 8 {
+                    m.set(x, y, true);
+                }
+            }
+            for y in 10..26 {
+                for x in 8..12 {
+                    m.set(x, y, true);
+                }
+                for x in size - 12..size - 8 {
+                    m.set(x, y, true);
+                }
+                for x in size / 2 - 2..size / 2 + 2 {
+                    m.set(x, y, true);
+                }
+            }
+        } else {
+            // Distinct upper X diagonals
+            for i in 0..20 {
+                for d in 0..4 {
+                    m.set(12 + i + d, 6 + i, true);
+                    m.set(size - 13 - i - d, 6 + i, true);
+                }
+            }
+        }
+
+        if lower_box {
+            // Distinct lower closed box with center crossbar
+            for y in 36..40 {
+                for x in 12..size - 12 {
+                    m.set(x, y, true);
+                }
+            }
+            for y in 54..58 {
+                for x in 12..size - 12 {
+                    m.set(x, y, true);
+                }
+            }
+            for y in 36..58 {
+                for x in 12..16 {
+                    m.set(x, y, true);
+                }
+                for x in size - 16..size - 12 {
+                    m.set(x, y, true);
+                }
+            }
+            for y in 45..49 {
+                for x in 16..size - 16 {
+                    m.set(x, y, true);
+                }
+            }
+        } else {
+            // Distinct lower V-chevron
+            for i in 0..20 {
+                for d in 0..4 {
+                    m.set(12 + i + d, 36 + i, true);
+                    m.set(size - 13 - i - d, 36 + i, true);
+                }
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn test_dual_mirror_scoring_matches_reversed_asymmetric_glyph() {
+        let cfg = DescriptorConfig::default();
+        let orig = make_asymmetric_glyph(64);
+        let rev = orig.flip_horizontal();
+
+        let q_no_mirror = build_dual_query_descriptors(&orig, &cfg, false).unwrap();
+        let q_mirror = build_dual_query_descriptors(&orig, &cfg, true).unwrap();
+        let d_rev = compute_glyph_descriptor(&rev, &cfg).unwrap();
+        let d_orig = compute_glyph_descriptor(&orig, &cfg).unwrap();
+
+        let s_nomir = score_candidate_dual(&q_no_mirror, &d_rev, MatchMode::Balanced, &cfg);
+        let s_mir_rev = score_candidate_dual(&q_mirror, &d_rev, MatchMode::Balanced, &cfg);
+        let s_mir_orig = score_candidate_dual(&q_mirror, &d_orig, MatchMode::Balanced, &cfg);
+
+        assert!(!s_nomir.mirrored);
+        assert!(s_mir_rev.mirrored, "mirrored candidate should report mirrored=true");
+        assert!(!s_mir_orig.mirrored, "original candidate should report mirrored=false");
+        assert!(
+            s_mir_rev.score > 0.90 && s_mir_rev.score > s_nomir.score + 0.35,
+            "s_nomir={:?}, s_mir_rev={:?}",
+            s_nomir,
+            s_mir_rev
+        );
+    }
+
+    #[test]
+    fn test_decoupled_top_bot_register_weights() {
+        // Query: roof on top + box on bottom
+        // Cand A: same roof on top, DIFFERENT chevron on bottom
+        // Cand B: DIFFERENT X on top, same box on bottom
+        let query = make_compound_glyph(64, true, true);
+        let cand_same_top = make_compound_glyph(64, true, false);
+        let cand_same_bot = make_compound_glyph(64, false, true);
+
+        // Top-heavy weighting (1.0 / 0.0) should strongly prefer cand_same_top in BOTH Full and Balanced modes
+        let cfg_top = DescriptorConfig {
+            top_weight: 1.0,
+            bot_weight: 0.0,
+            ..Default::default()
+        };
+        let q_top = build_dual_query_descriptors(&query, &cfg_top, false).unwrap();
+        let dt_a = compute_glyph_descriptor(&cand_same_top, &cfg_top).unwrap();
+        let dt_b = compute_glyph_descriptor(&cand_same_bot, &cfg_top).unwrap();
+        let st_a_bal = score_candidate_dual(&q_top, &dt_a, MatchMode::Balanced, &cfg_top);
+        let st_b_bal = score_candidate_dual(&q_top, &dt_b, MatchMode::Balanced, &cfg_top);
+        let st_a_full = score_candidate_dual(&q_top, &dt_a, MatchMode::Full, &cfg_top);
+        let st_b_full = score_candidate_dual(&q_top, &dt_b, MatchMode::Full, &cfg_top);
+        assert!(
+            st_a_bal.score > st_b_bal.score + 0.25,
+            "top-weighted balanced failed: A={:?} B={:?}",
+            st_a_bal,
+            st_b_bal
+        );
+        assert!(
+            st_a_full.score > st_b_full.score + 0.25,
+            "top-weighted full failed: A={:?} B={:?}",
+            st_a_full,
+            st_b_full
+        );
+
+        // Bottom-heavy weighting (0.0 / 1.0) should strongly prefer cand_same_bot in BOTH Full and Balanced modes
+        let cfg_bot = DescriptorConfig {
+            top_weight: 0.0,
+            bot_weight: 1.0,
+            ..Default::default()
+        };
+        let q_bot = build_dual_query_descriptors(&query, &cfg_bot, false).unwrap();
+        let db_a = compute_glyph_descriptor(&cand_same_top, &cfg_bot).unwrap();
+        let db_b = compute_glyph_descriptor(&cand_same_bot, &cfg_bot).unwrap();
+        let sb_a_bal = score_candidate_dual(&q_bot, &db_a, MatchMode::Balanced, &cfg_bot);
+        let sb_b_bal = score_candidate_dual(&q_bot, &db_b, MatchMode::Balanced, &cfg_bot);
+        let sb_a_full = score_candidate_dual(&q_bot, &db_a, MatchMode::Full, &cfg_bot);
+        let sb_b_full = score_candidate_dual(&q_bot, &db_b, MatchMode::Full, &cfg_bot);
+        assert!(
+            sb_b_bal.score > sb_a_bal.score + 0.25,
+            "bot-weighted balanced failed: A={:?} B={:?}",
+            sb_a_bal,
+            sb_b_bal
+        );
+        assert!(
+            sb_b_full.score > sb_a_full.score + 0.25,
+            "bot-weighted full failed: A={:?} B={:?}",
+            sb_a_full,
+            sb_b_full
+        );
+
+        // Invalid weights rejected
+        assert!(validate_register_weights(-0.1, 1.0).is_err());
+        assert!(validate_register_weights(0.0, 0.0).is_err());
+        assert!(validate_register_weights(1.0, 0.3).is_ok());
     }
 }

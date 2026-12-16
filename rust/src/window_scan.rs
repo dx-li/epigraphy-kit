@@ -9,9 +9,10 @@
 
 use crate::codh::extract_query_mask_from_path;
 use crate::descriptor::{
-    build_query_descriptors, compute_descriptor_from_canvas, dot_245, prepare_thick_skeleton,
-    score_candidate, DescriptorConfig, GlyphDescriptor245, MatchMode, QueryDescriptors,
-    ScoreBreakdown, DESC_DIM,
+    build_dual_query_descriptors, compute_descriptor_from_canvas,
+    compute_full_descriptor_from_canvas, dot_245, prepare_thick_skeleton, score_candidate_dual,
+    DescriptorConfig, DualQueryDescriptors, GlyphDescriptor245, MatchMode, ScoreBreakdown,
+    DESC_DIM,
 };
 use crate::preprocess::{
     extract_grayscale, extract_woodblock_page_ink, load_image_path, tight_bbox, BBox,
@@ -20,6 +21,7 @@ use crate::preprocess::{
 use crate::segment::{
     collect_page_images, remove_grid_lines, slice_pages_1based, InkPolarity, NormalizedCropBox,
 };
+use crate::sheet::{render_woodblock_contact_sheet, resolve_query_sheet_path, SheetHitItem};
 use anyhow::{anyhow, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -138,6 +140,8 @@ pub struct WindowScanConfig {
     pub mode: MatchMode,
     pub top_k: usize,
     pub color_query: bool,
+    /// When true, score each window against both original and horizontally mirrored (`反書`) query.
+    pub mirror: bool,
     pub bg_sigma: f32,
     pub noise_floor: f32,
     pub contrast_scale: f32,
@@ -170,6 +174,7 @@ impl Default for WindowScanConfig {
             mode: MatchMode::Balanced,
             top_k: 50,
             color_query: false,
+            mirror: false,
             bg_sigma: 16.0,
             noise_floor: 10.0,
             contrast_scale: 55.0,
@@ -220,6 +225,8 @@ pub struct WindowHit {
     pub fill_ratio: f32,
     pub border_ink: f32,
     pub ink_pixels: usize,
+    #[serde(default)]
+    pub mirrored: bool,
 }
 
 /// Per-query top sliding-window hits.
@@ -237,6 +244,10 @@ pub struct WindowScanReport {
     pub pages_dir: String,
     pub mode: String,
     pub polarity: String,
+    #[serde(default)]
+    pub mirror: bool,
+    pub top_weight: f32,
+    pub bot_weight: f32,
     pub scales: Vec<String>,
     pub stride: usize,
     pub pages_total_found: usize,
@@ -323,21 +334,22 @@ fn crop_vertical_band(mask: &BinaryMask, bbox: BBox, y_frac_lo: f32, y_frac_hi: 
     })
 }
 
-/// Fast single-pass scoring of one surviving window against all queries.
+/// Fast single-pass scoring of one surviving window against all queries (and optional mirrored variants).
 ///
 /// Avoids unnecessary register thinning when `mode` only needs `Full`/`Top`/`Bot`,
-/// and for `Balanced` skips `top`/`bot` thinning if no query achieves a minimal `full` score.
+/// and for `Balanced` skips `top`/`bot` thinning if no query (in either orientation) achieves
+/// a minimal `full` score.
 fn score_window_against_queries(
     crop: &BinaryMask,
     inner_bbox: BBox,
-    queries: &[(PathBuf, String, QueryDescriptors)],
+    queries: &[(PathBuf, String, DualQueryDescriptors)],
     cfg: &WindowScanConfig,
 ) -> Option<Vec<ScoreBreakdown>> {
     let dcfg = &cfg.descriptor;
     match cfg.mode {
         MatchMode::Full => {
             let (full_canvas, aspect) = prepare_thick_skeleton(crop, dcfg)?;
-            let full = compute_descriptor_from_canvas(&full_canvas, dcfg);
+            let full = compute_full_descriptor_from_canvas(&full_canvas, dcfg);
             let dummy = GlyphDescriptor245 {
                 full,
                 top: [0.0; DESC_DIM],
@@ -350,15 +362,7 @@ fn score_window_against_queries(
             Some(
                 queries
                     .iter()
-                    .map(|(_, _, q)| {
-                        score_candidate(
-                            q,
-                            &dummy,
-                            MatchMode::Full,
-                            dcfg.aspect_tolerance,
-                            dcfg.aspect_penalty,
-                        )
-                    })
+                    .map(|(_, _, q)| score_candidate_dual(q, &dummy, MatchMode::Full, dcfg))
                     .collect(),
             )
         }
@@ -379,15 +383,7 @@ fn score_window_against_queries(
             Some(
                 queries
                     .iter()
-                    .map(|(_, _, q)| {
-                        score_candidate(
-                            q,
-                            &dummy,
-                            MatchMode::Top,
-                            dcfg.aspect_tolerance,
-                            dcfg.aspect_penalty,
-                        )
-                    })
+                    .map(|(_, _, q)| score_candidate_dual(q, &dummy, MatchMode::Top, dcfg))
                     .collect(),
             )
         }
@@ -408,30 +404,31 @@ fn score_window_against_queries(
             Some(
                 queries
                     .iter()
-                    .map(|(_, _, q)| {
-                        score_candidate(
-                            q,
-                            &dummy,
-                            MatchMode::Bot,
-                            dcfg.aspect_tolerance,
-                            dcfg.aspect_penalty,
-                        )
-                    })
+                    .map(|(_, _, q)| score_candidate_dual(q, &dummy, MatchMode::Bot, dcfg))
                     .collect(),
             )
         }
         MatchMode::Balanced => {
-            // Stage A: compute full thinned descriptor once
+            // Stage A: compute full thinned descriptor once (respecting spatial top/bot weights)
             let (full_canvas, aspect) = prepare_thick_skeleton(crop, dcfg)?;
-            let full = compute_descriptor_from_canvas(&full_canvas, dcfg);
+            let full = compute_full_descriptor_from_canvas(&full_canvas, dcfg);
 
-            let full_scores: Vec<f32> = queries
+            let full_scores: Vec<(f32, bool)> = queries
                 .iter()
-                .map(|(_, _, q)| best_shift_dot(&q.full_shifts, &full))
+                .map(|(_, _, q)| {
+                    let s_orig = best_shift_dot(&q.orig.full_shifts, &full);
+                    if let Some(ref mq) = q.mirrored {
+                        let s_mir = best_shift_dot(&mq.full_shifts, &full);
+                        if s_mir > s_orig {
+                            return (s_mir, true);
+                        }
+                    }
+                    (s_orig, false)
+                })
                 .collect();
             let best_full = full_scores
                 .iter()
-                .copied()
+                .map(|&(s, _)| s)
                 .fold(f32::NEG_INFINITY, f32::max);
 
             // Fast early exit if window has near-zero structural correlation with every query
@@ -439,26 +436,35 @@ fn score_window_against_queries(
                 return Some(
                     full_scores
                         .into_iter()
-                        .map(|fs| ScoreBreakdown {
+                        .map(|(fs, mirrored)| ScoreBreakdown {
                             score: fs,
                             full_score: fs,
                             top_score: -1.0,
                             bot_score: -1.0,
+                            mirrored,
                         })
                         .collect(),
                 );
             }
 
-            // Stage B: compute top & bot thinned descriptors for plausible matches
-            let top_mask = crop_vertical_band(crop, inner_bbox, 0.0, dcfg.upper_frac);
-            let bot_mask = crop_vertical_band(crop, inner_bbox, 1.0 - dcfg.lower_frac, 1.0);
-            let (top, has_top) = match prepare_thick_skeleton(&top_mask, dcfg) {
-                Some((c, _)) => (compute_descriptor_from_canvas(&c, dcfg), true),
-                None => ([0.0; DESC_DIM], false),
+            // Stage B: compute top & bot thinned descriptors only for registers with positive weight
+            let (top, has_top) = if dcfg.top_weight > 0.0 {
+                let top_mask = crop_vertical_band(crop, inner_bbox, 0.0, dcfg.upper_frac);
+                match prepare_thick_skeleton(&top_mask, dcfg) {
+                    Some((c, _)) => (compute_descriptor_from_canvas(&c, dcfg), true),
+                    None => ([0.0; DESC_DIM], false),
+                }
+            } else {
+                ([0.0; DESC_DIM], false)
             };
-            let (bot, has_bot) = match prepare_thick_skeleton(&bot_mask, dcfg) {
-                Some((c, _)) => (compute_descriptor_from_canvas(&c, dcfg), true),
-                None => ([0.0; DESC_DIM], false),
+            let (bot, has_bot) = if dcfg.bot_weight > 0.0 {
+                let bot_mask = crop_vertical_band(crop, inner_bbox, 1.0 - dcfg.lower_frac, 1.0);
+                match prepare_thick_skeleton(&bot_mask, dcfg) {
+                    Some((c, _)) => (compute_descriptor_from_canvas(&c, dcfg), true),
+                    None => ([0.0; DESC_DIM], false),
+                }
+            } else {
+                ([0.0; DESC_DIM], false)
             };
             let desc = GlyphDescriptor245 {
                 full,
@@ -472,15 +478,7 @@ fn score_window_against_queries(
             Some(
                 queries
                     .iter()
-                    .map(|(_, _, q)| {
-                        score_candidate(
-                            q,
-                            &desc,
-                            MatchMode::Balanced,
-                            dcfg.aspect_tolerance,
-                            dcfg.aspect_penalty,
-                        )
-                    })
+                    .map(|(_, _, q)| score_candidate_dual(q, &desc, MatchMode::Balanced, dcfg))
                     .collect(),
             )
         }
@@ -495,6 +493,7 @@ pub fn scan_woodblock_windows(
     cfg: &WindowScanConfig,
 ) -> Result<WindowScanReport> {
     let t0 = Instant::now();
+    cfg.descriptor.validate_weights()?;
     if query_paths.is_empty() {
         return Err(anyhow!("provide at least one --query glyph image"));
     }
@@ -521,10 +520,11 @@ pub fn scan_woodblock_windows(
         ));
     }
 
-    let mut queries: Vec<(PathBuf, String, QueryDescriptors)> = Vec::with_capacity(query_paths.len());
+    let mut queries: Vec<(PathBuf, String, DualQueryDescriptors)> =
+        Vec::with_capacity(query_paths.len());
     for qp in query_paths {
         let qmask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
-        let qdesc = build_query_descriptors(&qmask, &cfg.descriptor)
+        let qdesc = build_dual_query_descriptors(&qmask, &cfg.descriptor, cfg.mirror)
             .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
         let qname = qp
             .file_stem()
@@ -691,6 +691,7 @@ pub fn scan_woodblock_windows(
                                     fill_ratio: (fill * 1000.0).round() / 1000.0,
                                     border_ink: (border_ink * 1000.0).round() / 1000.0,
                                     ink_pixels: ink_cnt as usize,
+                                    mirrored: bd.mirrored,
                                 });
                             }
                         }
@@ -747,6 +748,9 @@ pub fn scan_woodblock_windows(
         pages_dir: pages_dir.to_string_lossy().to_string(),
         mode: cfg.mode.as_str().to_string(),
         polarity: cfg.polarity.as_str().to_string(),
+        mirror: cfg.mirror,
+        top_weight: cfg.descriptor.top_weight,
+        bot_weight: cfg.descriptor.bot_weight,
         scales: cfg.scales.iter().map(|(w, h)| format!("{w}x{h}")).collect(),
         stride,
         pages_total_found,
@@ -757,6 +761,49 @@ pub fn scan_woodblock_windows(
         pages_per_sec: (pps * 10.0).round() / 10.0,
         results,
     })
+}
+
+/// Render visual contact-sheet PNG(s) from a `WindowScanReport`.
+///
+/// Writes exact `out_path` when the report contains 1 query, or `<stem>_<query_name>.<ext>`
+/// per query when multiple queries were scanned.
+pub fn render_window_contact_sheets(
+    report: &WindowScanReport,
+    out_path: &Path,
+    cols: usize,
+    limit: usize,
+) -> Result<Vec<PathBuf>> {
+    let total_queries = report.results.len();
+    let mut written = Vec::with_capacity(total_queries);
+    for qr in &report.results {
+        let target = resolve_query_sheet_path(out_path, &qr.query_name, total_queries);
+        let items: Vec<SheetHitItem<'_>> = qr
+            .hits
+            .iter()
+            .map(|h| SheetHitItem {
+                page: &h.page,
+                page_path: &h.page_path,
+                x: h.x,
+                y: h.y,
+                w: h.w,
+                h: h.h,
+                score: h.score,
+                mirrored: h.mirrored,
+            })
+            .collect();
+        let title = format!("WINDOW-SCAN: {}", qr.query_name);
+        render_woodblock_contact_sheet(
+            &title,
+            Path::new(&qr.query),
+            &items,
+            &target,
+            cols,
+            limit,
+            report.mirror,
+        )?;
+        written.push(target);
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -942,5 +989,99 @@ mod tests {
             "multi-query window-scan failed on query 2: {top2:?}"
         );
         assert!(top2.score > 0.75, "query 2 score too low: {}", top2.score);
+    }
+
+    fn draw_asymmetric_detached(img: &mut GrayImage, ox: u32, oy: u32, fg: u8, mirrored: bool) {
+        let w = 44u32;
+        let put = |im: &mut GrayImage, lx: u32, ly: u32| {
+            let x = if mirrored { w - 1 - lx } else { lx };
+            im.put_pixel(ox + x, oy + ly, Luma([fg]));
+        };
+        // Upper asymmetric L-crest on left + right bar
+        for y in 0..5 {
+            for x in 2..40 {
+                put(img, x, y);
+            }
+        }
+        for y in 0..14 {
+            for x in 2..7 {
+                put(img, x, y);
+            }
+        }
+        // Lower detached P-loop on left-to-right
+        for y in 22..54 {
+            for x in 4..9 {
+                put(img, x, y);
+            }
+        }
+        for y in 22..27 {
+            for x in 4..38 {
+                put(img, x, y);
+            }
+        }
+        for y in 26..40 {
+            for x in 33..38 {
+                put(img, x, y);
+            }
+        }
+        for y in 36..41 {
+            for x in 4..38 {
+                put(img, x, y);
+            }
+        }
+    }
+
+    #[test]
+    fn test_window_scan_mirror_weights_and_contact_sheets() {
+        let dir = tempdir().unwrap();
+        let pages_dir = dir.path().join("pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+
+        let mut p1 = GrayImage::from_pixel(280, 240, Luma([236]));
+        // Mirrored (反書) detached glyph on left, distractor cross on right
+        draw_asymmetric_detached(&mut p1, 48, 60, 20, true);
+        draw_distractor_cross(&mut p1, 180, 65, 20);
+        p1.save(pages_dir.join("p-001.png")).unwrap();
+
+        let mut q1 = GrayImage::from_pixel(80, 80, Luma([240]));
+        draw_asymmetric_detached(&mut q1, 18, 12, 20, false);
+        let q1_path = dir.path().join("asym_det.png");
+        q1.save(&q1_path).unwrap();
+
+        let mut q2 = GrayImage::from_pixel(80, 80, Luma([240]));
+        draw_distractor_cross(&mut q2, 18, 18, 20);
+        let q2_path = dir.path().join("cross_det.png");
+        q2.save(&q2_path).unwrap();
+
+        let mut wcfg = WindowScanConfig {
+            scales: vec![(56, 68)],
+            stride: Some(8),
+            min_fill: 0.08,
+            max_fill: 0.45,
+            mirror: true,
+            ..Default::default()
+        };
+        wcfg.descriptor.top_weight = 1.0;
+        wcfg.descriptor.bot_weight = 0.5;
+
+        let report =
+            scan_woodblock_windows(&pages_dir, &[q1_path, q2_path], &wcfg).unwrap();
+        assert!(report.mirror);
+        assert!((report.top_weight - 1.0).abs() < 1e-6);
+        assert!((report.bot_weight - 0.5).abs() < 1e-6);
+
+        let top1 = &report.results[0].hits[0];
+        assert!(top1.mirrored, "expected mirrored hit on query 1: {top1:?}");
+        assert!(
+            (top1.x as isize - 48).abs() <= 14 && top1.score > 0.78,
+            "unexpected mirrored window hit: {top1:?}"
+        );
+
+        // Multi-query contact sheet writes <stem>_<query_name>.png for each query
+        let sheet_base = dir.path().join("win_sheet.png");
+        let written = render_window_contact_sheets(&report, &sheet_base, 8, 48).unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(dir.path().join("win_sheet_asym_det.png").exists());
+        assert!(dir.path().join("win_sheet_cross_det.png").exists());
     }
 }

@@ -582,3 +582,293 @@ def test_window_scan_v050_rust_engine(tmp_path: Path) -> None:
     assert abs(top2["x"] - 180) <= 16
     assert top2["score"] > 0.75
 
+
+def _stamp_asymmetric_p(arr: np.ndarray, ox: int, oy: int, fg: int, *, flipped: bool = False) -> None:
+    glyph = np.zeros((36, 32), dtype=bool)
+    glyph[:, :5] = True
+    glyph[:5, :] = True
+    glyph[4:20, 27:32] = True
+    glyph[16:20, :30] = True
+    if flipped:
+        glyph = np.fliplr(glyph)
+    arr[oy : oy + 36, ox : ox + 32][glyph] = fg
+
+
+def _stamp_compound(
+    arr: np.ndarray,
+    ox: int,
+    oy: int,
+    fg: int,
+    *,
+    upper_roof: bool,
+    lower_box: bool,
+) -> None:
+    if upper_roof:
+        arr[oy : oy + 4, ox : ox + 36] = fg
+        arr[oy + 4 : oy + 20, ox : ox + 4] = fg
+        arr[oy + 4 : oy + 20, ox + 32 : ox + 36] = fg
+        arr[oy + 4 : oy + 20, ox + 16 : ox + 20] = fg
+    else:
+        for i in range(18):
+            arr[oy + i, ox + 6 + i : ox + 10 + i] = fg
+            arr[oy + i, ox + 25 - i : ox + 29 - i] = fg
+    if lower_box:
+        arr[oy + 30 : oy + 34, ox + 4 : ox + 32] = fg
+        arr[oy + 48 : oy + 52, ox + 4 : ox + 32] = fg
+        arr[oy + 30 : oy + 52, ox + 4 : ox + 8] = fg
+        arr[oy + 30 : oy + 52, ox + 28 : ox + 32] = fg
+        arr[oy + 39 : oy + 43, ox + 8 : ox + 28] = fg
+    else:
+        for i in range(18):
+            arr[oy + 30 + i, ox + 6 + i : ox + 10 + i] = fg
+            arr[oy + 30 + i, ox + 25 - i : ox + 29 - i] = fg
+
+
+def _build_v060_fixtures(tmp_path: Path) -> dict[str, Path]:
+    # Asymmetric query + page with mirrored target + distractor
+    q_asym = np.full((64, 64), 240, dtype=np.uint8)
+    _stamp_asymmetric_p(q_asym, 16, 14, 20, flipped=False)
+    q_asym_path = tmp_path / "q_asym.png"
+    Image.fromarray(q_asym, mode="L").save(q_asym_path)
+
+    seg_pages = tmp_path / "seg_pages"
+    seg_pages.mkdir()
+    p_mir = np.full((220, 260), 236, dtype=np.uint8)
+    _stamp_asymmetric_p(p_mir, 45, 70, 20, flipped=True)
+    for i in range(32):
+        p_mir[70 + i, 170 + i : 174 + i] = 20
+        p_mir[70 + i, 201 - i : 205 - i] = 20
+    Image.fromarray(p_mir, mode="L").save(seg_pages / "p-001.png")
+
+    # Compound upper/lower weighting fixtures
+    q_comp = np.full((80, 80), 240, dtype=np.uint8)
+    _stamp_compound(q_comp, 22, 14, 20, upper_roof=True, lower_box=True)
+    q_comp_path = tmp_path / "q_comp.png"
+    Image.fromarray(q_comp, mode="L").save(q_comp_path)
+
+    comp_pages = tmp_path / "comp_pages"
+    comp_pages.mkdir()
+    p_comp = np.full((220, 280), 236, dtype=np.uint8)
+    _stamp_compound(p_comp, 40, 60, 20, upper_roof=True, lower_box=False)
+    _stamp_compound(p_comp, 175, 60, 20, upper_roof=False, lower_box=True)
+    Image.fromarray(p_comp, mode="L").save(comp_pages / "plate-01.png")
+
+    return {
+        "q_asym": q_asym_path,
+        "seg_pages": seg_pages,
+        "q_comp": q_comp_path,
+        "comp_pages": comp_pages,
+    }
+
+
+def test_v060_mirror_weights_and_sheets_python_engine(tmp_path: Path) -> None:
+    fx = _build_v060_fixtures(tmp_path)
+
+    # segment-scan --mirror --sheet-out on Python engine
+    seg_out = tmp_path / "py_seg"
+    seg_sheet = tmp_path / "py_seg_sheet.png"
+    rc = main(
+        [
+            "segment-scan",
+            "--pages-dir",
+            str(fx["seg_pages"]),
+            "--queries",
+            str(fx["q_asym"]),
+            "--mirror",
+            "--top-weight",
+            "1.0",
+            "--bot-weight",
+            "0.8",
+            "--sheet-out",
+            str(seg_sheet),
+            "--sheet-cols",
+            "6",
+            "--sheet-limit",
+            "16",
+            "--engine",
+            "python",
+            "--out-dir",
+            str(seg_out),
+        ]
+    )
+    assert rc == 0
+    sdata = json.loads((seg_out / "segment_scan.json").read_text(encoding="utf-8"))
+    assert sdata["mirror"] is True
+    assert sdata["results"][0]["hits"][0]["mirrored"] is True
+    assert seg_sheet.exists()
+
+    # window-scan multi-query --sheet-out + --top-weight / --bot-weight on Python engine
+    win_out = tmp_path / "py_win"
+    win_sheet = tmp_path / "py_win_sheet.png"
+    rc = main(
+        [
+            "window-scan",
+            "--pages-dir",
+            str(fx["comp_pages"]),
+            "--queries",
+            str(fx["q_comp"]),
+            str(fx["q_asym"]),
+            "--scales",
+            "52x66",
+            "--stride",
+            "10",
+            "--mirror",
+            "--top-weight",
+            "1.0",
+            "--bot-weight",
+            "0.0",
+            "--sheet-out",
+            str(win_sheet),
+            "--sheet-cols",
+            "4",
+            "--sheet-limit",
+            "12",
+            "--engine",
+            "python",
+            "--out-dir",
+            str(win_out),
+        ]
+    )
+    assert rc == 0
+    wdata = json.loads((win_out / "window_scan.json").read_text(encoding="utf-8"))
+    assert wdata["mirror"] is True
+    assert wdata["results"][0]["hits"][0]["x"] < 100
+    assert (tmp_path / "py_win_sheet_q_comp.png").exists()
+    assert (tmp_path / "py_win_sheet_q_asym.png").exists()
+
+
+@pytest.mark.skipif(not rust_bridge.has_rust_engine(), reason="epigraphy-rs release binary not built")
+def test_v060_mirror_weights_and_sheets_rust_engine(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    fx = _build_v060_fixtures(tmp_path)
+
+    # 1. CODH match-codh with --mirror and --top-weight / --bot-weight via CLI + bridge
+    mir_arr = np.full((64, 64), 240, dtype=np.uint8)
+    _stamp_asymmetric_p(mir_arr, 16, 14, 20, flipped=True)
+    buf = io.BytesIO()
+    Image.fromarray(mir_arr, mode="L").save(buf, format="PNG")
+    zip_path = tmp_path / "TE00001_mir.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("TE00001/characters/U+53CD/001.png", buf.getvalue())
+
+    codh_sheet = tmp_path / "codh_mir_sheet.png"
+    codh_out = tmp_path / "codh_mir_out"
+    rc = main(
+        [
+            "match-codh",
+            "--zips",
+            str(zip_path),
+            "--queries",
+            str(fx["q_asym"]),
+            "--mirror",
+            "--top-weight",
+            "1.0",
+            "--bot-weight",
+            "0.6",
+            "--sheet-out",
+            str(codh_sheet),
+            "--sheet-cols",
+            "4",
+            "--sheet-limit",
+            "12",
+            "--engine",
+            "rust",
+            "--out-dir",
+            str(codh_out),
+        ]
+    )
+    assert rc == 0
+    cdata = json.loads((codh_out / "codh_matches.json").read_text(encoding="utf-8"))
+    assert cdata["q_asym"]["mirror"] is True
+    assert cdata["q_asym"]["matches"][0]["char"] == "反"
+    assert cdata["q_asym"]["matches"][0]["mirrored"] is True
+    assert codh_sheet.exists()
+
+    # 2. segment-scan --mirror --sheet-out via CLI (Rust)
+    seg_sheet = tmp_path / "rs_seg_sheet.png"
+    seg_out = tmp_path / "rs_seg"
+    rc = main(
+        [
+            "segment-scan",
+            "--pages-dir",
+            str(fx["seg_pages"]),
+            "--queries",
+            str(fx["q_asym"]),
+            "--mirror",
+            "--sheet-out",
+            str(seg_sheet),
+            "--sheet-cols",
+            "8",
+            "--sheet-limit",
+            "24",
+            "--engine",
+            "rust",
+            "--out-dir",
+            str(seg_out),
+        ]
+    )
+    assert rc == 0
+    sdata = json.loads((seg_out / "segment_scan.json").read_text(encoding="utf-8"))
+    assert sdata["engine"] == "rust"
+    assert sdata["mirror"] is True
+    assert sdata["results"][0]["hits"][0]["mirrored"] is True
+    assert sdata["results"][0]["hits"][0]["score"] > 0.78
+    assert seg_sheet.exists()
+
+    # 3. window-scan top-only vs bot-only weights + multi-query --sheet-out via CLI & rust_bridge
+    win_out_top = tmp_path / "rs_win_top"
+    win_sheet_multi = tmp_path / "rs_win_multi.png"
+    rc = main(
+        [
+            "window-scan",
+            "--pages-dir",
+            str(fx["comp_pages"]),
+            "--queries",
+            str(fx["q_comp"]),
+            str(fx["q_asym"]),
+            "--scales",
+            "52x66",
+            "--stride",
+            "8",
+            "--mirror",
+            "--top-weight",
+            "1.0",
+            "--bot-weight",
+            "0.0",
+            "--sheet-out",
+            str(win_sheet_multi),
+            "--sheet-cols",
+            "8",
+            "--sheet-limit",
+            "16",
+            "--engine",
+            "rust",
+            "--out-dir",
+            str(win_out_top),
+        ]
+    )
+    assert rc == 0
+    wtop = json.loads((win_out_top / "window_scan.json").read_text(encoding="utf-8"))
+    assert wtop["results"][0]["hits"][0]["x"] < 100
+    assert (tmp_path / "rs_win_multi_q_comp.png").exists()
+    assert (tmp_path / "rs_win_multi_q_asym.png").exists()
+
+    # Bot-only weights via direct rust_bridge.run_rust_window_scan -> right glyph (x~175) wins!
+    wbot_sheet = tmp_path / "rs_win_bot_single.png"
+    wbot = rust_bridge.run_rust_window_scan(
+        fx["comp_pages"],
+        [fx["q_comp"]],
+        scales="52x66",
+        stride=8,
+        top_weight=0.0,
+        bot_weight=1.0,
+        sheet_out=wbot_sheet,
+        sheet_cols=4,
+        sheet_limit=8,
+    )
+    assert wbot["results"][0]["hits"][0]["x"] > 130
+    assert wbot_sheet.exists()
+
+

@@ -181,6 +181,8 @@ epigraphy-kit match-codh \
   --zips ./codh/TE00001.zip ./codh/TE00024.zip \
   --chars-file tiger_candidates.txt \
   --queries crops/glyph_1.png \
+  --mirror \
+  --top-weight 1.0 --bot-weight 0.3 \
   --out-dir ./codh_pool_results
 ```
 
@@ -277,10 +279,13 @@ On real historical woodblock dictionaries (*Liushu Tong*, *Jinwen Bian*, *Guang 
 
 ```bash
 # Scan upper archaic-glyph register only, rejecting small kaishu commentary & solid black headword circles
+# (v0.6.0+: supports --mirror for reversed 反書 graphs, --top-weight/--bot-weight, and built-in --sheet-out)
 epigraphy-kit segment-scan \
   --pages-dir ./woodblock_pages \
   --queries crops/glyph_1.png crops/glyph_2.png \
   --mode balanced \
+  --mirror \
+  --top-weight 1.0 --bot-weight 0.5 \
   --min-width 36 --max-width 180 \
   --min-height 36 --max-height 180 \
   --min-fill 0.08 --max-fill 0.48 \
@@ -289,31 +294,41 @@ epigraphy-kit segment-scan \
   --page-from 1 --page-to 165 \
   --max-per-page 3 \
   --top-k 50 \
+  --sheet-out ./segment_results/contact_sheet.png \
+  --sheet-cols 8 --sheet-limit 48 \
   --engine auto \
   --out-dir ./segment_results
 
-# Scan white-on-black bronze/stone rubbings (`--polarity light`)
+# Scan white-on-black bronze/stone rubbings (`--polarity light`) with mirror matching & contact sheet
 epigraphy-rs segment-scan \
   --pages-dir ./bronze_rubbings \
   --query crops/glyph_1.png \
   --polarity light \
+  --mirror \
   --max-fill 0.50 \
   --max-per-page 3 \
   --top 50 \
-  --json-out rubbings.json
+  --json-out rubbings.json \
+  --sheet-out rubbings_sheet.png
 
 # Standalone Rust binary examples for CODH, ink tracing, and offline benchmark:
-epigraphy-rs match-codh --query crops/glyph_1.png --zips ./codh/TE*.zip --mode balanced --top 50 --json-out codh.json --sheet-out codh.png
+epigraphy-rs match-codh --query crops/glyph_1.png --zips ./codh/TE*.zip --mode balanced --mirror --top-weight 1.0 --bot-weight 0.5 --top 50 --json-out codh.json --sheet-out codh.png
 epigraphy-rs trace-ink --image crops/glyph_1.png --loop-roi 24,18,36,30 --continuity 20,22,48,22 --stem-roi 16,8,64,76 --json-out trace.json --contour-out contours.png
 epigraphy-rs bench --n 5000
 ```
 
-### 13. Connectedness-independent multi-scale sliding-window woodblock matcher (`window-scan`, v0.5.0+)
+### 13. Connectedness-independent multi-scale sliding-window woodblock matcher (`window-scan`, v0.5.0+; mirror, register weights & sheets in v0.6.0+)
 
-Multi-part archaic Chinese glyphs often have detached radicals (e.g., upper roof + middle arch + lower base) that connected-component labeling splits unless dilated—yet aggressive dilation merges glyphs into adjacent two-line *kaishu* glosses. `window-scan` bypasses connected-component fragility completely using a **2D integral image (summed-area table)** for O(1) ink-fill & outer-border rejection, multi-scale sliding windows scored against all queries in a single pass via 245-d Sobel HOG + thinned density, and per-page IoU NMS (~24–60 pages/sec on Apple Silicon):
+Multi-part archaic Chinese glyphs often have detached radicals (e.g., upper roof + middle arch + lower base) that connected-component labeling splits unless dilated—yet aggressive dilation merges glyphs into adjacent two-line *kaishu* glosses. `window-scan` bypasses connected-component fragility completely using a **2D integral image (summed-area table)** for O(1) ink-fill & outer-border rejection, multi-scale sliding windows scored against all queries in a single pass via 245-d Sobel HOG + thinned density, and per-page IoU NMS (~24–60 pages/sec on Apple Silicon).
+
+In **v0.6.0+**, `match-codh`, `segment-scan`, and `window-scan` all support:
+- **`--mirror`**: dual-orientation scanning against both the original query and its horizontally mirrored (`反書`) variant (precomputed once per query; reports `"mirrored": true/false` on every hit).
+- **`--top-weight <f32>` / `--bot-weight <f32>`** (default `1.0` / `1.0`): decoupled upper/lower register spatial weighting on the `7×7` HOG + density grids and balanced register blend for compound glyphs with one modified register.
+- **`--sheet-out <PATH>`** (`--sheet-cols` default `8`, `--sheet-limit` default `48`): native zero-dependency contact-sheet PNG output with query in cell 0, padded page crops, blue borders for original matches and red borders + `[M]` tags for mirrored matches (exact `--sheet-out` path for 1 query; `<stem>_<query_name>.<ext>` per query when multiple queries are given).
 
 ```bash
-# Scan woodblock dictionary pages across multiple window scales with O(1) fill/border gating & IoU NMS
+# Scan woodblock dictionary pages across multiple window scales with O(1) fill/border gating,
+# dual-orientation mirror scanning, custom register weights, IoU NMS, and native contact sheets
 epigraphy-kit window-scan \
   --pages-dir ./woodblock_pages \
   --queries crops/glyph_1.png crops/glyph_2.png \
@@ -326,6 +341,10 @@ epigraphy-kit window-scan \
   --crop-box 0.05,0.08,0.95,0.75 \
   --page-from 1 --page-to 200 \
   --mode balanced \
+  --mirror \
+  --top-weight 1.0 --bot-weight 0.3 \
+  --sheet-out ./window_results/hits.png \
+  --sheet-cols 8 --sheet-limit 48 \
   --engine auto \
   --out-dir ./window_results
 
@@ -339,8 +358,11 @@ epigraphy-rs window-scan \
   --max-border-ink 0.35 \
   --nms-iou 0.35 \
   --max-per-page 3 \
+  --mirror \
+  --top-weight 1.0 --bot-weight 0.3 \
   --top 50 \
-  --json-out window_results.json
+  --json-out window_results.json \
+  --sheet-out window_hits.png
 ```
 
 ### 14. Offline Rust vs. Python synthetic benchmark (`rust-bench`)
@@ -414,10 +436,11 @@ rust/                                   # High-performance Rust compute engine (
 ├── Cargo.toml                          # Zero-bloat Rust 1.78+ manifest (rayon, image, zip, clap, serde)
 ├── src/
 │   ├── preprocess.rs                   # min(R,G,B) vermilion ink, fast O(1) box-Gaussian bg, Zhang-Suen & Guo-Hall thinning
-│   ├── descriptor.rs                   # 4-orientation Sobel HOG + thinned density 5×7×7 (245-d) + top/bot/3-band + SIMD dot scoring
-│   ├── codh.rs                         # Parallel rayon CODH Tensho ZIP scanner, blob/sliver filter, native Rust contact-sheet PNG
+│   ├── descriptor.rs                   # 4-orientation Sobel HOG + thinned density 5×7×7 (245-d) + mirror + row-weighted scoring
+│   ├── codh.rs                         # Parallel rayon CODH Tensho ZIP scanner, blob/sliver filter, mirror/weights & contact sheets
 │   ├── ink_trace.rs                    # Native-pixel ink darkness, 5-band contour PNG, Dijkstra maximin continuity, loop & crossbar forensics
 │   ├── segment.rs                      # Run-length grid-line removal, dilation, 8-connected components & batch 4-orient matching
+│   ├── sheet.rs                        # Dependency-free 5×7 ASCII bitmap contact-sheet PNG renderer (CODH, segment-scan, window-scan)
 │   ├── window_scan.rs                  # 2D integral-image multi-scale sliding-window matcher, O(1) fill/border gating & IoU NMS
 │   └── main.rs                         # `epigraphy-rs` CLI (match-codh, trace-ink, segment-scan, window-scan, bench)
 └── tests/cli_integration.rs            # End-to-end offline Rust CLI integration tests
@@ -454,10 +477,10 @@ src/epigraphy_kit/
 All tests run 100% offline using purely synthetic generated artifact images, synthetic vermilion red & black seal glyphs inside in-memory ZIP archives, synthetic multi-glyph woodblock pages, synthetic `ids.txt` decompositions, mock HTTP openers, and a dynamically constructed minimal TrueType font via `fontTools`:
 
 ```bash
-# Python test suite (49 tests, 100% offline)
+# Python test suite (51 tests, 100% offline)
 uv run --extra dev pytest -v
 
-# Rust unit & CLI integration test suite (18 tests, 100% offline)
+# Rust unit & CLI integration test suite (27 tests, 100% offline)
 cd rust && cargo test --release
 ```
 

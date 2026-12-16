@@ -1,15 +1,19 @@
 //! Parallel `rayon` ROIS-DS CODH *Tensho* ZIP archive scanner and native Rust contact-sheet renderer.
 
 use crate::descriptor::{
-    build_query_descriptors, compute_glyph_descriptor, score_candidate, DescriptorConfig,
-    MatchMode, QueryDescriptors,
+    build_dual_query_descriptors, compute_glyph_descriptor, score_candidate_dual, DescriptorConfig,
+    DualQueryDescriptors, MatchMode,
 };
 use crate::preprocess::{
     binarize_glyph, extract_artifact_mask, extract_grayscale, extract_min_rgb, load_image_bytes,
     load_image_path, tight_bbox, ArtifactExtractConfig, BinarizeConfig, BinaryMask,
 };
+use crate::sheet::{
+    draw_ascii_text, paste_tile_card, COLOR_BG, COLOR_MIRROR_BORDER, COLOR_ORIG_BORDER,
+    COLOR_QUERY_ACCENT, COLOR_QUERY_BORDER, COLOR_TEXT,
+};
 use anyhow::{anyhow, Context, Result};
-use image::{imageops::FilterType, Rgb, RgbImage};
+use image::{Rgb, RgbImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -137,6 +141,8 @@ pub struct CodhHit {
     pub top_score: f32,
     pub bot_score: f32,
     pub aspect: f32,
+    #[serde(default)]
+    pub mirrored: bool,
 }
 
 /// Calibration rank info for an optional expected character.
@@ -148,6 +154,8 @@ pub struct ExpectedRankInfo {
     pub score: f32,
     pub book_id: String,
     pub book_name: String,
+    #[serde(default)]
+    pub mirrored: bool,
 }
 
 /// Complete JSON-serializable report returned by `scan_codh_zips`.
@@ -156,6 +164,10 @@ pub struct CodhScanReport {
     pub engine: String,
     pub query: String,
     pub mode: String,
+    #[serde(default)]
+    pub mirror: bool,
+    pub top_weight: f32,
+    pub bot_weight: f32,
     pub scanned_entries: usize,
     pub valid_glyphs: usize,
     pub filtered_out: usize,
@@ -172,6 +184,8 @@ pub struct CodhScanConfig {
     pub top_k: usize,
     pub max_per_char: usize,
     pub color_query: bool,
+    /// When true, score every candidate against both original and horizontally mirrored (`反書`) query.
+    pub mirror: bool,
     pub chunk_size: usize,
     pub min_fill_ratio: f32,
     pub max_fill_ratio: f32,
@@ -189,6 +203,7 @@ impl Default for CodhScanConfig {
             top_k: 50,
             max_per_char: 2,
             color_query: false,
+            mirror: false,
             chunk_size: 256,
             min_fill_ratio: 0.015,
             max_fill_ratio: 0.68,
@@ -258,10 +273,12 @@ pub fn scan_codh_zips(
     cfg: &CodhScanConfig,
 ) -> Result<CodhScanReport> {
     let t0 = Instant::now();
+    cfg.descriptor.validate_weights()?;
 
     let query_mask = extract_query_mask_from_path(query_path, cfg.color_query, &cfg.binarize)?;
-    let query_desc: QueryDescriptors = build_query_descriptors(&query_mask, &cfg.descriptor)
-        .ok_or_else(|| anyhow!("query glyph has too few pixels to compute descriptor"))?;
+    let query_desc: DualQueryDescriptors =
+        build_dual_query_descriptors(&query_mask, &cfg.descriptor, cfg.mirror)
+            .ok_or_else(|| anyhow!("query glyph has too few pixels to compute descriptor"))?;
 
     // Phase 1: Enumerate all matching ZIP entries
     let mut chunks: Vec<(PathBuf, Vec<ParsedCodhMember>)> = Vec::new();
@@ -371,13 +388,7 @@ pub fn scan_codh_zips(
                 };
 
                 valid_counter.fetch_add(1, Ordering::Relaxed);
-                let bd = score_candidate(
-                    &query_desc,
-                    &desc,
-                    cfg.mode,
-                    cfg.descriptor.aspect_tolerance,
-                    cfg.descriptor.aspect_penalty,
-                );
+                let bd = score_candidate_dual(&query_desc, &desc, cfg.mode, &cfg.descriptor);
                 local_hits.push(CodhHit {
                     char: entry.ch.to_string(),
                     codepoint: entry.codepoint.clone(),
@@ -390,6 +401,7 @@ pub fn scan_codh_zips(
                     top_score: (bd.top_score * 10000.0).round() / 10000.0,
                     bot_score: (bd.bot_score * 10000.0).round() / 10000.0,
                     aspect: (desc.aspect * 1000.0).round() / 1000.0,
+                    mirrored: bd.mirrored,
                 });
             }
             local_hits
@@ -413,6 +425,7 @@ pub fn scan_codh_zips(
                 score: h.score,
                 book_id: h.book_id.clone(),
                 book_name: h.book_name.clone(),
+                mirrored: h.mirrored,
             })
     });
 
@@ -446,6 +459,9 @@ pub fn scan_codh_zips(
         engine: "rust".to_string(),
         query: query_path.to_string_lossy().to_string(),
         mode: cfg.mode.as_str().to_string(),
+        mirror: cfg.mirror,
+        top_weight: cfg.descriptor.top_weight,
+        bot_weight: cfg.descriptor.bot_weight,
         scanned_entries: total_entries,
         valid_glyphs,
         filtered_out,
@@ -464,8 +480,8 @@ pub fn render_codh_contact_sheet(
     cols: usize,
 ) -> Result<()> {
     let cols = cols.max(2);
-    let tile_w = 128u32;
-    let tile_h = 158u32;
+    let tile_w = 136u32;
+    let tile_h = 166u32;
     let pad = 12u32;
     let header_h = 34u32;
 
@@ -474,21 +490,19 @@ pub fn render_codh_contact_sheet(
     let sheet_w = pad + (cols as u32) * (tile_w + pad);
     let sheet_h = header_h + pad + (rows as u32) * (tile_h + pad);
 
-    let mut canvas = RgbImage::from_pixel(sheet_w, sheet_h, Rgb([246, 246, 242]));
+    let mut canvas = RgbImage::from_pixel(sheet_w, sheet_h, COLOR_BG);
 
-    // Header text
-    draw_ascii_text(
-        &mut canvas,
-        pad,
-        10,
-        &format!("EPIGRAPHY-RS CODH MATCH ({} HITS)", hits.len()),
-        Rgb([25, 25, 30]),
-        2,
-    );
+    let any_mirrored = hits.iter().any(|h| h.mirrored);
+    let header = if any_mirrored {
+        format!("EPIGRAPHY-RS CODH ({} HITS) [B=ORIG R=MIR]", hits.len())
+    } else {
+        format!("EPIGRAPHY-RS CODH MATCH ({} HITS)", hits.len())
+    };
+    draw_ascii_text(&mut canvas, pad, 10, &header, COLOR_TEXT, 2);
 
     // Tile 0: Query glyph
     let q_img = load_image_path(query_path)?;
-    paste_tile(
+    paste_tile_card(
         &mut canvas,
         pad,
         header_h + pad,
@@ -496,8 +510,10 @@ pub fn render_codh_contact_sheet(
         tile_h,
         &q_img.to_rgb8(),
         "QUERY",
+        None,
         1.0,
-        Rgb([195, 45, 40]),
+        COLOR_QUERY_BORDER,
+        COLOR_QUERY_ACCENT,
     );
 
     // Cache open ZIP archives while rendering matched thumbnails
@@ -527,8 +543,17 @@ pub fn render_codh_contact_sheet(
             })
             .unwrap_or_else(|| RgbImage::from_pixel(64, 64, Rgb([225, 225, 225])));
 
-        let label = format!("#{} {} {:.2}", idx + 1, hit.codepoint, hit.score);
-        paste_tile(
+        let label = if hit.mirrored {
+            format!("#{} {} {:.2} M", idx + 1, hit.codepoint, hit.score)
+        } else {
+            format!("#{} {} {:.2}", idx + 1, hit.codepoint, hit.score)
+        };
+        let accent = if hit.mirrored {
+            COLOR_MIRROR_BORDER
+        } else {
+            COLOR_ORIG_BORDER
+        };
+        paste_tile_card(
             &mut canvas,
             tx,
             ty,
@@ -536,8 +561,10 @@ pub fn render_codh_contact_sheet(
             tile_h,
             &thumb,
             &label,
+            None,
             hit.score.clamp(0.0, 1.0),
-            Rgb([40, 95, 165]),
+            accent,
+            accent,
         );
     }
 
@@ -550,141 +577,6 @@ pub fn render_codh_contact_sheet(
         .save(out_path)
         .with_context(|| format!("failed to save contact sheet: {}", out_path.display()))?;
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paste_tile(
-    canvas: &mut RgbImage,
-    tx: u32,
-    ty: u32,
-    tw: u32,
-    th: u32,
-    thumb: &RgbImage,
-    label: &str,
-    score: f32,
-    accent: Rgb<u8>,
-) {
-    // White card background + 1px border
-    for y in ty..ty + th {
-        for x in tx..tx + tw {
-            let is_border = x == tx || x == tx + tw - 1 || y == ty || y == ty + th - 1;
-            let color = if is_border {
-                Rgb([205, 205, 200])
-            } else {
-                Rgb([255, 255, 255])
-            };
-            canvas.put_pixel(x, y, color);
-        }
-    }
-
-    // Fit thumbnail aspect-preserving inside top (tw - 8) x (tw - 8) box
-    let box_s = tw - 12;
-    let (iw, ih) = thumb.dimensions();
-    let scale = (box_s as f32 / iw.max(1) as f32).min(box_s as f32 / ih.max(1) as f32);
-    let nw = ((iw as f32 * scale).round() as u32).clamp(1, box_s);
-    let nh = ((ih as f32 * scale).round() as u32).clamp(1, box_s);
-    let resized = image::imageops::resize(thumb, nw, nh, FilterType::Triangle);
-
-    let ox = tx + 6 + (box_s - nw) / 2;
-    let oy = ty + 6 + (box_s - nh) / 2;
-    for y in 0..nh {
-        for x in 0..nw {
-            canvas.put_pixel(ox + x, oy + y, *resized.get_pixel(x, y));
-        }
-    }
-
-    // Score bar
-    let bar_x = tx + 6;
-    let bar_y = ty + box_s + 12;
-    let bar_w = tw - 12;
-    let fill_w = ((bar_w as f32 * score.clamp(0.0, 1.0)).round() as u32).min(bar_w);
-    for y in bar_y..bar_y + 5 {
-        for x in 0..bar_w {
-            let c = if x < fill_w {
-                accent
-            } else {
-                Rgb([232, 232, 228])
-            };
-            canvas.put_pixel(bar_x + x, y, c);
-        }
-    }
-
-    // Label text
-    draw_ascii_text(canvas, tx + 6, bar_y + 10, label, Rgb([30, 30, 35]), 1);
-}
-
-/// Minimal 5x7 bitmap ASCII renderer for dependency-free contact-sheet labels.
-pub(crate) fn draw_ascii_text(
-    img: &mut RgbImage,
-    x0: u32,
-    y0: u32,
-    text: &str,
-    color: Rgb<u8>,
-    scale: u32,
-) {
-    let sc = scale.max(1);
-    let (w, h) = img.dimensions();
-    let mut cx = x0;
-    for ch in text.chars() {
-        let glyph = ascii_glyph_5x7(ch.to_ascii_uppercase());
-        for (row_idx, &bits) in glyph.iter().enumerate() {
-            for col_idx in 0..5u32 {
-                if (bits >> (4 - col_idx)) & 1 != 0 {
-                    for dy in 0..sc {
-                        for dx in 0..sc {
-                            let px = cx + col_idx * sc + dx;
-                            let py = y0 + (row_idx as u32) * sc + dy;
-                            if px < w && py < h {
-                                img.put_pixel(px, py, color);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cx = cx.saturating_add(6 * sc);
-    }
-}
-
-fn ascii_glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        _ => [0x00; 7],
-    }
 }
 
 #[cfg(test)]
@@ -806,5 +698,76 @@ mod tests {
         let sheet_path = dir.path().join("sheet.png");
         render_codh_contact_sheet(&query_path, &report.matches, &sheet_path, 4).unwrap();
         assert!(sheet_path.exists());
+    }
+
+    fn make_asymmetric_png(flipped: bool) -> Vec<u8> {
+        let mut img = RgbImage::from_pixel(64, 64, Rgb([242, 238, 228]));
+        let ink = Rgb([22, 22, 22]);
+        for y in 8..56 {
+            for x in 10..15 {
+                img.put_pixel(x, y, ink);
+            }
+        }
+        for y in 8..13 {
+            for x in 10..54 {
+                img.put_pixel(x, y, ink);
+            }
+        }
+        for y in 12..32 {
+            for x in 49..54 {
+                img.put_pixel(x, y, ink);
+            }
+        }
+        for y in 30..34 {
+            for x in 10..52 {
+                img.put_pixel(x, y, ink);
+            }
+        }
+        let final_img = if flipped {
+            image::imageops::flip_horizontal(&img)
+        } else {
+            img
+        };
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(final_img)
+            .write_to(&mut Cursor::new(&mut bytes), ImageOutputFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn test_codh_zip_mirror_scan_detects_reversed_glyph() {
+        let dir = tempdir().unwrap();
+        let query_path = dir.path().join("asym_q.png");
+        std::fs::write(&query_path, make_asymmetric_png(false)).unwrap();
+
+        let zip_path = dir.path().join("TE00001.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            // Target character U+53CD (反) stored horizontally mirrored!
+            zw.start_file("TE00001/characters/U+53CD/001.png", opts)
+                .unwrap();
+            zw.write_all(&make_asymmetric_png(true)).unwrap();
+            // Distractor
+            zw.start_file("TE00001/characters/U+5FB7/002.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross_x", false)).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cfg = CodhScanConfig {
+            mirror: true,
+            top_k: 5,
+            ..Default::default()
+        };
+        let report =
+            scan_codh_zips(&query_path, &[zip_path], None, Some('反'), &cfg).unwrap();
+        assert!(report.mirror);
+        assert_eq!(report.matches[0].char, "反");
+        assert!(report.matches[0].mirrored);
+        assert!(report.matches[0].score > 0.88);
+        assert!(report.expected_rank.as_ref().unwrap().mirrored);
     }
 }

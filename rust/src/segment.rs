@@ -4,13 +4,14 @@
 
 use crate::codh::extract_query_mask_from_path;
 use crate::descriptor::{
-    build_query_descriptors, compute_glyph_descriptor, score_candidate, DescriptorConfig,
-    MatchMode, QueryDescriptors,
+    build_dual_query_descriptors, compute_glyph_descriptor, score_candidate_dual, DescriptorConfig,
+    DualQueryDescriptors, MatchMode,
 };
 use crate::preprocess::{
     dilate_binary_box, extract_grayscale, extract_woodblock_page_ink, load_image_path, BBox,
     BinarizeConfig, BinaryMask, GrayImageF32,
 };
+use crate::sheet::{render_woodblock_contact_sheet, resolve_query_sheet_path, SheetHitItem};
 use anyhow::{anyhow, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -113,6 +114,8 @@ pub struct SegmentScanConfig {
     pub mode: MatchMode,
     pub top_k: usize,
     pub color_query: bool,
+    /// When true, score every component against both original and horizontally mirrored (`反書`) query.
+    pub mirror: bool,
     pub descriptor: DescriptorConfig,
     pub binarize: BinarizeConfig,
 }
@@ -147,6 +150,7 @@ impl Default for SegmentScanConfig {
             mode: MatchMode::Balanced,
             top_k: 50,
             color_query: false,
+            mirror: false,
             descriptor: DescriptorConfig::default(),
             binarize: BinarizeConfig::default(),
         }
@@ -178,6 +182,8 @@ pub struct SegmentHit {
     pub aspect: f32,
     pub fill_ratio: f32,
     pub ink_pixels: usize,
+    #[serde(default)]
+    pub mirrored: bool,
 }
 
 /// Per-query top hits returned by `segment-scan`.
@@ -195,6 +201,10 @@ pub struct SegmentScanReport {
     pub pages_dir: String,
     pub mode: String,
     pub polarity: String,
+    #[serde(default)]
+    pub mirror: bool,
+    pub top_weight: f32,
+    pub bot_weight: f32,
     pub pages_total_found: usize,
     pub pages_scanned: usize,
     pub components_extracted: usize,
@@ -501,6 +511,7 @@ pub fn scan_woodblock_segments(
     cfg: &SegmentScanConfig,
 ) -> Result<SegmentScanReport> {
     let t0 = Instant::now();
+    cfg.descriptor.validate_weights()?;
     if query_paths.is_empty() {
         return Err(anyhow!("provide at least one --query glyph image"));
     }
@@ -524,11 +535,12 @@ pub fn scan_woodblock_segments(
         ));
     }
 
-    // Prepare shifted query descriptors for all query glyphs
-    let mut queries: Vec<(PathBuf, String, QueryDescriptors)> = Vec::with_capacity(query_paths.len());
+    // Prepare shifted query descriptors (plus optional mirrored variants) once per query
+    let mut queries: Vec<(PathBuf, String, DualQueryDescriptors)> =
+        Vec::with_capacity(query_paths.len());
     for qp in query_paths {
         let qmask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
-        let qdesc = build_query_descriptors(&qmask, &cfg.descriptor)
+        let qdesc = build_dual_query_descriptors(&qmask, &cfg.descriptor, cfg.mirror)
             .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
         let qname = qp
             .file_stem()
@@ -564,13 +576,7 @@ pub fn scan_woodblock_segments(
                     None => continue,
                 };
                 for (q_idx, (_, _, qdesc)) in queries.iter().enumerate() {
-                    let bd = score_candidate(
-                        qdesc,
-                        &desc,
-                        cfg.mode,
-                        cfg.descriptor.aspect_tolerance,
-                        cfg.descriptor.aspect_penalty,
-                    );
+                    let bd = score_candidate_dual(qdesc, &desc, cfg.mode, &cfg.descriptor);
                     local_map.entry(q_idx).or_default().push(SegmentHit {
                         page: page_name.clone(),
                         page_path: page_str.clone(),
@@ -585,6 +591,7 @@ pub fn scan_woodblock_segments(
                         aspect: (desc.aspect * 1000.0).round() / 1000.0,
                         fill_ratio: (comp.fill_ratio * 1000.0).round() / 1000.0,
                         ink_pixels: comp.ink_pixels,
+                        mirrored: bd.mirrored,
                     });
                 }
             }
@@ -642,6 +649,9 @@ pub fn scan_woodblock_segments(
         pages_dir: pages_dir.to_string_lossy().to_string(),
         mode: cfg.mode.as_str().to_string(),
         polarity: cfg.polarity.as_str().to_string(),
+        mirror: cfg.mirror,
+        top_weight: cfg.descriptor.top_weight,
+        bot_weight: cfg.descriptor.bot_weight,
         pages_total_found,
         pages_scanned,
         components_extracted,
@@ -649,6 +659,49 @@ pub fn scan_woodblock_segments(
         pages_per_sec: (pps * 10.0).round() / 10.0,
         results,
     })
+}
+
+/// Render visual contact-sheet PNG(s) from a `SegmentScanReport`.
+///
+/// Writes exact `out_path` when the report contains 1 query, or `<stem>_<query_name>.<ext>`
+/// per query when multiple queries were scanned.
+pub fn render_segment_contact_sheets(
+    report: &SegmentScanReport,
+    out_path: &Path,
+    cols: usize,
+    limit: usize,
+) -> Result<Vec<PathBuf>> {
+    let total_queries = report.results.len();
+    let mut written = Vec::with_capacity(total_queries);
+    for qr in &report.results {
+        let target = resolve_query_sheet_path(out_path, &qr.query_name, total_queries);
+        let items: Vec<SheetHitItem<'_>> = qr
+            .hits
+            .iter()
+            .map(|h| SheetHitItem {
+                page: &h.page,
+                page_path: &h.page_path,
+                x: h.x,
+                y: h.y,
+                w: h.w,
+                h: h.h,
+                score: h.score,
+                mirrored: h.mirrored,
+            })
+            .collect();
+        let title = format!("SEGMENT-SCAN: {}", qr.query_name);
+        render_woodblock_contact_sheet(
+            &title,
+            Path::new(&qr.query),
+            &items,
+            &target,
+            cols,
+            limit,
+            report.mirror,
+        )?;
+        written.push(target);
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -830,5 +883,70 @@ mod tests {
             "unexpected rubbing hit: {top_rub:?}"
         );
         assert!(top_rub.score > 0.75, "rubbing score too low: {}", top_rub.score);
+    }
+
+    fn draw_asymmetric_p(img: &mut GrayImage, ox: u32, oy: u32, fg: u8, mirrored: bool) {
+        let w = 32u32;
+        let put = |im: &mut GrayImage, lx: u32, ly: u32| {
+            let x = if mirrored { w - 1 - lx } else { lx };
+            im.put_pixel(ox + x, oy + ly, Luma([fg]));
+        };
+        for y in 0..36 {
+            for x in 0..5 {
+                put(img, x, y);
+            }
+        }
+        for y in 0..5 {
+            for x in 0..32 {
+                put(img, x, y);
+            }
+        }
+        for y in 4..20 {
+            for x in 27..32 {
+                put(img, x, y);
+            }
+        }
+        for y in 16..20 {
+            for x in 0..30 {
+                put(img, x, y);
+            }
+        }
+    }
+
+    #[test]
+    fn test_segment_scan_mirror_and_contact_sheet() {
+        let dir = tempdir().unwrap();
+        let pages_dir = dir.path().join("pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+
+        let mut page = GrayImage::from_pixel(240, 220, Luma([236]));
+        // Mirrored (反書) target glyph on left, distractor X on right
+        draw_asymmetric_p(&mut page, 40, 80, 20, true);
+        draw_x_glyph(&mut page, 160, 80, 20);
+        page.save(pages_dir.join("p-001.png")).unwrap();
+
+        let mut query = GrayImage::from_pixel(64, 64, Luma([240]));
+        draw_asymmetric_p(&mut query, 16, 14, 20, false);
+        let qpath = dir.path().join("asym_q.png");
+        query.save(&qpath).unwrap();
+
+        let cfg = SegmentScanConfig {
+            mirror: true,
+            top_k: 10,
+            ..Default::default()
+        };
+        let report = scan_woodblock_segments(&pages_dir, &[qpath], &cfg).unwrap();
+        assert!(report.mirror);
+        let top = &report.results[0].hits[0];
+        assert!(top.mirrored, "expected top hit to match mirrored orientation: {top:?}");
+        assert!(
+            (top.x as isize - 40).abs() <= 10 && top.score > 0.80,
+            "unexpected mirrored top hit: {top:?}"
+        );
+
+        let sheet_path = dir.path().join("seg_sheet.png");
+        let written = render_segment_contact_sheets(&report, &sheet_path, 4, 16).unwrap();
+        assert_eq!(written, vec![sheet_path.clone()]);
+        assert!(sheet_path.exists());
     }
 }

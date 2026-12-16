@@ -347,19 +347,154 @@ def _resolve_engine(requested: str) -> str:
     return "rust" if has_rust_engine() else "python"
 
 
+def _resolve_query_sheet_path(base_out: Path, query_name: str, total_queries: int) -> Path:
+    if total_queries <= 1:
+        return base_out
+    safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in query_name) or "query"
+    stem = base_out.stem or "sheet"
+    ext = base_out.suffix or ".png"
+    return base_out.parent / f"{stem}_{safe}{ext}"
+
+
+def _render_python_scan_contact_sheet(
+    title: str,
+    query_path: Path,
+    hits: list[dict[str, object]],
+    out_path: Path,
+    *,
+    cols: int = 8,
+    limit: int = 48,
+    mirror_enabled: bool = False,
+) -> Path:
+    from PIL import ImageDraw
+    from epigraphy_kit.sheets import load_label_font
+
+    cols = max(2, int(cols))
+    shown = hits[:limit] if limit > 0 else hits
+    tile_w, tile_h, pad, header_h = 140, 178, 12, 34
+    total_tiles = 1 + len(shown)
+    rows = (total_tiles + cols - 1) // cols
+    sheet_w = pad + cols * (tile_w + pad)
+    sheet_h = header_h + pad + rows * (tile_h + pad)
+
+    canvas = Image.new("RGB", (sheet_w, sheet_h), (246, 246, 242))
+    draw = ImageDraw.Draw(canvas)
+    font_hdr = load_label_font(14, prefer_cjk=False)
+    font_lbl = load_label_font(11, prefer_cjk=False)
+
+    hdr_text = f"{title} ({len(shown)} HITS)" + (" [B=ORIG R=MIR]" if mirror_enabled else "")
+    draw.text((pad, 9), hdr_text, fill=(28, 28, 34), font=font_hdr)
+
+    def _paste_card(
+        tx: int,
+        ty: int,
+        thumb: Image.Image,
+        line1: str,
+        line2: str,
+        score: float,
+        border_rgb: tuple[int, int, int],
+        accent_rgb: tuple[int, int, int],
+    ) -> None:
+        draw.rectangle([tx, ty, tx + tile_w - 1, ty + tile_h - 1], fill=(255, 255, 255), outline=border_rgb, width=2)
+        box_s = tile_w - 14
+        iw, ih = thumb.size
+        sc = min(box_s / max(1, iw), box_s / max(1, ih))
+        nw, nh = max(1, min(box_s, int(round(iw * sc)))), max(1, min(box_s, int(round(ih * sc))))
+        resized = thumb.resize((nw, nh), Image.Resampling.BILINEAR)
+        canvas.paste(resized, (tx + 7 + (box_s - nw) // 2, ty + 7 + (box_s - nh) // 2))
+        bar_x, bar_y, bar_w = tx + 7, ty + box_s + 12, tile_w - 14
+        draw.rectangle([bar_x, bar_y, bar_x + bar_w - 1, bar_y + 4], fill=(232, 232, 228))
+        fw = max(0, min(bar_w, int(round(bar_w * max(0.0, min(1.0, score))))))
+        if fw > 0:
+            draw.rectangle([bar_x, bar_y, bar_x + fw - 1, bar_y + 4], fill=accent_rgb)
+        draw.text((tx + 7, bar_y + 8), line1, fill=(28, 28, 34), font=font_lbl)
+        draw.text((tx + 7, bar_y + 21), line2, fill=(72, 74, 82), font=font_lbl)
+
+    with Image.open(query_path) as qim:
+        q_rgb = qim.convert("RGB")
+    _paste_card(
+        pad,
+        header_h + pad,
+        q_rgb,
+        "QUERY",
+        query_path.stem[-18:],
+        1.0,
+        (40, 42, 48),
+        (195, 45, 40),
+    )
+
+    page_cache: dict[str, Image.Image] = {}
+    for idx, hit in enumerate(shown):
+        t_idx = idx + 1
+        r, c = divmod(t_idx, cols)
+        tx = pad + c * (tile_w + pad)
+        ty = header_h + pad + r * (tile_h + pad)
+        p_path = str(hit["page_path"])
+        if p_path not in page_cache:
+            if len(page_cache) >= 32:
+                page_cache.clear()
+            with Image.open(p_path) as pim:
+                page_cache[p_path] = pim.convert("RGB")
+        pg = page_cache[p_path]
+        pw, ph = pg.size
+        hx, hy, hw, hh = int(hit["x"]), int(hit["y"]), int(hit["w"]), int(hit["h"])  # type: ignore[arg-type]
+        cpad = max(4, min(24, int(round(max(hw, hh) * 0.18))))
+        x0, y0 = max(0, hx - cpad), max(0, hy - cpad)
+        x1, y1 = min(pw, hx + hw + cpad), min(ph, hy + hh + cpad)
+        crop = pg.crop((x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)))
+        is_mir = bool(hit.get("mirrored", False))
+        sc_val = float(hit["score"])  # type: ignore[arg-type]
+        l1 = f"#{idx + 1:02d} {sc_val:.3f}" + (" [M]" if is_mir else "")
+        pg_name = str(hit["page"])
+        l2 = f"..{pg_name[-16:]}" if len(pg_name) > 18 else pg_name
+        accent = (210, 45, 45) if is_mir else (45, 105, 185)
+        _paste_card(tx, ty, crop, l1, l2, sc_val, accent, accent)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path)
+    return out_path
+
+
+def _apply_register_weights_2d(arr: np.ndarray, top_weight: float, bot_weight: float) -> np.ndarray:
+    tw = max(0.0, float(top_weight))
+    bw = max(0.0, float(bot_weight))
+    if abs(tw - bw) <= 1e-6:
+        return arr
+    h = arr.shape[0]
+    row_w = np.empty((h, 1), dtype=np.float32)
+    mid_lo = int(h * 3 // 7)
+    mid_hi = int(h * 4 // 7)
+    row_w[:mid_lo, 0] = np.sqrt(tw)
+    row_w[mid_lo:mid_hi, 0] = np.sqrt(0.5 * (tw + bw))
+    row_w[mid_hi:, 0] = np.sqrt(bw)
+    return arr * row_w
+
+
 def _cmd_match_codh(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     engine = _resolve_engine(getattr(args, "engine", "auto"))
+    mirror = bool(getattr(args, "mirror", False))
+    top_weight = float(getattr(args, "top_weight", 1.0))
+    bot_weight = float(getattr(args, "bot_weight", 1.0))
+    explicit_sheet = getattr(args, "sheet_out", None)
+    sheet_cols = int(getattr(args, "sheet_cols", 6))
+    sheet_limit = int(getattr(args, "sheet_limit", 48))
 
     if engine == "rust":
         expected_list = list(args.expected or [])
         summary_rs: dict[str, object] = {}
+        n_queries = len(args.queries)
         for idx, q in enumerate(args.queries):
             qpath = Path(q)
             qname = qpath.stem
             exp_char = expected_list[idx] if idx < len(expected_list) else None
-            sheet_out = None if args.no_sheets else (out_dir / f"codh_{qname}.png")
+            if args.no_sheets:
+                sheet_out = None
+            elif explicit_sheet is not None:
+                sheet_out = _resolve_query_sheet_path(Path(explicit_sheet), qname, n_queries)
+            else:
+                sheet_out = out_dir / f"codh_{qname}.png"
             report = run_rust_match_codh(
                 qpath,
                 args.zips,
@@ -370,14 +505,22 @@ def _cmd_match_codh(args: argparse.Namespace) -> int:
                 chars_file=args.chars_file,
                 expected=exp_char,
                 color_query=args.color_query,
+                mirror=mirror,
+                top_weight=top_weight,
+                bot_weight=bot_weight,
                 threads=args.workers if args.workers and args.workers > 0 else 0,
                 sheet_out=sheet_out,
+                sheet_cols=sheet_cols,
+                sheet_limit=sheet_limit,
             )
             matches = report.get("matches", [])
             exp_info = report.get("expected_rank")
             summary_rs[qname] = {
                 "engine": "rust",
                 "mode": report.get("mode", "balanced"),
+                "mirror": report.get("mirror", mirror),
+                "top_weight": report.get("top_weight", top_weight),
+                "bot_weight": report.get("bot_weight", bot_weight),
                 "scanned_entries": report.get("scanned_entries", 0),
                 "elapsed_ms": report.get("elapsed_ms", 0.0),
                 "glyphs_per_sec": report.get("glyphs_per_sec", 0.0),
@@ -392,7 +535,8 @@ def _cmd_match_codh(args: argparse.Namespace) -> int:
                 f"{report.get('glyphs_per_sec', 0.0):.1f} glyphs/s) ==="
             )
             for rank, m in enumerate(matches[:12], 1):
-                print(f"  #{rank:2d} {m['char']} [{m['book_name']}] score={m['score']:.4f}")
+                mir_tag = " [M]" if m.get("mirrored") else ""
+                print(f"  #{rank:2d} {m['char']} [{m['book_name']}] score={m['score']:.4f}{mir_tag}")
             if sheet_out is not None and sheet_out.exists():
                 print(f"  Contact sheet -> {sheet_out}")
 
@@ -1007,6 +1151,15 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
     engine = _resolve_engine(args.engine)
     json_path = out_dir / "segment_scan.json"
     parsed_crop = _parse_crop_box_str(args.crop_box)
+    mirror = bool(getattr(args, "mirror", False))
+    top_weight = float(getattr(args, "top_weight", 1.0))
+    bot_weight = float(getattr(args, "bot_weight", 1.0))
+    sheet_out = getattr(args, "sheet_out", None)
+    sheet_cols = int(getattr(args, "sheet_cols", 8))
+    sheet_limit = int(getattr(args, "sheet_limit", 48))
+
+    if top_weight < 0.0 or bot_weight < 0.0 or (top_weight + bot_weight) <= 1e-6:
+        raise ValueError("Register weights must be >= 0.0 with at least one > 0.0.")
 
     if engine == "rust":
         report = run_rust_segment_scan(
@@ -1015,6 +1168,9 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
             mode=args.mode,
             top_k=args.top_k,
             color_query=args.color_query,
+            mirror=mirror,
+            top_weight=top_weight,
+            bot_weight=bot_weight,
             dilate_radius=args.dilate_radius,
             min_width=args.min_width,
             max_width=args.max_width,
@@ -1031,21 +1187,28 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
             polarity=args.polarity,
             threads=args.threads,
             json_out=json_path,
+            sheet_out=sheet_out,
+            sheet_cols=sheet_cols,
+            sheet_limit=sheet_limit,
         )
         print(
             f"Scanned {report['pages_scanned']}/{report.get('pages_total_found', report['pages_scanned'])} page(s), "
             f"{report['components_extracted']} component(s) in {report['elapsed_ms']:.1f}ms "
-            f"[rust, polarity={report.get('polarity', args.polarity)}]"
+            f"[rust, polarity={report.get('polarity', args.polarity)}, mirror={report.get('mirror', mirror)}, "
+            f"w={report.get('top_weight', top_weight):.2f}/{report.get('bot_weight', bot_weight):.2f}]"
         )
         for qr in report.get("results", []):
             print(f"=== {qr['query_name']} (top {min(10, len(qr['hits']))}) ===")
             for rank, h in enumerate(qr["hits"][:10], 1):
                 fill_txt = f" fill={h['fill_ratio']:.2f}" if "fill_ratio" in h else ""
+                mir_tag = " [M]" if h.get("mirrored") else ""
                 print(
-                    f"  #{rank:2d} {h['page']} score={h['score']:.4f} "
+                    f"  #{rank:2d} {h['page']} score={h['score']:.4f}{mir_tag} "
                     f"box=({h['x']},{h['y']},{h['w']}x{h['h']}){fill_txt}"
                 )
         print(f"Saved segment-scan JSON -> {json_path}")
+        if sheet_out is not None:
+            print(f"Saved segment-scan contact sheet(s) -> {sheet_out}")
         return 0
 
     # Pure-Python fallback via connected-component / woodblock segmentation + descriptor batch scoring
@@ -1129,7 +1292,8 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
             norm, norm_asp = normalize_square(crop, size=48)
             if norm is None:
                 continue
-            d = compute_glyph_descriptor(norm.astype(np.float32))
+            weighted_norm = _apply_register_weights_2d(norm.astype(np.float32), top_weight, bot_weight)
+            d = compute_glyph_descriptor(weighted_norm)
             bbox = (off_x + xs.start, off_y + ys.start, off_x + xs.stop, off_y + ys.stop)
             seg_records.append((p, bbox, norm_asp, fill, ink_px))
             descs_fine.append(d.blur_fine)
@@ -1144,14 +1308,19 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
         qnorm, qasp = normalize_square(qmask, size=48)
         hits_list = []
         if qnorm is not None and seg_records:
-            scores = score_descriptor_batch(
-                np.vstack(descs_fine),
-                np.vstack(descs_coarse),
-                np.vstack(descs_grad),
-                np.asarray(aspects, dtype=np.float32),
-                qnorm,
-                qasp,
-            )
+            mf = np.vstack(descs_fine)
+            mc = np.vstack(descs_coarse)
+            mg = np.vstack(descs_grad)
+            ma = np.asarray(aspects, dtype=np.float32)
+            q_weighted = _apply_register_weights_2d(qnorm.astype(np.float32), top_weight, bot_weight)
+            scores = score_descriptor_batch(mf, mc, mg, ma, q_weighted, qasp)
+            mirrored_flags = np.zeros(len(scores), dtype=bool)
+            if mirror:
+                q_mir = _apply_register_weights_2d(np.fliplr(qnorm).astype(np.float32), top_weight, bot_weight)
+                scores_mir = score_descriptor_batch(mf, mc, mg, ma, q_mir, qasp)
+                better_mir = scores_mir > scores
+                scores = np.where(better_mir, scores_mir, scores)
+                mirrored_flags = better_mir
             order = np.argsort(-scores)
             per_page: dict[str, int] = {}
             for idx in order:
@@ -1176,6 +1345,7 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
                         "aspect": round(float(asp), 3),
                         "fill_ratio": round(float(fill), 3),
                         "ink_pixels": ink_px,
+                        "mirrored": bool(mirrored_flags[int(idx)]),
                     }
                 )
                 if len(hits_list) >= args.top_k:
@@ -1188,6 +1358,9 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
         "pages_dir": str(args.pages_dir),
         "mode": args.mode,
         "polarity": args.polarity,
+        "mirror": mirror,
+        "top_weight": top_weight,
+        "bot_weight": bot_weight,
         "pages_total_found": len(all_pages),
         "pages_scanned": len(pages),
         "components_extracted": len(seg_records),
@@ -1196,6 +1369,20 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
         "results": results,
     }
     json_path.write_text(json.dumps(report_py, indent=2, ensure_ascii=False), encoding="utf-8")
+    if sheet_out is not None:
+        total_q = len(results)
+        for qr in results:
+            target = _resolve_query_sheet_path(Path(sheet_out), str(qr["query_name"]), total_q)
+            _render_python_scan_contact_sheet(
+                f"SEGMENT-SCAN: {qr['query_name']}",
+                Path(str(qr["query"])),
+                qr["hits"],  # type: ignore[arg-type]
+                target,
+                cols=sheet_cols,
+                limit=sheet_limit,
+                mirror_enabled=mirror,
+            )
+            print(f"Saved segment-scan contact sheet -> {target}")
     print(f"Scanned {len(pages)}/{len(all_pages)} page(s) in {elapsed_ms:.1f}ms [python] -> {json_path}")
     return 0
 
@@ -1243,6 +1430,15 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
     parsed_crop = _parse_crop_box_str(args.crop_box)
     scales = _parse_scales_str(args.scales)
     strip_lines = not args.no_strip_lines
+    mirror = bool(getattr(args, "mirror", False))
+    top_weight = float(getattr(args, "top_weight", 1.0))
+    bot_weight = float(getattr(args, "bot_weight", 1.0))
+    sheet_out = getattr(args, "sheet_out", None)
+    sheet_cols = int(getattr(args, "sheet_cols", 8))
+    sheet_limit = int(getattr(args, "sheet_limit", 48))
+
+    if top_weight < 0.0 or bot_weight < 0.0 or (top_weight + bot_weight) <= 1e-6:
+        raise ValueError("Register weights must be >= 0.0 with at least one > 0.0.")
 
     if engine == "rust":
         report = run_rust_window_scan(
@@ -1262,23 +1458,33 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
             polarity=args.polarity,
             mode=args.mode,
             color_query=args.color_query,
+            mirror=mirror,
+            top_weight=top_weight,
+            bot_weight=bot_weight,
             top_k=args.top_k,
             threads=args.threads,
             json_out=json_path,
+            sheet_out=sheet_out,
+            sheet_cols=sheet_cols,
+            sheet_limit=sheet_limit,
         )
         print(
             f"Window-scanned {report['pages_scanned']}/{report.get('pages_total_found', report['pages_scanned'])} page(s) "
             f"({report['windows_evaluated']} eval / {report['windows_scored']} scored) in {report['elapsed_ms']:.1f}ms "
-            f"[rust, polarity={report.get('polarity', args.polarity)}]"
+            f"[rust, polarity={report.get('polarity', args.polarity)}, mirror={report.get('mirror', mirror)}, "
+            f"w={report.get('top_weight', top_weight):.2f}/{report.get('bot_weight', bot_weight):.2f}]"
         )
         for qr in report.get("results", []):
             print(f"=== {qr['query_name']} (top {min(10, len(qr['hits']))}) ===")
             for rank, h in enumerate(qr["hits"][:10], 1):
+                mir_tag = " [M]" if h.get("mirrored") else ""
                 print(
-                    f"  #{rank:2d} {h['page']} score={h['score']:.4f} "
+                    f"  #{rank:2d} {h['page']} score={h['score']:.4f}{mir_tag} "
                     f"box=({h['x']},{h['y']},{h['w']}x{h['h']}) scale={h['scale_w']}x{h['scale_h']} fill={h['fill_ratio']:.2f}"
                 )
         print(f"Saved window-scan JSON -> {json_path}")
+        if sheet_out is not None:
+            print(f"Saved window-scan contact sheet(s) -> {sheet_out}")
         return 0
 
     # Pure-Python fallback via 2D NumPy integral image + descriptor scoring + IoU NMS
@@ -1381,7 +1587,8 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
                     if norm is None:
                         continue
                     total_scored += 1
-                    desc = compute_glyph_descriptor(norm.astype(np.float32))
+                    weighted_norm = _apply_register_weights_2d(norm.astype(np.float32), top_weight, bot_weight)
+                    desc = compute_glyph_descriptor(weighted_norm)
                     d_fine.append(desc.blur_fine)
                     d_coarse.append(desc.blur_coarse)
                     d_grad.append(desc.grad_orient)
@@ -1398,7 +1605,15 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
         ma = np.asarray(d_asp, dtype=np.float32)
 
         for q_idx, (_, _, qnorm, qasp) in enumerate(q_prepared):
-            scores = score_descriptor_batch(mf, mc, mg, ma, qnorm, qasp)
+            q_weighted = _apply_register_weights_2d(qnorm.astype(np.float32), top_weight, bot_weight)
+            scores = score_descriptor_batch(mf, mc, mg, ma, q_weighted, qasp)
+            mirrored_flags = np.zeros(len(scores), dtype=bool)
+            if mirror:
+                q_mir = _apply_register_weights_2d(np.fliplr(qnorm).astype(np.float32), top_weight, bot_weight)
+                scores_mir = score_descriptor_batch(mf, mc, mg, ma, q_mir, qasp)
+                better_mir = scores_mir > scores
+                scores = np.where(better_mir, scores_mir, scores)
+                mirrored_flags = better_mir
             raw_hits: list[dict[str, object]] = []
             for idx, (hx, hy, hw, hh, sw, sh, asp, fill, bink, icnt) in enumerate(win_meta):
                 sc = round(float(scores[idx]), 4)
@@ -1420,6 +1635,7 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
                         "fill_ratio": round(float(fill), 3),
                         "border_ink": round(float(bink), 3),
                         "ink_pixels": icnt,
+                        "mirrored": bool(mirrored_flags[idx]),
                     }
                 )
             raw_hits.sort(key=lambda h: float(h["score"]), reverse=True)  # type: ignore[arg-type]
@@ -1443,6 +1659,9 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
         "pages_dir": str(args.pages_dir),
         "mode": args.mode,
         "polarity": args.polarity,
+        "mirror": mirror,
+        "top_weight": top_weight,
+        "bot_weight": bot_weight,
         "scales": [f"{w}x{h}" for w, h in scales],
         "stride": stride,
         "pages_total_found": len(all_pages),
@@ -1454,6 +1673,20 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
         "results": results,
     }
     json_path.write_text(json.dumps(report_py, indent=2, ensure_ascii=False), encoding="utf-8")
+    if sheet_out is not None:
+        total_q = len(results)
+        for qr in results:
+            target = _resolve_query_sheet_path(Path(sheet_out), str(qr["query_name"]), total_q)
+            _render_python_scan_contact_sheet(
+                f"WINDOW-SCAN: {qr['query_name']}",
+                Path(str(qr["query"])),
+                qr["hits"],  # type: ignore[arg-type]
+                target,
+                cols=sheet_cols,
+                limit=sheet_limit,
+                mirror_enabled=mirror,
+            )
+            print(f"Saved window-scan contact sheet -> {target}")
     print(f"Window-scanned {len(pages)}/{len(all_pages)} page(s) in {elapsed_ms:.1f}ms [python] -> {json_path}")
     return 0
 
@@ -1740,6 +1973,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use min(R,G,B) color binarization for vermilion red seal queries.",
     )
+    p_codh.add_argument(
+        "--mirror",
+        action="store_true",
+        help="Score every candidate against both original and horizontally mirrored (`反書`) query.",
+    )
+    p_codh.add_argument(
+        "--top-weight",
+        type=float,
+        default=1.0,
+        help="Upper-register spatial & blend weight (default: 1.0).",
+    )
+    p_codh.add_argument(
+        "--bot-weight",
+        type=float,
+        default=1.0,
+        help="Lower-register spatial & blend weight (default: 1.0).",
+    )
     p_codh.add_argument("--workers", type=int, default=4, help="Worker processes/threads (default: 4).")
     p_codh.add_argument("--chunk-size", type=int, default=1200, help="Archive members per worker chunk.")
     p_codh.add_argument(
@@ -1754,6 +2004,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Execution engine: auto-detect compiled epigraphy-rs or force rust/python (default: auto).",
     )
+    p_codh.add_argument(
+        "--sheet-out",
+        default=None,
+        help="Optional explicit path for visual contact sheet PNG (exact path for 1 query; `<stem>_<query_name>.<ext>` for multiple).",
+    )
+    p_codh.add_argument("--sheet-cols", type=int, default=6, help="Contact-sheet column count (default: 6).")
+    p_codh.add_argument("--sheet-limit", type=int, default=48, help="Max hits per contact sheet (default: 48).")
     p_codh.add_argument("--no-sheets", action="store_true", help="Skip contact sheet PNG generation.")
     p_codh.set_defaults(func=_cmd_match_codh)
 
@@ -1992,6 +2249,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_seg.add_argument("--top-k", "--top", dest="top_k", type=int, default=50, help="Top matches per query (default: 50).")
     p_seg.add_argument("--color-query", action="store_true", help="Use min(R,G,B) binarization for vermilion queries.")
+    p_seg.add_argument(
+        "--mirror",
+        action="store_true",
+        help="Score every component against both original and horizontally mirrored (`反書`) query.",
+    )
+    p_seg.add_argument("--top-weight", type=float, default=1.0, help="Upper-register spatial & blend weight (default: 1.0).")
+    p_seg.add_argument("--bot-weight", type=float, default=1.0, help="Lower-register spatial & blend weight (default: 1.0).")
     p_seg.add_argument("--dilate-radius", type=int, default=2, help="Morphological dilation radius in px (default: 2).")
     p_seg.add_argument("--min-width", type=int, default=None, help="Minimum component width in px (default: 14).")
     p_seg.add_argument("--max-width", type=int, default=None, help="Maximum component width in px (default: 220).")
@@ -2016,6 +2280,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ink polarity: `dark` for black-on-white woodblocks (default) or `light` for white-on-black rubbings.",
     )
     p_seg.add_argument("--threads", type=int, default=0, help="Rayon thread count (0 = all logical cores).")
+    p_seg.add_argument(
+        "--sheet-out",
+        default=None,
+        help="Optional path to save visual contact-sheet PNG (exact path for 1 query; `<stem>_<query_name>.<ext>` for multiple).",
+    )
+    p_seg.add_argument("--sheet-cols", type=int, default=8, help="Columns in `--sheet-out` contact sheet (default: 8).")
+    p_seg.add_argument("--sheet-limit", type=int, default=48, help="Max hits per query in `--sheet-out` (default: 48).")
     p_seg.add_argument(
         "--engine",
         choices=("auto", "rust", "python"),
@@ -2070,8 +2341,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Register scoring mode (default: balanced).",
     )
     p_win.add_argument("--color-query", action="store_true", help="Use min(R,G,B) binarization for vermilion queries.")
+    p_win.add_argument(
+        "--mirror",
+        action="store_true",
+        help="Score every window against both original and horizontally mirrored (`反書`) query.",
+    )
+    p_win.add_argument("--top-weight", type=float, default=1.0, help="Upper-register spatial & blend weight (default: 1.0).")
+    p_win.add_argument("--bot-weight", type=float, default=1.0, help="Lower-register spatial & blend weight (default: 1.0).")
     p_win.add_argument("--top-k", "--top", dest="top_k", type=int, default=50, help="Top matches per query globally (default: 50).")
     p_win.add_argument("--threads", type=int, default=0, help="Rayon thread count (0 = all logical cores).")
+    p_win.add_argument(
+        "--sheet-out",
+        default=None,
+        help="Optional path to save visual contact-sheet PNG (exact path for 1 query; `<stem>_<query_name>.<ext>` for multiple).",
+    )
+    p_win.add_argument("--sheet-cols", type=int, default=8, help="Columns in `--sheet-out` contact sheet (default: 8).")
+    p_win.add_argument("--sheet-limit", type=int, default=48, help="Max hits per query in `--sheet-out` (default: 48).")
     p_win.add_argument(
         "--engine",
         choices=("auto", "rust", "python"),

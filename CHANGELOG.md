@@ -2,6 +2,19 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.6.0] - 2026-12-16
+
+### Added
+- **Dual-Orientation Mirror Scanning (`--mirror`)** across `match-codh`, `segment-scan`, and `window-scan` (in `epigraphy-rs`, `rust_bridge.py`, and `epigraphy-kit` CLI + Python fallback):
+  - Precomputes horizontally mirrored (`反書`) query descriptors once per query (zero redundant flipping inside candidate hot loops), scores each candidate against both original and mirrored orientations, keeps the higher score, and emits `"mirrored": true/false` on every hit in JSON reports.
+- **Decoupled Upper/Lower Register Weighting (`--top-weight <f32>`, `--bot-weight <f32>`)** across `match-codh`, `segment-scan`, and `window-scan`:
+  - Defaults to `1.0` / `1.0` (100% backward-compatible with uniform full-glyph scoring).
+  - Applies weighted mean-centering and spatial row weighting `[tw, tw, tw, 0.5*(tw+bw), bw, bw, bw]` to the `7×7` thinned-density and 4-orientation Sobel HOG grids (preserving unit-L2 dot-product speed) and proportionally reweights upper/lower register blending in `balanced` mode so compound or stylized characters with one modified register can be retrieved directly from the CLI (e.g. `--top-weight 1.0 --bot-weight 0.3` or `--top-weight 0.0 --bot-weight 1.0`).
+- **Built-in Native Contact Sheet Output (`--sheet-out <PATH>`, `--sheet-cols <usize>`, `--sheet-limit <usize>`)** for `segment-scan` and `window-scan` (plus `--sheet-cols`/`--sheet-limit` parity on `match-codh`):
+  - Zero external font dependencies via a complete crisp 5×7 ASCII bitmap renderer (`rust/src/sheet.rs`).
+  - Writes the exact `--sheet-out` path when scanning 1 query, or `<stem>_<query_name>.<ext>` per query when scanning multiple queries.
+  - Displays the query glyph in cell 0 and padded page crops of top hits with blue borders for original-orientation matches and red borders + `[M]` badges for mirrored (`反書`) matches.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

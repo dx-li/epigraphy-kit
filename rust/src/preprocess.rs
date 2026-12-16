@@ -131,6 +131,21 @@ impl BinaryMask {
         }
         out
     }
+
+    /// Return a horizontally mirrored (`反書`, left-right flipped) copy of the mask.
+    pub fn flip_horizontal(&self) -> BinaryMask {
+        let w = self.width;
+        let h = self.height;
+        let mut out = BinaryMask::zeros(w, h);
+        for y in 0..h {
+            let src_row = &self.data[y * w..(y + 1) * w];
+            let dst_row = &mut out.data[y * w..(y + 1) * w];
+            for x in 0..w {
+                dst_row[w - 1 - x] = src_row[x];
+            }
+        }
+        out
+    }
 }
 
 /// Half-open 2D bounding box `[x0, x1) x [y0, y1)`.
@@ -1311,5 +1326,17 @@ mod tests {
         assert_eq!(norm.width, 48);
         assert_eq!(norm.height, 48);
         assert!((asp - 1.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_binary_mask_flip_horizontal() {
+        let mut m = BinaryMask::zeros(6, 4);
+        m.set(0, 1, true);
+        m.set(1, 2, true);
+        let flipped = m.flip_horizontal();
+        assert!(flipped.get(5, 1));
+        assert!(flipped.get(4, 2));
+        assert!(!flipped.get(0, 1));
+        assert_eq!(flipped.flip_horizontal(), m);
     }
 }

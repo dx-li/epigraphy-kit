@@ -534,3 +534,301 @@ fn test_cli_bench_end_to_end() {
     assert_eq!(data["n_glyphs"], 200);
     assert!(data["parallel_glyphs_per_sec"].as_f64().unwrap() > 100.0);
 }
+
+#[test]
+fn test_cli_v060_mirror_weights_and_contact_sheets() {
+    let dir = tempdir().unwrap();
+
+    // Helper: draw asymmetric P-like glyph (32x36) optionally horizontally mirrored
+    let stamp_asym = |img: &mut GrayImage, ox: u32, oy: u32, fg: u8, flipped: bool| {
+        let w = 32u32;
+        let put = |im: &mut GrayImage, lx: u32, ly: u32| {
+            let x = if flipped { w - 1 - lx } else { lx };
+            im.put_pixel(ox + x, oy + ly, Luma([fg]));
+        };
+        for y in 0..36 {
+            for x in 0..5 {
+                put(img, x, y);
+            }
+        }
+        for y in 0..5 {
+            for x in 0..32 {
+                put(img, x, y);
+            }
+        }
+        for y in 4..20 {
+            for x in 27..32 {
+                put(img, x, y);
+            }
+        }
+        for y in 16..20 {
+            for x in 0..30 {
+                put(img, x, y);
+            }
+        }
+    };
+
+    // Helper: draw compound glyph (36x52): upper roof OR upper X, lower box OR lower V
+    let stamp_compound =
+        |img: &mut GrayImage, ox: u32, oy: u32, fg: u8, upper_roof: bool, lower_box: bool| {
+            if upper_roof {
+                for y in 0..4 {
+                    for x in 0..36 {
+                        img.put_pixel(ox + x, oy + y, Luma([fg]));
+                    }
+                }
+                for y in 4..20 {
+                    for x in 0..4 {
+                        img.put_pixel(ox + x, oy + y, Luma([fg]));
+                        img.put_pixel(ox + 32 + x, oy + y, Luma([fg]));
+                    }
+                    for x in 16..20 {
+                        img.put_pixel(ox + x, oy + y, Luma([fg]));
+                    }
+                }
+            } else {
+                for i in 0..18u32 {
+                    for d in 0..4u32 {
+                        img.put_pixel(ox + 6 + (i + d).min(21), oy + i, Luma([fg]));
+                        img.put_pixel(ox + 28 - (i + d).min(21), oy + i, Luma([fg]));
+                    }
+                }
+            }
+            if lower_box {
+                for y in 30..34 {
+                    for x in 4..32 {
+                        img.put_pixel(ox + x, oy + y, Luma([fg]));
+                    }
+                }
+                for y in 48..52 {
+                    for x in 4..32 {
+                        img.put_pixel(ox + x, oy + y, Luma([fg]));
+                    }
+                }
+                for y in 30..52 {
+                    for x in 4..8 {
+                        img.put_pixel(ox + x, oy + y, Luma([fg]));
+                        img.put_pixel(ox + 24 + x, oy + y, Luma([fg]));
+                    }
+                }
+                for y in 39..43 {
+                    for x in 8..28 {
+                        img.put_pixel(ox + x, oy + y, Luma([fg]));
+                    }
+                }
+            } else {
+                for i in 0..18u32 {
+                    for d in 0..4u32 {
+                        img.put_pixel(ox + 6 + (i + d).min(21), oy + 30 + i, Luma([fg]));
+                        img.put_pixel(ox + 28 - (i + d).min(21), oy + 30 + i, Luma([fg]));
+                    }
+                }
+            }
+        };
+
+    // 1. CODH match-codh with --mirror and --top-weight / --bot-weight
+    let q_asym_path = dir.path().join("q_asym.png");
+    let mut q_asym = GrayImage::from_pixel(64, 64, Luma([240]));
+    stamp_asym(&mut q_asym, 16, 14, 20, false);
+    q_asym.save(&q_asym_path).unwrap();
+
+    let mut mir_img = GrayImage::from_pixel(64, 64, Luma([240]));
+    stamp_asym(&mut mir_img, 16, 14, 20, true);
+    let mut mir_png = Vec::new();
+    image::DynamicImage::ImageLuma8(mir_img)
+        .write_to(&mut Cursor::new(&mut mir_png), ImageOutputFormat::Png)
+        .unwrap();
+
+    let zpath = dir.path().join("TE00001.zip");
+    {
+        let f = File::create(&zpath).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        zw.start_file("TE00001/characters/U+53CD/001.png", opts)
+            .unwrap();
+        zw.write_all(&mir_png).unwrap();
+        zw.start_file("TE00001/characters/U+5FB7/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(false, false)).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let codh_json = dir.path().join("codh_mir.json");
+    let codh_sheet = dir.path().join("codh_mir.png");
+    let out_codh = Command::new(epigraphy_bin())
+        .args([
+            "match-codh",
+            "--query",
+            q_asym_path.to_str().unwrap(),
+            "--zips",
+            zpath.to_str().unwrap(),
+            "--mirror",
+            "--top-weight",
+            "1.0",
+            "--bot-weight",
+            "0.7",
+            "--json-out",
+            codh_json.to_str().unwrap(),
+            "--sheet-out",
+            codh_sheet.to_str().unwrap(),
+            "--sheet-cols",
+            "4",
+            "--sheet-limit",
+            "12",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_codh.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_codh.stderr)
+    );
+    let cdata: Value = serde_json::from_str(&std::fs::read_to_string(&codh_json).unwrap()).unwrap();
+    assert_eq!(cdata["mirror"], true);
+    assert_eq!(cdata["matches"][0]["char"], "反");
+    assert_eq!(cdata["matches"][0]["mirrored"], true);
+    assert!(codh_sheet.exists());
+
+    // 2. segment-scan with --mirror and --sheet-out (1 query -> exact path)
+    let pages_dir = dir.path().join("pages");
+    std::fs::create_dir_all(&pages_dir).unwrap();
+    let mut p1 = GrayImage::from_pixel(260, 220, Luma([236]));
+    stamp_asym(&mut p1, 45, 70, 20, true);
+    // distractor X on right
+    for i in 0..32u32 {
+        for d in 0..4u32 {
+            p1.put_pixel(170 + (i + d).min(34), 70 + i, Luma([20]));
+            p1.put_pixel(204 - (i + d).min(34), 70 + i, Luma([20]));
+        }
+    }
+    p1.save(pages_dir.join("p-001.png")).unwrap();
+
+    let seg_json = dir.path().join("seg_mir.json");
+    let seg_sheet = dir.path().join("seg_sheet.png");
+    let out_seg = Command::new(epigraphy_bin())
+        .args([
+            "segment-scan",
+            "--pages-dir",
+            pages_dir.to_str().unwrap(),
+            "--query",
+            q_asym_path.to_str().unwrap(),
+            "--mirror",
+            "--json-out",
+            seg_json.to_str().unwrap(),
+            "--sheet-out",
+            seg_sheet.to_str().unwrap(),
+            "--sheet-cols",
+            "6",
+            "--sheet-limit",
+            "24",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_seg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_seg.stderr)
+    );
+    let sdata: Value = serde_json::from_str(&std::fs::read_to_string(&seg_json).unwrap()).unwrap();
+    assert_eq!(sdata["mirror"], true);
+    assert_eq!(sdata["results"][0]["hits"][0]["mirrored"], true);
+    assert!(sdata["results"][0]["hits"][0]["score"].as_f64().unwrap() > 0.78);
+    assert!(seg_sheet.exists());
+
+    // 3. window-scan with decoupled --top-weight / --bot-weight and multi-query --sheet-out
+    let wpages_dir = dir.path().join("wpages");
+    std::fs::create_dir_all(&wpages_dir).unwrap();
+    let mut wp = GrayImage::from_pixel(280, 220, Luma([236]));
+    // Left glyph: same upper roof, DIFFERENT lower V
+    stamp_compound(&mut wp, 40, 60, 20, true, false);
+    // Right glyph: DIFFERENT upper X, same lower box
+    stamp_compound(&mut wp, 175, 60, 20, false, true);
+    wp.save(wpages_dir.join("plate-01.png")).unwrap();
+
+    let mut q_comp = GrayImage::from_pixel(80, 80, Luma([240]));
+    stamp_compound(&mut q_comp, 22, 14, 20, true, true);
+    let q_comp_path = dir.path().join("q_comp.png");
+    q_comp.save(&q_comp_path).unwrap();
+
+    // Top-only weights (1.0 / 0.0) -> left glyph (x~40) must beat right glyph (x~175)
+    let win_top_json = dir.path().join("win_top.json");
+    let win_sheet_base = dir.path().join("win_multi.png");
+    let out_wtop = Command::new(epigraphy_bin())
+        .args([
+            "window-scan",
+            "--pages-dir",
+            wpages_dir.to_str().unwrap(),
+            "--query",
+            q_comp_path.to_str().unwrap(),
+            q_asym_path.to_str().unwrap(),
+            "--scales",
+            "52x66",
+            "--stride",
+            "8",
+            "--top-weight",
+            "1.0",
+            "--bot-weight",
+            "0.0",
+            "--mirror",
+            "--json-out",
+            win_top_json.to_str().unwrap(),
+            "--sheet-out",
+            win_sheet_base.to_str().unwrap(),
+            "--sheet-cols",
+            "8",
+            "--sheet-limit",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_wtop.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_wtop.stderr)
+    );
+    let wtop_data: Value =
+        serde_json::from_str(&std::fs::read_to_string(&win_top_json).unwrap()).unwrap();
+    let top_x = wtop_data["results"][0]["hits"][0]["x"].as_u64().unwrap();
+    assert!(
+        top_x < 100,
+        "top-weighted window-scan should pick left glyph (x~40), got x={top_x}"
+    );
+    // Multi-query contact sheets should append _<query_name>
+    assert!(dir.path().join("win_multi_q_comp.png").exists());
+    assert!(dir.path().join("win_multi_q_asym.png").exists());
+
+    // Bottom-only weights (0.0 / 1.0) -> right glyph (x~175) must beat left glyph (x~40)
+    let win_bot_json = dir.path().join("win_bot.json");
+    let out_wbot = Command::new(epigraphy_bin())
+        .args([
+            "window-scan",
+            "--pages-dir",
+            wpages_dir.to_str().unwrap(),
+            "--query",
+            q_comp_path.to_str().unwrap(),
+            "--scales",
+            "52x66",
+            "--stride",
+            "8",
+            "--top-weight",
+            "0.0",
+            "--bot-weight",
+            "1.0",
+            "--json-out",
+            win_bot_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_wbot.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_wbot.stderr)
+    );
+    let wbot_data: Value =
+        serde_json::from_str(&std::fs::read_to_string(&win_bot_json).unwrap()).unwrap();
+    let bot_x = wbot_data["results"][0]["hits"][0]["x"].as_u64().unwrap();
+    assert!(
+        bot_x > 130,
+        "bot-weighted window-scan should pick right glyph (x~175), got x={bot_x}"
+    );
+}

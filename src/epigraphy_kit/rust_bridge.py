@@ -103,10 +103,15 @@ def run_rust_match_codh(
     chars_file: PathLike[str] | str | None = None,
     expected: str | None = None,
     color_query: bool = False,
+    mirror: bool = False,
+    top_weight: float = 1.0,
+    bot_weight: float = 1.0,
     thinning: str = "zhang-suen",
     threads: int = 0,
     json_out: PathLike[str] | str | None = None,
     sheet_out: PathLike[str] | str | None = None,
+    sheet_cols: int = 6,
+    sheet_limit: int = 48,
     rust_bin: PathLike[str] | str | None = None,
 ) -> dict[str, Any]:
     """Run parallel Rust CODH Tensho ZIP matching via `epigraphy-rs match-codh`."""
@@ -125,6 +130,10 @@ def run_rust_match_codh(
             str(int(top_k)),
             "--max-per-char",
             str(int(max_per_char)),
+            "--top-weight",
+            str(float(top_weight)),
+            "--bot-weight",
+            str(float(bot_weight)),
             "--thinning",
             thinning,
             "--threads",
@@ -140,8 +149,19 @@ def run_rust_match_codh(
             cmd.extend(["--expected", expected])
         if color_query:
             cmd.append("--color-query")
+        if mirror:
+            cmd.append("--mirror")
         if sheet_out is not None:
-            cmd.extend(["--sheet-out", str(sheet_out)])
+            cmd.extend(
+                [
+                    "--sheet-out",
+                    str(sheet_out),
+                    "--sheet-cols",
+                    str(int(sheet_cols)),
+                    "--sheet-limit",
+                    str(int(sheet_limit)),
+                ]
+            )
 
         _run_rust_cli(bin_path, cmd)
         return json.loads(out_json.read_text(encoding="utf-8"))
@@ -209,6 +229,9 @@ def run_rust_segment_scan(
     mode: str = "balanced",
     top_k: int = 50,
     color_query: bool = False,
+    mirror: bool = False,
+    top_weight: float = 1.0,
+    bot_weight: float = 1.0,
     dilate_radius: int = 2,
     min_width: int | None = None,
     max_width: int | None = None,
@@ -225,6 +248,9 @@ def run_rust_segment_scan(
     polarity: str = "dark",
     threads: int = 0,
     json_out: PathLike[str] | str | None = None,
+    sheet_out: PathLike[str] | str | None = None,
+    sheet_cols: int = 8,
+    sheet_limit: int = 48,
     rust_bin: PathLike[str] | str | None = None,
 ) -> dict[str, Any]:
     """Run connected-component woodblock page segmentation & matching via `epigraphy-rs segment-scan`."""
@@ -241,6 +267,10 @@ def run_rust_segment_scan(
             mode,
             "--top",
             str(int(top_k)),
+            "--top-weight",
+            str(float(top_weight)),
+            "--bot-weight",
+            str(float(bot_weight)),
             "--dilate-radius",
             str(int(dilate_radius)),
             "--polarity",
@@ -252,6 +282,8 @@ def run_rust_segment_scan(
         ]
         if color_query:
             cmd.append("--color-query")
+        if mirror:
+            cmd.append("--mirror")
         if min_width is not None:
             cmd.extend(["--min-width", str(int(min_width))])
         if max_width is not None:
@@ -280,6 +312,17 @@ def run_rust_segment_scan(
             cmd.extend(["--page-to", str(int(page_to))])
         if max_per_page and int(max_per_page) > 0:
             cmd.extend(["--max-per-page", str(int(max_per_page))])
+        if sheet_out is not None:
+            cmd.extend(
+                [
+                    "--sheet-out",
+                    str(sheet_out),
+                    "--sheet-cols",
+                    str(int(sheet_cols)),
+                    "--sheet-limit",
+                    str(int(sheet_limit)),
+                ]
+            )
 
         _run_rust_cli(bin_path, cmd)
         return json.loads(out_json.read_text(encoding="utf-8"))
@@ -303,9 +346,15 @@ def run_rust_window_scan(
     polarity: str = "dark",
     mode: str = "balanced",
     color_query: bool = False,
+    mirror: bool = False,
+    top_weight: float = 1.0,
+    bot_weight: float = 1.0,
     top_k: int = 50,
     threads: int = 0,
     json_out: PathLike[str] | str | None = None,
+    sheet_out: PathLike[str] | str | None = None,
+    sheet_cols: int = 8,
+    sheet_limit: int = 48,
     rust_bin: PathLike[str] | str | None = None,
 ) -> dict[str, Any]:
     """Run connectedness-independent multi-scale sliding-window scan via `epigraphy-rs window-scan`."""
@@ -341,6 +390,10 @@ def run_rust_window_scan(
             polarity,
             "--mode",
             mode,
+            "--top-weight",
+            str(float(top_weight)),
+            "--bot-weight",
+            str(float(bot_weight)),
             "--top",
             str(int(top_k)),
             "--threads",
@@ -352,6 +405,8 @@ def run_rust_window_scan(
             cmd.extend(["--stride", str(int(stride))])
         if color_query:
             cmd.append("--color-query")
+        if mirror:
+            cmd.append("--mirror")
         if crop_box is not None:
             crop_spec = (
                 crop_box
@@ -363,6 +418,17 @@ def run_rust_window_scan(
             cmd.extend(["--page-from", str(int(page_from))])
         if page_to is not None:
             cmd.extend(["--page-to", str(int(page_to))])
+        if sheet_out is not None:
+            cmd.extend(
+                [
+                    "--sheet-out",
+                    str(sheet_out),
+                    "--sheet-cols",
+                    str(int(sheet_cols)),
+                    "--sheet-limit",
+                    str(int(sheet_limit)),
+                ]
+            )
 
         _run_rust_cli(bin_path, cmd)
         return json.loads(out_json.read_text(encoding="utf-8"))

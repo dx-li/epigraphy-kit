@@ -15,9 +15,12 @@ use epigraphy_core::preprocess::{
     binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, ThinningMethod,
 };
 use epigraphy_core::segment::{
-    scan_woodblock_segments, InkPolarity, NormalizedCropBox, SegmentScanConfig,
+    render_segment_contact_sheets, scan_woodblock_segments, InkPolarity, NormalizedCropBox,
+    SegmentScanConfig,
 };
-use epigraphy_core::window_scan::{parse_scales, scan_woodblock_windows, WindowScanConfig};
+use epigraphy_core::window_scan::{
+    parse_scales, render_window_contact_sheets, scan_woodblock_windows, WindowScanConfig,
+};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -115,6 +118,15 @@ enum Commands {
         /// Use min(R,G,B) binarization for vermilion red seal queries.
         #[arg(long)]
         color_query: bool,
+        /// Score every candidate against both original and horizontally mirrored (`反書`) query.
+        #[arg(long)]
+        mirror: bool,
+        /// Upper-register spatial & blend weight (default: 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        top_weight: f32,
+        /// Lower-register spatial & blend weight (default: 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        bot_weight: f32,
         /// Morphological thinning algorithm.
         #[arg(long, value_enum, default_value_t = ThinningArg::ZhangSuen)]
         thinning: ThinningArg,
@@ -127,6 +139,12 @@ enum Commands {
         /// Optional path to write visual contact-sheet PNG.
         #[arg(long)]
         sheet_out: Option<PathBuf>,
+        /// Number of columns in `--sheet-out` contact sheet (default: 6).
+        #[arg(long, default_value_t = 6)]
+        sheet_cols: usize,
+        /// Maximum hits to render in `--sheet-out` contact sheet (default: 48).
+        #[arg(long, default_value_t = 48)]
+        sheet_limit: usize,
     },
 
     /// Native-pixel ink-darkness contours, loop openness, Dijkstra maximin continuity, and crossbar detection.
@@ -189,6 +207,15 @@ enum Commands {
         /// Use min(R,G,B) binarization for vermilion red seal queries.
         #[arg(long)]
         color_query: bool,
+        /// Score every component against both original and horizontally mirrored (`反書`) query.
+        #[arg(long)]
+        mirror: bool,
+        /// Upper-register spatial & blend weight (default: 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        top_weight: f32,
+        /// Lower-register spatial & blend weight (default: 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        bot_weight: f32,
         /// Morphological dilation radius in pixels to connect split radicals.
         #[arg(long, default_value_t = 2)]
         dilate_radius: usize,
@@ -237,6 +264,15 @@ enum Commands {
         /// Optional path to write JSON scan report.
         #[arg(long)]
         json_out: Option<PathBuf>,
+        /// Optional path to write visual contact-sheet PNG (exact path for 1 query; `<stem>_<query_name>.<ext>` for multiple queries).
+        #[arg(long)]
+        sheet_out: Option<PathBuf>,
+        /// Number of columns in `--sheet-out` contact sheet (default: 8).
+        #[arg(long, default_value_t = 8)]
+        sheet_cols: usize,
+        /// Maximum hits rendered per query in `--sheet-out` contact sheet (default: 48).
+        #[arg(long, default_value_t = 48)]
+        sheet_limit: usize,
     },
 
     /// Connectedness-independent multi-scale sliding-window woodblock & rubbing matcher.
@@ -289,6 +325,15 @@ enum Commands {
         /// Use min(R,G,B) binarization for vermilion red seal queries.
         #[arg(long)]
         color_query: bool,
+        /// Score every window against both original and horizontally mirrored (`反書`) query.
+        #[arg(long)]
+        mirror: bool,
+        /// Upper-register spatial & blend weight (default: 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        top_weight: f32,
+        /// Lower-register spatial & blend weight (default: 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        bot_weight: f32,
         /// Top matches per query globally.
         #[arg(long, default_value_t = 50)]
         top: usize,
@@ -298,6 +343,15 @@ enum Commands {
         /// Optional path to write JSON scan report.
         #[arg(long)]
         json_out: Option<PathBuf>,
+        /// Optional path to write visual contact-sheet PNG (exact path for 1 query; `<stem>_<query_name>.<ext>` for multiple queries).
+        #[arg(long)]
+        sheet_out: Option<PathBuf>,
+        /// Number of columns in `--sheet-out` contact sheet (default: 8).
+        #[arg(long, default_value_t = 8)]
+        sheet_cols: usize,
+        /// Maximum hits rendered per query in `--sheet-out` contact sheet (default: 48).
+        #[arg(long, default_value_t = 48)]
+        sheet_limit: usize,
     },
 
     /// Built-in offline synthetic benchmark reporting single- and multi-threaded glyphs/sec.
@@ -551,10 +605,15 @@ fn main() -> Result<()> {
             chars_file,
             expected,
             color_query,
+            mirror,
+            top_weight,
+            bot_weight,
             thinning,
             threads,
             json_out,
             sheet_out,
+            sheet_cols,
+            sheet_limit,
         } => {
             configure_rayon_threads(threads);
             let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
@@ -564,37 +623,46 @@ fn main() -> Result<()> {
                 top_k: top,
                 max_per_char,
                 color_query,
+                mirror,
                 ..Default::default()
             };
             cfg.descriptor.thinning = thinning.into();
+            cfg.descriptor.top_weight = top_weight;
+            cfg.descriptor.bot_weight = bot_weight;
 
             let report = scan_codh_zips(&query, &zips, pool.as_ref(), expected_ch, &cfg)?;
             println!(
-                "Scanned {} CODH entries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [mode={}]",
+                "Scanned {} CODH entries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, w={:.2}/{:.2}]",
                 report.scanned_entries,
                 report.valid_glyphs,
                 report.filtered_out,
                 report.elapsed_ms,
                 report.glyphs_per_sec,
-                report.mode
+                report.mode,
+                report.mirror,
+                report.top_weight,
+                report.bot_weight
             );
             for (rank, h) in report.matches.iter().take(12).enumerate() {
+                let mir_tag = if h.mirrored { " [M]" } else { "" };
                 println!(
-                    "  #{:2} {} ({}) [{}] score={:.4} (full={:.3} top={:.3} bot={:.3})",
+                    "  #{:2} {} ({}) [{}] score={:.4}{} (full={:.3} top={:.3} bot={:.3})",
                     rank + 1,
                     h.char,
                     h.codepoint,
                     h.book_name,
                     h.score,
+                    mir_tag,
                     h.full_score,
                     h.top_score,
                     h.bot_score
                 );
             }
             if let Some(exp) = &report.expected_rank {
+                let mir_tag = if exp.mirrored { " [M]" } else { "" };
                 println!(
-                    "  Expected '{}' ({}): rank #{} score={:.4} [{}]",
-                    exp.char, exp.codepoint, exp.rank, exp.score, exp.book_name
+                    "  Expected '{}' ({}): rank #{} score={:.4}{} [{}]",
+                    exp.char, exp.codepoint, exp.rank, exp.score, mir_tag, exp.book_name
                 );
             }
             if let Some(jp) = &json_out {
@@ -602,7 +670,12 @@ fn main() -> Result<()> {
                 println!("Saved JSON report -> {}", jp.display());
             }
             if let Some(sp) = &sheet_out {
-                render_codh_contact_sheet(&query, &report.matches, sp, 6)?;
+                let slice = if sheet_limit > 0 {
+                    &report.matches[..report.matches.len().min(sheet_limit)]
+                } else {
+                    &report.matches[..]
+                };
+                render_codh_contact_sheet(&query, slice, sp, sheet_cols)?;
                 println!("Saved contact sheet -> {}", sp.display());
             }
         }
@@ -735,6 +808,9 @@ fn main() -> Result<()> {
             mode,
             top,
             color_query,
+            mirror,
+            top_weight,
+            bot_weight,
             dilate_radius,
             min_width,
             max_width,
@@ -751,12 +827,16 @@ fn main() -> Result<()> {
             polarity,
             threads,
             json_out,
+            sheet_out,
+            sheet_cols,
+            sheet_limit,
         } => {
             configure_rayon_threads(threads);
             let mut cfg = SegmentScanConfig {
                 mode: mode.into(),
                 top_k: top,
                 color_query,
+                mirror,
                 dilate_radius,
                 page_from,
                 page_to,
@@ -764,6 +844,8 @@ fn main() -> Result<()> {
                 polarity: polarity.into(),
                 ..Default::default()
             };
+            cfg.descriptor.top_weight = top_weight;
+            cfg.descriptor.bot_weight = bot_weight;
             if let Some(v) = min_width {
                 cfg.min_width = v as usize;
             }
@@ -794,22 +876,27 @@ fn main() -> Result<()> {
 
             let report = scan_woodblock_segments(&pages_dir, &query, &cfg)?;
             println!(
-                "Scanned {}/{} page(s), {} candidate components in {:.1} ms ({:.1} pages/sec, polarity={})",
+                "Scanned {}/{} page(s), {} candidate components in {:.1} ms ({:.1} pages/sec, polarity={}, mirror={}, w={:.2}/{:.2})",
                 report.pages_scanned,
                 report.pages_total_found,
                 report.components_extracted,
                 report.elapsed_ms,
                 report.pages_per_sec,
-                report.polarity
+                report.polarity,
+                report.mirror,
+                report.top_weight,
+                report.bot_weight
             );
             for qr in &report.results {
                 println!("=== {} (top {}) ===", qr.query_name, qr.hits.len().min(10));
                 for (rank, h) in qr.hits.iter().take(10).enumerate() {
+                    let mir_tag = if h.mirrored { " [M]" } else { "" };
                     println!(
-                        "  #{:2} {} score={:.4} box=({},{},{}x{}) fill={:.2}",
+                        "  #{:2} {} score={:.4}{} box=({},{},{}x{}) fill={:.2}",
                         rank + 1,
                         h.page,
                         h.score,
+                        mir_tag,
                         h.x,
                         h.y,
                         h.w,
@@ -821,6 +908,12 @@ fn main() -> Result<()> {
             if let Some(jp) = &json_out {
                 write_json(jp, &report)?;
                 println!("Saved segment-scan JSON -> {}", jp.display());
+            }
+            if let Some(sp) = &sheet_out {
+                let written = render_segment_contact_sheets(&report, sp, sheet_cols, sheet_limit)?;
+                for wp in written {
+                    println!("Saved segment-scan contact sheet -> {}", wp.display());
+                }
             }
         }
 
@@ -841,9 +934,15 @@ fn main() -> Result<()> {
             polarity,
             mode,
             color_query,
+            mirror,
+            top_weight,
+            bot_weight,
             top,
             threads,
             json_out,
+            sheet_out,
+            sheet_cols,
+            sheet_limit,
         } => {
             configure_rayon_threads(threads);
             let parsed_scales = parse_scales(&scales)?;
@@ -851,7 +950,7 @@ fn main() -> Result<()> {
                 Some(spec) => Some(parse_crop_box(spec)?),
                 None => None,
             };
-            let cfg = WindowScanConfig {
+            let mut cfg = WindowScanConfig {
                 scales: parsed_scales,
                 stride: stride.map(|s| s as usize),
                 min_fill,
@@ -867,12 +966,15 @@ fn main() -> Result<()> {
                 mode: mode.into(),
                 top_k: top,
                 color_query,
+                mirror,
                 ..Default::default()
             };
+            cfg.descriptor.top_weight = top_weight;
+            cfg.descriptor.bot_weight = bot_weight;
 
             let report = scan_woodblock_windows(&pages_dir, &query, &cfg)?;
             println!(
-                "Window-scanned {}/{} page(s) (scales={}, stride={}, {} evaluated / {} scored) in {:.1} ms ({:.1} pages/sec, polarity={})",
+                "Window-scanned {}/{} page(s) (scales={}, stride={}, {} evaluated / {} scored) in {:.1} ms ({:.1} pages/sec, polarity={}, mirror={}, w={:.2}/{:.2})",
                 report.pages_scanned,
                 report.pages_total_found,
                 report.scales.join(","),
@@ -881,16 +983,21 @@ fn main() -> Result<()> {
                 report.windows_scored,
                 report.elapsed_ms,
                 report.pages_per_sec,
-                report.polarity
+                report.polarity,
+                report.mirror,
+                report.top_weight,
+                report.bot_weight
             );
             for qr in &report.results {
                 println!("=== {} (top {}) ===", qr.query_name, qr.hits.len().min(10));
                 for (rank, h) in qr.hits.iter().take(10).enumerate() {
+                    let mir_tag = if h.mirrored { " [M]" } else { "" };
                     println!(
-                        "  #{:2} {} score={:.4} box=({},{},{}x{}) scale={}x{} fill={:.2}",
+                        "  #{:2} {} score={:.4}{} box=({},{},{}x{}) scale={}x{} fill={:.2}",
                         rank + 1,
                         h.page,
                         h.score,
+                        mir_tag,
                         h.x,
                         h.y,
                         h.w,
@@ -904,6 +1011,12 @@ fn main() -> Result<()> {
             if let Some(jp) = &json_out {
                 write_json(jp, &report)?;
                 println!("Saved window-scan JSON -> {}", jp.display());
+            }
+            if let Some(sp) = &sheet_out {
+                let written = render_window_contact_sheets(&report, sp, sheet_cols, sheet_limit)?;
+                for wp in written {
+                    println!("Saved window-scan contact sheet -> {}", wp.display());
+                }
             }
         }
 
