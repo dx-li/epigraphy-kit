@@ -81,6 +81,15 @@ from epigraphy_kit.preprocess import (
     segment_column_glyphs,
     segment_woodblock_page,
 )
+from epigraphy_kit.rust_bridge import (
+    ENV_RUST_BIN,
+    find_rust_binary,
+    has_rust_engine,
+    run_rust_bench,
+    run_rust_match_codh,
+    run_rust_segment_scan,
+    run_rust_trace_ink,
+)
 from epigraphy_kit.sheets import (
     build_calibration_sheet,
     build_codh_sheet,
@@ -132,7 +141,7 @@ from epigraphy_kit.woodblock_scan import (
     scan_woodblock_pages,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -151,6 +160,7 @@ __all__ = [
     "DEFAULT_CONTOUR_BANDS",
     "DEFAULT_SCRIPTS",
     "DEFAULT_WIKIMEDIA_USER_AGENT",
+    "ENV_RUST_BIN",
     "FontIndex",
     "FontMatch",
     "GlyphDescriptor",
@@ -206,8 +216,10 @@ __all__ = [
     "extract_artifact_ink",
     "extract_artifact_mask",
     "extract_woodblock_page_ink",
+    "find_rust_binary",
     "find_woodblock_columns",
     "format_ids_results",
+    "has_rust_engine",
     "load_label_font",
     "load_min_rgb_channel",
     "make_multichannel_maps",
@@ -232,6 +244,10 @@ __all__ = [
     "render_red_cyan_overlay",
     "resolve_codh_book_label",
     "resolve_unicode_blocks",
+    "run_rust_bench",
+    "run_rust_match_codh",
+    "run_rust_segment_scan",
+    "run_rust_trace_ink",
     "scan_single_page",
     "scan_woodblock_cooccurrence",
     "scan_woodblock_pages",

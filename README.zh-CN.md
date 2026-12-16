@@ -6,6 +6,7 @@
 
 [![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Rust 1.78+](https://img.shields.io/badge/rust-1.78+-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 ---
@@ -58,11 +59,39 @@ pip install -e ".[skeleton]"
 
 > **直接扫描 PDF 的可选依赖**：`scan-woodblock --pdf` 会调用 Poppler 的 `pdftoppm` 工具（macOS：`brew install poppler`；Ubuntu/Debian：`apt install poppler-utils`）。若直接扫描已导出的 PNG/TIFF/JPEG 页面目录，则无需任何外部二进制依赖。
 
+### 高性能 Rust 计算引擎（`epigraphy-rs`，v0.4.0+）
+
+针对全库级检索（如 12.3 万字 ROIS-DS CODH 篆书全库扫描、数百页古籍刻本切字匹配、原生像素墨色取证），`epigraphy-kit` 现内置零冗余的纯 Rust 高性能计算引擎（`rust/` 目录，可执行文件 `epigraphy-rs` / 核心库 `epigraphy_core`）。编译完成后，`epigraphy-kit` 会**自动探测**（按 `EPIGRAPHY_RS_BIN`、`rust/target/release/epigraphy-rs`、`PATH` 顺序）并无缝调度至 Rust 引擎；未编译 Rust 时则自动回退到纯 Python 实现（亦可通过 `--engine python` 手动指定）。
+
+```bash
+# 编译 Rust Release 二进制文件（兼容 rustc 1.78+）
+cd rust && cargo build --release && cd ..
+
+# 运行内置离线基准测试，实测 Rust 与 Python 速度对比
+epigraphy-kit rust-bench --n 5000 --compare-python
+
+# 或直接调用独立的 ~2.1 MB Rust 命令行工具：
+./rust/target/release/epigraphy-rs --help
+```
+
+#### 实测性能基准（Apple Silicon，10 线程，64×64 多笔划合成字形）
+
+完整单字流水线实测：局部光照去底 + 自适应二值化 + 紧致裁剪缩放 + Zhang-Suen 形态学骨架细化 + 整字及上下分区描述子提取 + 平移容差余弦打分（`epigraphy-kit rust-bench --n 5000 --compare-python`）：
+
+| 引擎 | 运行配置 | 吞吐量 | 相对纯 NumPy 加速 | 相对 `skimage` 加速 |
+| --- | --- | ---: | ---: | ---: |
+| Python（最小安装） | 纯 NumPy Zhang-Suen，单线程 | 478.6 字/秒 | 1.0× | 0.8× |
+| Python（`[skeleton]`） | Cython `scikit-image`，单线程 | 574.0 字/秒 | 1.2× | 1.0× |
+| **Rust（`epigraphy-rs`）** | 纯 Rust，单线程 | **3,196.6 字/秒** | **6.7×** | **5.6×** |
+| **Rust（`epigraphy-rs`）** | 纯 Rust + `rayon` 10 线程并行 | **20,461.1 字/秒** | **42.8×** | **35.7×** |
+
+> 按约 20,461 字/秒计算，完成整个 **12.3 万字 CODH 篆书全库** 的骨架与特征计算仅需约 **6 秒**（原 Python 管线需数分钟）。
+
 ---
 
 ## 命令行快速上手
 
-`epigraphy-kit` 提供十一个子命令：
+`epigraphy-kit` 提供十三个子命令（`match-codh`、`trace-ink` 与 `segment-scan` 均支持 `--engine auto|rust|python`）：
 
 ### 1. 曲面器物或古籍刻本提墨（`extract`）
 
@@ -240,6 +269,31 @@ epigraphy-kit fetch-wiki-page \
   --out-dir ./hd_plates
 ```
 
+### 12. 古籍刻本连通域切字与批量四方向匹配（`segment-scan`）
+
+```bash
+# 游程去界栏线 + 形态学膨胀合拢离析偏旁 + 245 维四方向 Sobel HOG 并行匹配（Rust 加速）
+epigraphy-kit segment-scan \
+  --pages-dir ./woodblock_pages \
+  --queries crops/glyph_1.png crops/glyph_2.png \
+  --mode balanced \
+  --top-k 50 \
+  --engine auto \
+  --out-dir ./segment_results
+
+# 或直接运行独立 Rust 命令行执行 CODH 扫描、墨色取证与刻本切字匹配：
+epigraphy-rs match-codh --query crops/glyph_1.png --zips ./codh/TE*.zip --mode balanced --top 50 --json-out codh.json --sheet-out codh.png
+epigraphy-rs trace-ink --image crops/glyph_1.png --loop-roi 24,18,36,30 --continuity 20,22,48,22 --stem-roi 16,8,64,76 --json-out trace.json --contour-out contours.png
+epigraphy-rs segment-scan --pages-dir ./woodblock_pages --query crops/glyph_1.png --top 50 --json-out seg.json
+epigraphy-rs bench --n 5000
+```
+
+### 13. 离线 Rust 与 Python 性能基准对比（`rust-bench`）
+
+```bash
+epigraphy-kit rust-bench --n 5000 --compare-python --json-out bench.json
+```
+
 ---
 
 ## Python API 示例
@@ -301,7 +355,19 @@ print(cooc_pages[0].page, cooc_pages[0].total_score)
 ## 代码架构
 
 ```text
+rust/                                   # 高性能 Rust 计算引擎（`epigraphy-rs` / `epigraphy_core`）
+├── Cargo.toml                          # 零冗余 Rust 1.78+ 清单（rayon、image、zip、clap、serde）
+├── src/
+│   ├── preprocess.rs                   # min(R,G,B) 朱红提墨、O(1) 三遍盒式高斯去底、纯 Rust Zhang-Suen 与 Guo-Hall 骨架细化
+│   ├── descriptor.rs                   # 四方向 Sobel HOG + 细化密度 5×7×7（245 维）+ 上下/三带分区 + SIMD 友好点积打分
+│   ├── codh.rs                         # rayon 多核并行 CODH 篆书 ZIP 扫描器、墨团/细条过滤、纯 Rust 联系表 PNG 渲染
+│   ├── ink_trace.rs                    # 原生像素墨色暗度图、五段伪彩等高线 PNG、Dijkstra 最大瓶颈路径、闭环与横画检测
+│   ├── segment.rs                      # 游程去界栏线、形态学膨胀、8 连通域提取与批量四方向并行匹配
+│   └── main.rs                         # `epigraphy-rs` 命令行入口（match-codh、trace-ink、segment-scan、bench）
+└── tests/cli_integration.rs            # 100% 离线 Rust 命令行端到端集成测试
+
 src/epigraphy_kit/
+├── rust_bridge.py    # 自动探测 `epigraphy-rs`（EPIGRAPHY_RS_BIN / rust/target/release / PATH）并支持纯 Python 回退
 ├── preprocess.py     # 曲面器物与古籍刻本光照补偿提墨、等比方框归一化、界栏刻本切字
 ├── features.py       # 5 通道墨迹+方向梯度图、ZNCC 模板构造、多尺度单字描述子
 ├── woodblock_scan.py # 多进程 FFT ZNCC 整页扫描、墨量上下限门控、多字共现检测、NMS、单页校准
@@ -314,7 +380,7 @@ src/epigraphy_kit/
 ├── font_match.py     # TrueType/OpenType (.ttf/.otf) CJK 字库索引与平移容差向量化匹配
 ├── corpus_fetch.py   # 礼貌限速、本地缓存的古文字库客户端（zi.tools）与字形比对
 ├── sheets.py         # 可视化联系表生成（刻本竖排上下文、CODH骨架、上/下/联合三带分区、校准页、字库、古文字库）
-└── cli.py            # `epigraphy-kit` 命令行入口
+└── cli.py            # `epigraphy-kit` 命令行入口（支持 `--engine auto|rust|python`）
 ```
 
 ---
@@ -332,7 +398,11 @@ src/epigraphy_kit/
 全部单元测试均使用代码动态合成的曲面光照样本、内存 ZIP 封装的朱红/黑墨篆书样本、模拟多字共现古籍页、合成 `ids.txt` 结构表、离线 HTTP 桩函数及内存合成的最小 TrueType 字体，**100% 离线运行，不依赖任何私有图像或外部网络**：
 
 ```bash
+# Python 单元测试（45 项测试，100% 离线）
 uv run --extra dev pytest -v
+
+# Rust 单元测试与命令行集成测试（13 项测试，100% 离线）
+cd rust && cargo test --release
 ```
 
 ---

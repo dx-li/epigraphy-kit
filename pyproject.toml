@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "epigraphy-kit"
-version = "0.3.0"
-description = "Segmentation-free FFT ZNCC woodblock scanner, skeleton-normalized 8-orientation seal matcher, native-pixel ink-density forensics, red-on-cyan stroke overlay comparator, Wikimedia Commons HD plate fetcher, CODH Tensho ZIP streamer, and CJK IDS structural searcher."
+version = "0.4.0"
+description = "High-performance Rust + Python epigraphy toolkit: parallel Rayon CODH Tensho ZIP scanner, pure-Rust Zhang-Suen/Guo-Hall skeletonization, 245-d 4-orientation Sobel HOG & 8-orientation seal matching, FFT ZNCC woodblock scanning, native-pixel ink forensics, red-on-cyan stroke overlays, Wikimedia Commons HD plate fetcher, and CJK IDS structural search."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -25,6 +25,7 @@ keywords = [
     "zncc",
     "fft",
     "digital-humanities",
+    "rust",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

@@ -1,0 +1,266 @@
+"""Python bridge for discovering and dispatching compute-heavy tasks to the compiled `epigraphy-rs` Rust binary."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from os import PathLike
+from pathlib import Path
+from typing import Any, Sequence
+
+ENV_RUST_BIN = "EPIGRAPHY_RS_BIN"
+
+
+def _candidate_repo_binaries() -> list[Path]:
+    """Return candidate repo-relative paths for compiled `epigraphy-rs` binaries."""
+    pkg_dir = Path(__file__).resolve().parent
+    exe_name = "epigraphy-rs.exe" if os.name == "nt" else "epigraphy-rs"
+    candidates: list[Path] = []
+    # Editable checkout layout: <repo>/src/epigraphy_kit/rust_bridge.py -> <repo>/rust/target/...
+    for parent in (pkg_dir.parent.parent, Path.cwd()):
+        candidates.append(parent / "rust" / "target" / "release" / exe_name)
+        candidates.append(parent / "rust" / "target" / "debug" / exe_name)
+    return candidates
+
+
+def find_rust_binary(explicit_path: PathLike[str] | str | None = None) -> Path | None:
+    """Locate a compiled `epigraphy-rs` executable.
+
+    Search order:
+      1. ``explicit_path`` argument (if provided)
+      2. ``EPIGRAPHY_RS_BIN`` environment variable
+      3. Repo-relative ``rust/target/release/epigraphy-rs`` (then ``debug``)
+      4. ``epigraphy-rs`` on system ``PATH``
+    """
+    if explicit_path is not None:
+        p = Path(explicit_path)
+        return p if p.is_file() and os.access(p, os.X_OK) else None
+
+    env_val = os.environ.get(ENV_RUST_BIN)
+    if env_val:
+        p = Path(env_val)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+
+    for cand in _candidate_repo_binaries():
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+
+    which = shutil.which("epigraphy-rs")
+    if which:
+        return Path(which)
+    return None
+
+
+def has_rust_engine(explicit_path: PathLike[str] | str | None = None) -> bool:
+    """Return True if a runnable `epigraphy-rs` binary is available."""
+    return find_rust_binary(explicit_path) is not None
+
+
+def _require_rust_binary(explicit_path: PathLike[str] | str | None = None) -> Path:
+    bin_path = find_rust_binary(explicit_path)
+    if bin_path is None:
+        raise FileNotFoundError(
+            "Compiled `epigraphy-rs` binary not found. Build it with "
+            "`cd rust && cargo build --release` or set EPIGRAPHY_RS_BIN, "
+            "or pass `--engine python` to use the pure-Python engine."
+        )
+    return bin_path
+
+
+def _run_rust_cli(
+    bin_path: Path,
+    args: Sequence[str],
+    *,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        [str(bin_path), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"epigraphy-rs exited with code {proc.returncode}: {err_msg}"
+        )
+    return proc
+
+
+def run_rust_match_codh(
+    query_path: PathLike[str] | str,
+    zip_paths: Sequence[PathLike[str] | str],
+    *,
+    mode: str = "balanced",
+    top_k: int = 50,
+    max_per_char: int = 2,
+    chars: str | None = None,
+    chars_file: PathLike[str] | str | None = None,
+    expected: str | None = None,
+    color_query: bool = False,
+    thinning: str = "zhang-suen",
+    threads: int = 0,
+    json_out: PathLike[str] | str | None = None,
+    sheet_out: PathLike[str] | str | None = None,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Run parallel Rust CODH Tensho ZIP matching via `epigraphy-rs match-codh`."""
+    bin_path = _require_rust_binary(rust_bin)
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_codh_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "codh.json")
+        cmd: list[str] = [
+            "match-codh",
+            "--query",
+            str(query_path),
+            "--zips",
+            *[str(z) for z in zip_paths],
+            "--mode",
+            mode,
+            "--top",
+            str(int(top_k)),
+            "--max-per-char",
+            str(int(max_per_char)),
+            "--thinning",
+            thinning,
+            "--threads",
+            str(int(threads)),
+            "--json-out",
+            str(out_json),
+        ]
+        if chars:
+            cmd.extend(["--chars", chars])
+        if chars_file:
+            cmd.extend(["--chars-file", str(chars_file)])
+        if expected:
+            cmd.extend(["--expected", expected])
+        if color_query:
+            cmd.append("--color-query")
+        if sheet_out is not None:
+            cmd.extend(["--sheet-out", str(sheet_out)])
+
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def run_rust_trace_ink(
+    image_path: PathLike[str] | str,
+    *,
+    color: bool = False,
+    bg_sigma: float | None = None,
+    scale: int = 4,
+    loop_rois: Sequence[Sequence[int]] | None = None,
+    ref_rois: Sequence[Sequence[int]] | None = None,
+    continuities: Sequence[Sequence[int]] | None = None,
+    connectivity: int = 8,
+    stem_roi: Sequence[int] | None = None,
+    detect_bars: bool = False,
+    bar_threshold: float = 0.35,
+    json_out: PathLike[str] | str | None = None,
+    contour_out: PathLike[str] | str | None = None,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Run native-pixel ink forensics via `epigraphy-rs trace-ink`."""
+    bin_path = _require_rust_binary(rust_bin)
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_trace_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "trace.json")
+        cmd: list[str] = [
+            "trace-ink",
+            "--image",
+            str(image_path),
+            "--scale",
+            str(int(scale)),
+            "--connectivity",
+            str(int(connectivity)),
+            "--bar-threshold",
+            str(float(bar_threshold)),
+            "--json-out",
+            str(out_json),
+        ]
+        if color:
+            cmd.append("--color")
+        if bg_sigma is not None:
+            cmd.extend(["--bg-sigma", str(float(bg_sigma))])
+        for roi in loop_rois or []:
+            cmd.extend(["--loop-roi", ",".join(str(int(v)) for v in roi)])
+        for roi in ref_rois or []:
+            cmd.extend(["--ref-roi", ",".join(str(int(v)) for v in roi)])
+        for pair in continuities or []:
+            cmd.extend(["--continuity", ",".join(str(int(v)) for v in pair)])
+        if stem_roi is not None:
+            cmd.extend(["--stem-roi", ",".join(str(int(v)) for v in stem_roi)])
+        if detect_bars:
+            cmd.append("--detect-bars")
+        if contour_out is not None:
+            cmd.extend(["--contour-out", str(contour_out)])
+
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def run_rust_segment_scan(
+    pages_dir: PathLike[str] | str,
+    query_paths: Sequence[PathLike[str] | str],
+    *,
+    mode: str = "balanced",
+    top_k: int = 50,
+    color_query: bool = False,
+    dilate_radius: int = 2,
+    threads: int = 0,
+    json_out: PathLike[str] | str | None = None,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Run connected-component woodblock page segmentation & matching via `epigraphy-rs segment-scan`."""
+    bin_path = _require_rust_binary(rust_bin)
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_seg_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "segment.json")
+        cmd: list[str] = [
+            "segment-scan",
+            "--pages-dir",
+            str(pages_dir),
+            "--query",
+            *[str(q) for q in query_paths],
+            "--mode",
+            mode,
+            "--top",
+            str(int(top_k)),
+            "--dilate-radius",
+            str(int(dilate_radius)),
+            "--threads",
+            str(int(threads)),
+            "--json-out",
+            str(out_json),
+        ]
+        if color_query:
+            cmd.append("--color-query")
+
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def run_rust_bench(
+    n: int = 5000,
+    *,
+    threads: int = 0,
+    json_out: PathLike[str] | str | None = None,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Run the built-in synthetic benchmark via `epigraphy-rs bench`."""
+    bin_path = _require_rust_binary(rust_bin)
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_bench_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "bench.json")
+        cmd: list[str] = [
+            "bench",
+            "--n",
+            str(int(n)),
+            "--threads",
+            str(int(threads)),
+            "--json-out",
+            str(out_json),
+        ]
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))

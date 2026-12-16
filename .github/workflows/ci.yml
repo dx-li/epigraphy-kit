@@ -7,6 +7,23 @@ on:
     branches: [main]
 
 jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust tests (release)
+        working-directory: rust
+        run: cargo test --release
+
+      - name: Build epigraphy-rs release binary
+        working-directory: rust
+        run: cargo build --release
+
   test:
     runs-on: ubuntu-latest
     strategy:

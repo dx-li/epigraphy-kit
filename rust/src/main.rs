@@ -1,0 +1,653 @@
+//! `epigraphy-rs` CLI: High-performance Rust engine for historical Chinese epigraphy.
+
+use anyhow::{anyhow, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use epigraphy_core::codh::{render_codh_contact_sheet, scan_codh_zips, CodhScanConfig};
+use epigraphy_core::descriptor::{
+    build_query_descriptors, compute_glyph_descriptor, score_candidate, DescriptorConfig,
+    MatchMode,
+};
+use epigraphy_core::ink_trace::{
+    compute_ink_darkness_from_path, detect_horizontal_bars, measure_loop_openness,
+    render_ink_contours, score_stroke_continuity, InkMapConfig, InkTraceReport, Roi,
+};
+use epigraphy_core::preprocess::{
+    binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, ThinningMethod,
+};
+use epigraphy_core::segment::{scan_woodblock_segments, SegmentScanConfig};
+use rayon::prelude::*;
+use serde::Serialize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "epigraphy-rs",
+    version,
+    about = "High-performance Rust epigraphy engine: parallel CODH ZIP scanning, skeletonization, 245-d Sobel HOG, ink forensics, and woodblock segmentation."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ModeArg {
+    Full,
+    Top,
+    Bot,
+    Balanced,
+}
+
+impl From<ModeArg> for MatchMode {
+    fn from(m: ModeArg) -> Self {
+        match m {
+            ModeArg::Full => MatchMode::Full,
+            ModeArg::Top => MatchMode::Top,
+            ModeArg::Bot => MatchMode::Bot,
+            ModeArg::Balanced => MatchMode::Balanced,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ThinningArg {
+    ZhangSuen,
+    GuoHall,
+}
+
+impl From<ThinningArg> for ThinningMethod {
+    fn from(t: ThinningArg) -> Self {
+        match t {
+            ThinningArg::ZhangSuen => ThinningMethod::ZhangSuen,
+            ThinningArg::GuoHall => ThinningMethod::GuoHall,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Parallel rayon CODH Tensho ZIP scanner with 245-d Sobel HOG + thinned density matching.
+    MatchCodh {
+        /// Path to the query glyph image.
+        #[arg(long)]
+        query: PathBuf,
+        /// One or more CODH Tensho ZIP archives.
+        #[arg(long, num_args = 1.., required = true)]
+        zips: Vec<PathBuf>,
+        /// Scoring register mode.
+        #[arg(long, value_enum, default_value_t = ModeArg::Balanced)]
+        mode: ModeArg,
+        /// Number of top matches to return.
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+        /// Maximum variants per Unicode character (0 disables deduplication).
+        #[arg(long, default_value_t = 2)]
+        max_per_char: usize,
+        /// Optional target CJK character pool string.
+        #[arg(long)]
+        chars: Option<String>,
+        /// Optional UTF-8 text file containing candidate CJK characters.
+        #[arg(long)]
+        chars_file: Option<PathBuf>,
+        /// Optional expected calibration character to report rank for.
+        #[arg(long)]
+        expected: Option<String>,
+        /// Use min(R,G,B) binarization for vermilion red seal queries.
+        #[arg(long)]
+        color_query: bool,
+        /// Morphological thinning algorithm.
+        #[arg(long, value_enum, default_value_t = ThinningArg::ZhangSuen)]
+        thinning: ThinningArg,
+        /// Number of rayon worker threads (0 = all logical cores).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Optional path to write JSON match report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Optional path to write visual contact-sheet PNG.
+        #[arg(long)]
+        sheet_out: Option<PathBuf>,
+    },
+
+    /// Native-pixel ink-darkness contours, loop openness, Dijkstra maximin continuity, and crossbar detection.
+    TraceInk {
+        /// Path to source glyph/artifact image.
+        #[arg(long)]
+        image: PathBuf,
+        /// Use min(R,G,B) channel for vermilion red ink.
+        #[arg(long)]
+        color: bool,
+        /// Override Gaussian background sigma.
+        #[arg(long)]
+        bg_sigma: Option<f32>,
+        /// Nearest-neighbor zoom factor for contour PNG.
+        #[arg(long, default_value_t = 4)]
+        scale: usize,
+        /// Candidate loop ROI as `x0,y0,x1,y1` (repeatable).
+        #[arg(long = "loop-roi")]
+        loop_rois: Vec<String>,
+        /// Reference open-counter ROI as `x0,y0,x1,y1` (repeatable).
+        #[arg(long = "ref-roi")]
+        ref_rois: Vec<String>,
+        /// Continuity test endpoints as `x0,y0,x1,y1` (repeatable).
+        #[arg(long = "continuity")]
+        continuities: Vec<String>,
+        /// Grid connectivity for Dijkstra maximin search (4 or 8).
+        #[arg(long, default_value_t = 8)]
+        connectivity: u8,
+        /// Vertical stem ROI as `x0,y0,x1,y1` for crossbar & protrusion detection.
+        #[arg(long)]
+        stem_roi: Option<String>,
+        /// Run horizontal crossbar detection over the full image if --stem-roi is omitted.
+        #[arg(long)]
+        detect_bars: bool,
+        /// Ink darkness threshold for horizontal bar detection.
+        #[arg(long, default_value_t = 0.35)]
+        bar_threshold: f32,
+        /// Optional path to write JSON forensic trace report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Optional path to write 5-band false-color contour PNG.
+        #[arg(long)]
+        contour_out: Option<PathBuf>,
+    },
+
+    /// Fast connected-component woodblock page segmenter and batch 4-orientation descriptor matcher.
+    SegmentScan {
+        /// Directory containing woodblock page images.
+        #[arg(long)]
+        pages_dir: PathBuf,
+        /// One or more query glyph image paths.
+        #[arg(long, num_args = 1.., required = true)]
+        query: Vec<PathBuf>,
+        /// Scoring register mode.
+        #[arg(long, value_enum, default_value_t = ModeArg::Balanced)]
+        mode: ModeArg,
+        /// Top matches per query.
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+        /// Use min(R,G,B) binarization for vermilion red seal queries.
+        #[arg(long)]
+        color_query: bool,
+        /// Morphological dilation radius in pixels to connect split radicals.
+        #[arg(long, default_value_t = 2)]
+        dilate_radius: usize,
+        /// Number of rayon worker threads (0 = all logical cores).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Optional path to write JSON scan report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+
+    /// Built-in offline synthetic benchmark reporting single- and multi-threaded glyphs/sec.
+    Bench {
+        /// Number of synthetic glyphs to process.
+        #[arg(long, default_value_t = 5000)]
+        n: usize,
+        /// Number of rayon worker threads (0 = all logical cores).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Optional path to write benchmark JSON metrics.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+}
+
+fn configure_rayon_threads(threads: usize) {
+    if threads > 0 {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global();
+    }
+}
+
+fn parse_quad(spec: &str) -> Result<Roi> {
+    let parts: Vec<&str> = spec
+        .split(|c: char| c == ',' || c == ':' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 4 {
+        return Err(anyhow!(
+            "expected 4 integers `x0,y0,x1,y1`, got `{spec}`"
+        ));
+    }
+    Ok([
+        parts[0].parse::<usize>()?,
+        parts[1].parse::<usize>()?,
+        parts[2].parse::<usize>()?,
+        parts[3].parse::<usize>()?,
+    ])
+}
+
+fn load_char_pool(chars: Option<&str>, chars_file: Option<&Path>) -> Result<Option<HashSet<char>>> {
+    let mut raw = String::new();
+    if let Some(c) = chars {
+        raw.push_str(c);
+    }
+    if let Some(p) = chars_file {
+        let content = std::fs::read_to_string(p)
+            .with_context(|| format!("failed to read chars file: {}", p.display()))?;
+        raw.push_str(&content);
+    }
+    let set: HashSet<char> = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if set.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(set))
+    }
+}
+
+fn write_json<T: Serialize>(path: &Path, payload: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let text = serde_json::to_string_pretty(payload)?;
+    std::fs::write(path, text)
+        .with_context(|| format!("failed to write JSON: {}", path.display()))?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct BenchReport {
+    engine: String,
+    version: String,
+    n_glyphs: usize,
+    threads: usize,
+    single_thread_ms: f64,
+    single_thread_glyphs_per_sec: f64,
+    parallel_ms: f64,
+    parallel_glyphs_per_sec: f64,
+    parallel_speedup: f64,
+    mean_score: f32,
+}
+
+fn make_synthetic_bench_glyph(seed: usize) -> GrayImageF32 {
+    let size = 64usize;
+    let mut img = GrayImageF32::from_vec(size, size, vec![238.0; size * size]);
+    // Gentle diagonal illumination gradient
+    for y in 0..size {
+        for x in 0..size {
+            let grad = ((x + y) as f32 / (2.0 * size as f32)) * 18.0;
+            img.set(x, y, 238.0 - grad);
+        }
+    }
+    let shift_x = seed % 5;
+    let shift_y = (seed / 5) % 5;
+    let bars = 2 + (seed % 3);
+
+    // Outer roof + walls
+    for y in (8 + shift_y)..(12 + shift_y) {
+        for x in (8 + shift_x)..(54 - shift_x) {
+            img.set(x, y, 24.0);
+        }
+    }
+    for y in (12 + shift_y)..(54 - shift_y) {
+        for x in (10 + shift_x)..(14 + shift_x) {
+            img.set(x, y, 24.0);
+        }
+        for x in (50 - shift_x)..(54 - shift_x) {
+            img.set(x, y, 24.0);
+        }
+        for x in 30..34 {
+            img.set(x, y, 24.0);
+        }
+    }
+    // Variable horizontal crossbars
+    for b in 0..bars {
+        let by = 20 + b * 11 + (seed % 3);
+        if by + 3 < size - 6 {
+            for y in by..by + 3 {
+                for x in 14..50 {
+                    img.set(x, y, 24.0);
+                }
+            }
+        }
+    }
+    img
+}
+
+fn run_bench(n: usize, threads: usize, json_out: Option<&Path>) -> Result<()> {
+    configure_rayon_threads(threads);
+    let active_threads = rayon::current_num_threads();
+
+    // Generate 64 distinct synthetic glyph templates (cycled to N) so memory stays tiny
+    // while every single iteration executes the full binarize -> skeleton -> 245-d HOG -> score pipeline.
+    let templates: Vec<GrayImageF32> = (0..64).map(make_synthetic_bench_glyph).collect();
+    let bin_cfg = BinarizeConfig::default();
+    let desc_cfg = DescriptorConfig::default();
+
+    let qmask: BinaryMask = binarize_glyph(&templates[0], &bin_cfg)
+        .ok_or_else(|| anyhow!("failed to binarize synthetic benchmark query"))?;
+    let qdesc = build_query_descriptors(&qmask, &desc_cfg)
+        .ok_or_else(|| anyhow!("failed to build synthetic benchmark query descriptor"))?;
+
+    // Warmup
+    for i in 0..16 {
+        if let Some(m) = binarize_glyph(&templates[i % templates.len()], &bin_cfg) {
+            if let Some(d) = compute_glyph_descriptor(&m, &desc_cfg) {
+                let _ = score_candidate(&qdesc, &d, MatchMode::Balanced, 1.8, 0.06);
+            }
+        }
+    }
+
+    // 1. Single-threaded benchmark (use smaller slice when n > 2000 for snappy wall time, scaled accurately)
+    let st_n = n.min(1000).max(1);
+    let t_st = Instant::now();
+    let mut st_sum = 0.0f64;
+    for i in 0..st_n {
+        let img = &templates[i % templates.len()];
+        if let Some(m) = binarize_glyph(img, &bin_cfg) {
+            if let Some(d) = compute_glyph_descriptor(&m, &desc_cfg) {
+                let bd = score_candidate(&qdesc, &d, MatchMode::Balanced, 1.8, 0.06);
+                st_sum += bd.score as f64;
+            }
+        }
+    }
+    let st_secs = t_st.elapsed().as_secs_f64();
+    let st_gps = st_n as f64 / st_secs.max(1e-9);
+
+    // 2. Multi-threaded rayon benchmark on full N glyphs
+    let t_par = Instant::now();
+    let par_sum: f64 = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let img = &templates[i % templates.len()];
+            if let Some(m) = binarize_glyph(img, &bin_cfg) {
+                if let Some(d) = compute_glyph_descriptor(&m, &desc_cfg) {
+                    let bd = score_candidate(&qdesc, &d, MatchMode::Balanced, 1.8, 0.06);
+                    return bd.score as f64;
+                }
+            }
+            0.0
+        })
+        .sum();
+    let par_secs = t_par.elapsed().as_secs_f64();
+    let par_gps = n as f64 / par_secs.max(1e-9);
+    let _ = st_sum;
+
+    let report = BenchReport {
+        engine: "rust".to_string(),
+        version: epigraphy_core::version().to_string(),
+        n_glyphs: n,
+        threads: active_threads,
+        single_thread_ms: (st_secs * 1000.0 * 100.0).round() / 100.0,
+        single_thread_glyphs_per_sec: (st_gps * 10.0).round() / 10.0,
+        parallel_ms: (par_secs * 1000.0 * 100.0).round() / 100.0,
+        parallel_glyphs_per_sec: (par_gps * 10.0).round() / 10.0,
+        parallel_speedup: ((par_gps / st_gps.max(1e-9)) * 100.0).round() / 100.0,
+        mean_score: ((par_sum / n.max(1) as f64) * 10000.0).round() as f32 / 10000.0,
+    };
+
+    println!(
+        "epigraphy-rs bench (v{}, N={} glyphs, {} threads):",
+        report.version, report.n_glyphs, report.threads
+    );
+    println!(
+        "  Single-thread : {:>10.1} glyphs/sec ({:.2} ms for {} glyphs)",
+        report.single_thread_glyphs_per_sec, report.single_thread_ms, st_n
+    );
+    println!(
+        "  Rayon parallel: {:>10.1} glyphs/sec ({:.2} ms for {} glyphs, {:.2}x scaling)",
+        report.parallel_glyphs_per_sec, report.parallel_ms, report.n_glyphs, report.parallel_speedup
+    );
+
+    if let Some(jp) = json_out {
+        write_json(jp, &report)?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::MatchCodh {
+            query,
+            zips,
+            mode,
+            top,
+            max_per_char,
+            chars,
+            chars_file,
+            expected,
+            color_query,
+            thinning,
+            threads,
+            json_out,
+            sheet_out,
+        } => {
+            configure_rayon_threads(threads);
+            let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
+            let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
+            let mut cfg = CodhScanConfig {
+                mode: mode.into(),
+                top_k: top,
+                max_per_char,
+                color_query,
+                ..Default::default()
+            };
+            cfg.descriptor.thinning = thinning.into();
+
+            let report = scan_codh_zips(&query, &zips, pool.as_ref(), expected_ch, &cfg)?;
+            println!(
+                "Scanned {} CODH entries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [mode={}]",
+                report.scanned_entries,
+                report.valid_glyphs,
+                report.filtered_out,
+                report.elapsed_ms,
+                report.glyphs_per_sec,
+                report.mode
+            );
+            for (rank, h) in report.matches.iter().take(12).enumerate() {
+                println!(
+                    "  #{:2} {} ({}) [{}] score={:.4} (full={:.3} top={:.3} bot={:.3})",
+                    rank + 1,
+                    h.char,
+                    h.codepoint,
+                    h.book_name,
+                    h.score,
+                    h.full_score,
+                    h.top_score,
+                    h.bot_score
+                );
+            }
+            if let Some(exp) = &report.expected_rank {
+                println!(
+                    "  Expected '{}' ({}): rank #{} score={:.4} [{}]",
+                    exp.char, exp.codepoint, exp.rank, exp.score, exp.book_name
+                );
+            }
+            if let Some(jp) = &json_out {
+                write_json(jp, &report)?;
+                println!("Saved JSON report -> {}", jp.display());
+            }
+            if let Some(sp) = &sheet_out {
+                render_codh_contact_sheet(&query, &report.matches, sp, 6)?;
+                println!("Saved contact sheet -> {}", sp.display());
+            }
+        }
+
+        Commands::TraceInk {
+            image,
+            color,
+            bg_sigma,
+            scale,
+            loop_rois,
+            ref_rois,
+            continuities,
+            connectivity,
+            stem_roi,
+            detect_bars,
+            bar_threshold,
+            json_out,
+            contour_out,
+        } => {
+            let cfg = InkMapConfig {
+                bg_sigma,
+                color_mode: color,
+                ..Default::default()
+            };
+            let darkness = compute_ink_darkness_from_path(&image, &cfg)?;
+
+            let parsed_refs: Vec<Roi> = ref_rois
+                .iter()
+                .map(|s| parse_quad(s))
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut loops = Vec::new();
+            for (i, s) in loop_rois.iter().enumerate() {
+                let roi = parse_quad(s)?;
+                let res = measure_loop_openness(
+                    &darkness,
+                    roi,
+                    &parsed_refs,
+                    0.20,
+                    0.35,
+                    &format!("loop_{}", i + 1),
+                );
+                println!(
+                    "Loop #{} {:?}: min={:.4} p10={:.4} -> {}",
+                    i + 1,
+                    res.roi,
+                    res.min_darkness,
+                    res.p10_darkness,
+                    res.classification
+                );
+                loops.push(res);
+            }
+
+            let mut cont_results = Vec::new();
+            for (i, s) in continuities.iter().enumerate() {
+                let q = parse_quad(s)?;
+                let res = score_stroke_continuity(
+                    &darkness,
+                    [q[0], q[1]],
+                    [q[2], q[3]],
+                    connectivity,
+                    0.35,
+                    None,
+                    &format!("path_{}", i + 1),
+                )?;
+                println!(
+                    "Continuity #{} ({},{})->({},{}): bottleneck={:.4} mean={:.4} len={} continuous={}",
+                    i + 1,
+                    q[0],
+                    q[1],
+                    q[2],
+                    q[3],
+                    res.bottleneck_darkness,
+                    res.mean_path_darkness,
+                    res.path_length,
+                    res.is_continuous
+                );
+                cont_results.push(res);
+            }
+
+            let stem_bars = if stem_roi.is_some() || detect_bars {
+                let sroi = match stem_roi.as_deref() {
+                    Some(s) => Some(parse_quad(s)?),
+                    None => None,
+                };
+                let prof =
+                    detect_horizontal_bars(&darkness, sroi, bar_threshold, 1.6, 5, 1, 1, 2);
+                println!(
+                    "Stem x={} (w={:.2}px): {} bars, protrudes_above_bar1={} ({}px)",
+                    prof.stem_x,
+                    prof.baseline_stem_width,
+                    prof.bar_count,
+                    prof.stem_protrudes_above_bar1,
+                    prof.protrusion_above_bar1_px
+                );
+                Some(prof)
+            } else {
+                None
+            };
+
+            if let Some(cp) = &contour_out {
+                let mut all_rois: Vec<Roi> = loops.iter().map(|l| l.roi).collect();
+                if let Some(sb) = &stem_bars {
+                    all_rois.push(sb.stem_roi);
+                }
+                let path_slices: Vec<&[[usize; 2]]> =
+                    cont_results.iter().map(|c| c.path.as_slice()).collect();
+                let bar_slice = stem_bars.as_ref().map(|s| s.bars.as_slice()).unwrap_or(&[]);
+                render_ink_contours(&darkness, scale, &all_rois, &path_slices, bar_slice, cp)?;
+                println!("Saved ink contour PNG -> {}", cp.display());
+            }
+
+            let report = InkTraceReport {
+                engine: "rust".to_string(),
+                input: image.to_string_lossy().to_string(),
+                shape: [darkness.height, darkness.width],
+                loops,
+                continuities: cont_results,
+                stem_bars,
+            };
+            if let Some(jp) = &json_out {
+                write_json(jp, &report)?;
+                println!("Saved trace JSON -> {}", jp.display());
+            }
+        }
+
+        Commands::SegmentScan {
+            pages_dir,
+            query,
+            mode,
+            top,
+            color_query,
+            dilate_radius,
+            threads,
+            json_out,
+        } => {
+            configure_rayon_threads(threads);
+            let cfg = SegmentScanConfig {
+                mode: mode.into(),
+                top_k: top,
+                color_query,
+                dilate_radius,
+                ..Default::default()
+            };
+            let report = scan_woodblock_segments(&pages_dir, &query, &cfg)?;
+            println!(
+                "Scanned {} page(s), {} candidate components in {:.1} ms ({:.1} pages/sec)",
+                report.pages_scanned,
+                report.components_extracted,
+                report.elapsed_ms,
+                report.pages_per_sec
+            );
+            for qr in &report.results {
+                println!("=== {} (top {}) ===", qr.query_name, qr.hits.len().min(10));
+                for (rank, h) in qr.hits.iter().take(10).enumerate() {
+                    println!(
+                        "  #{:2} {} score={:.4} box=({},{},{}x{})",
+                        rank + 1,
+                        h.page,
+                        h.score,
+                        h.x,
+                        h.y,
+                        h.w,
+                        h.h
+                    );
+                }
+            }
+            if let Some(jp) = &json_out {
+                write_json(jp, &report)?;
+                println!("Saved segment-scan JSON -> {}", jp.display());
+            }
+        }
+
+        Commands::Bench {
+            n,
+            threads,
+            json_out,
+        } => {
+            run_bench(n, threads, json_out.as_deref())?;
+        }
+    }
+
+    Ok(())
+}

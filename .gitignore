@@ -28,3 +28,7 @@ Thumbs.db
 cache/
 outputs/
 *.pdf
+
+# Rust build artifacts
+rust/target/
+**/target/

@@ -46,6 +46,15 @@ from epigraphy_kit.preprocess import (
     extract_artifact_ink,
     extract_woodblock_page_ink,
     normalize_square,
+    segment_woodblock_page,
+)
+from epigraphy_kit.rust_bridge import (
+    find_rust_binary,
+    has_rust_engine,
+    run_rust_bench,
+    run_rust_match_codh,
+    run_rust_segment_scan,
+    run_rust_trace_ink,
 )
 from epigraphy_kit.sheets import (
     build_calibration_sheet,
@@ -324,9 +333,72 @@ def _cmd_fetch_corpus(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_engine(requested: str) -> str:
+    if requested == "python":
+        return "python"
+    if requested == "rust":
+        if not has_rust_engine():
+            raise FileNotFoundError(
+                "Requested `--engine rust` but compiled `epigraphy-rs` binary was not found. "
+                "Build it with `cd rust && cargo build --release` or set EPIGRAPHY_RS_BIN."
+            )
+        return "rust"
+    return "rust" if has_rust_engine() else "python"
+
+
 def _cmd_match_codh(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    engine = _resolve_engine(getattr(args, "engine", "auto"))
+
+    if engine == "rust":
+        expected_list = list(args.expected or [])
+        summary_rs: dict[str, object] = {}
+        for idx, q in enumerate(args.queries):
+            qpath = Path(q)
+            qname = qpath.stem
+            exp_char = expected_list[idx] if idx < len(expected_list) else None
+            sheet_out = None if args.no_sheets else (out_dir / f"codh_{qname}.png")
+            report = run_rust_match_codh(
+                qpath,
+                args.zips,
+                mode=getattr(args, "mode", "balanced"),
+                top_k=args.top_k,
+                max_per_char=args.max_per_char,
+                chars=args.chars or None,
+                chars_file=args.chars_file,
+                expected=exp_char,
+                color_query=args.color_query,
+                threads=args.workers if args.workers and args.workers > 0 else 0,
+                sheet_out=sheet_out,
+            )
+            matches = report.get("matches", [])
+            exp_info = report.get("expected_rank")
+            summary_rs[qname] = {
+                "engine": "rust",
+                "mode": report.get("mode", "balanced"),
+                "scanned_entries": report.get("scanned_entries", 0),
+                "elapsed_ms": report.get("elapsed_ms", 0.0),
+                "glyphs_per_sec": report.get("glyphs_per_sec", 0.0),
+                "expected": exp_char,
+                "expected_rank": exp_info,
+                "matches": matches,
+            }
+            exp_note = f" (expected '{exp_char}': {exp_info})" if exp_char else ""
+            print(
+                f"\n=== CODH [rust] {qname}{exp_note} "
+                f"({report.get('scanned_entries', 0):,} entries in {report.get('elapsed_ms', 0.0):.1f}ms, "
+                f"{report.get('glyphs_per_sec', 0.0):.1f} glyphs/s) ==="
+            )
+            for rank, m in enumerate(matches[:12], 1):
+                print(f"  #{rank:2d} {m['char']} [{m['book_name']}] score={m['score']:.4f}")
+            if sheet_out is not None and sheet_out.exists():
+                print(f"  Contact sheet -> {sheet_out}")
+
+        json_path = out_dir / "codh_matches.json"
+        json_path.write_text(json.dumps(summary_rs, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"\nSaved CODH matches -> {json_path}")
+        return 0
 
     pool = _read_char_pool(args.chars, args.chars_file)
     char_pool = pool if pool else None
@@ -541,10 +613,103 @@ def _cmd_ids_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _build_trace_sheet_from_rust_outputs(
+    source_path: Path,
+    contour_path: Path,
+    report: dict[str, object],
+    output_path: Path,
+    scale: int,
+) -> Path:
+    from PIL import ImageDraw
+    from epigraphy_kit.sheets import load_label_font
+
+    with Image.open(contour_path) as cim:
+        contour_im = cim.convert("RGB")
+    panel_w, panel_h = contour_im.size
+    with Image.open(source_path) as sim:
+        src_zoom = sim.convert("RGB").resize((panel_w, panel_h), Image.Resampling.NEAREST)
+
+    lines: list[str] = [
+        "Bands: white <15% | cream 15-35% | orange 35-50% | red 50-65% | black >65% [rust]"
+    ]
+    for lp in report.get("loops", []):  # type: ignore[union-attr]
+        lines.append(
+            f"Loop [{lp['label']}]: min={lp['min_darkness']:.3f} p10={lp['p10_darkness']:.3f} "
+            f"({lp['classification']})"
+        )
+    for ct in report.get("continuities", []):  # type: ignore[union-attr]
+        lines.append(
+            f"Continuity [{ct['label']}]: bottleneck={ct['bottleneck_darkness']:.3f} "
+            f"mean={ct['mean_path_darkness']:.3f} len={ct['path_length']} "
+            f"({'CONTINUOUS' if ct['is_continuous'] else 'BROKEN'})"
+        )
+    sb = report.get("stem_bars")
+    if isinstance(sb, dict):
+        pitch_txt = f"{sb['mean_pitch']:.1f}px" if sb.get("mean_pitch") is not None else "n/a"
+        lines.append(
+            f"Stem x={sb['stem_x']} (w={sb['baseline_stem_width']:.1f}px): "
+            f"{sb['bar_count']} bars, mean_pitch={pitch_txt}, "
+            f"protrudes_above_bar1={sb['stem_protrudes_above_bar1']} "
+            f"({sb['protrusion_above_bar1_px']}px)"
+        )
+
+    pad = 16
+    header_h = 34
+    footer_h = 18 + len(lines) * 18
+    sheet_w = max(560, panel_w * 2 + pad * 3)
+    sheet_h = header_h + panel_h + footer_h + pad
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (248, 248, 246))
+    dr = ImageDraw.Draw(sheet)
+    font = load_label_font(13, prefer_cjk=True)
+
+    dr.text((pad, 9), f"Ink Forensic Trace [rust]: {source_path.name}", fill=(20, 20, 20), font=font)
+    sheet.paste(src_zoom, (pad, header_h))
+    sheet.paste(contour_im, (pad * 2 + panel_w, header_h))
+    y_text = header_h + panel_h + 10
+    for line in lines:
+        dr.text((pad, y_text), line, fill=(35, 35, 35), font=font)
+        y_text += 18
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(output_path)
+    return output_path
+
+
 def _cmd_trace_ink(args: argparse.Namespace) -> int:
     in_path = Path(args.input)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    engine = _resolve_engine(getattr(args, "engine", "auto"))
+
+    if engine == "rust":
+        contour_path = out_dir / f"{in_path.stem}_contours.png"
+        json_path = out_dir / "trace_report.json"
+        report = run_rust_trace_ink(
+            in_path,
+            color=args.color,
+            bg_sigma=args.bg_sigma,
+            scale=args.scale,
+            loop_rois=args.loop_roi,
+            ref_rois=args.ref_roi,
+            continuities=args.continuity,
+            connectivity=args.connectivity,
+            stem_roi=args.stem_roi,
+            detect_bars=args.detect_bars,
+            bar_threshold=args.bar_threshold,
+            json_out=json_path,
+            contour_out=contour_path,
+        )
+        print(f"Saved ink contour map [rust] -> {contour_path}")
+        if not args.no_sheet:
+            sheet_path = _build_trace_sheet_from_rust_outputs(
+                in_path,
+                contour_path,
+                report,
+                out_dir / f"{in_path.stem}_trace_sheet.png",
+                args.scale,
+            )
+            print(f"Saved forensic trace sheet -> {sheet_path}")
+        print(f"Saved forensic trace JSON -> {json_path}")
+        return 0
 
     cfg = InkMapConfig(
         bg_sigma=args.bg_sigma,
@@ -823,6 +988,201 @@ def _cmd_fetch_wiki_page(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_segment_scan(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    engine = _resolve_engine(args.engine)
+    json_path = out_dir / "segment_scan.json"
+
+    if engine == "rust":
+        report = run_rust_segment_scan(
+            args.pages_dir,
+            args.queries,
+            mode=args.mode,
+            top_k=args.top_k,
+            color_query=args.color_query,
+            dilate_radius=args.dilate_radius,
+            threads=args.threads,
+            json_out=json_path,
+        )
+        print(
+            f"Scanned {report['pages_scanned']} page(s), {report['components_extracted']} component(s) "
+            f"in {report['elapsed_ms']:.1f}ms [rust]"
+        )
+        for qr in report.get("results", []):
+            print(f"=== {qr['query_name']} (top {min(10, len(qr['hits']))}) ===")
+            for rank, h in enumerate(qr["hits"][:10], 1):
+                print(f"  #{rank:2d} {h['page']} score={h['score']:.4f} box=({h['x']},{h['y']},{h['w']}x{h['h']})")
+        print(f"Saved segment-scan JSON -> {json_path}")
+        return 0
+
+    # Pure-Python fallback via framed woodblock segmenter + descriptor batch scoring
+    import time
+    from epigraphy_kit.features import compute_glyph_descriptor, score_descriptor_batch
+    from epigraphy_kit.preprocess import extract_artifact_mask
+
+    t0 = time.perf_counter()
+    pages = _collect_pages(Path(args.pages_dir))
+    if not pages:
+        raise ValueError(f"No page images found in {args.pages_dir}")
+
+    seg_records = []
+    descs_fine = []
+    descs_coarse = []
+    descs_grad = []
+    aspects = []
+    for p in pages:
+        for sg in segment_woodblock_page(p, page_id=p.stem):
+            d = compute_glyph_descriptor(sg.normalized.astype(np.float32))
+            seg_records.append((p, sg))
+            descs_fine.append(d.blur_fine)
+            descs_coarse.append(d.blur_coarse)
+            descs_grad.append(d.grad_orient)
+            aspects.append(sg.aspect)
+
+    results = []
+    for q in args.queries:
+        qpath = Path(q)
+        qmask = binarize_color_glyph(qpath) if args.color_query else extract_artifact_mask(qpath)
+        qnorm, qasp = normalize_square(qmask, size=48)
+        hits_list = []
+        if qnorm is not None and seg_records:
+            scores = score_descriptor_batch(
+                np.vstack(descs_fine),
+                np.vstack(descs_coarse),
+                np.vstack(descs_grad),
+                np.asarray(aspects, dtype=np.float32),
+                qnorm,
+                qasp,
+            )
+            order = np.argsort(-scores)[: args.top_k]
+            for idx in order:
+                p, sg = seg_records[int(idx)]
+                x0, y0, x1, y1 = sg.bbox
+                sc = round(float(scores[int(idx)]), 4)
+                hits_list.append(
+                    {
+                        "page": p.stem,
+                        "page_path": str(p),
+                        "x": x0,
+                        "y": y0,
+                        "w": x1 - x0,
+                        "h": y1 - y0,
+                        "score": sc,
+                        "full_score": sc,
+                        "top_score": sc,
+                        "bot_score": sc,
+                        "aspect": round(float(sg.aspect), 3),
+                        "ink_pixels": int(sg.normalized.sum()),
+                    }
+                )
+        results.append({"query": str(qpath), "query_name": qpath.stem, "hits": hits_list})
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    report_py = {
+        "engine": "python",
+        "pages_dir": str(args.pages_dir),
+        "mode": args.mode,
+        "pages_scanned": len(pages),
+        "components_extracted": len(seg_records),
+        "elapsed_ms": elapsed_ms,
+        "pages_per_sec": round(len(pages) / max(1e-6, elapsed_ms / 1000.0), 1),
+        "results": results,
+    }
+    json_path.write_text(json.dumps(report_py, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"Scanned {len(pages)} page(s) in {elapsed_ms:.1f}ms [python] -> {json_path}")
+    return 0
+
+
+def _cmd_rust_bench(args: argparse.Namespace) -> int:
+    bin_path = find_rust_binary()
+    if bin_path is None:
+        raise FileNotFoundError(
+            "Compiled `epigraphy-rs` binary not found. Build it with:\n"
+            "  cd rust && cargo build --release"
+        )
+    rust_report = run_rust_bench(
+        n=args.n,
+        threads=args.threads,
+        rust_bin=bin_path,
+    )
+    print(
+        f"Rust engine ({bin_path}, N={rust_report['n_glyphs']}, {rust_report['threads']} threads):\n"
+        f"  Single-thread : {rust_report['single_thread_glyphs_per_sec']:>10.1f} glyphs/sec "
+        f"({rust_report['single_thread_ms']:.2f} ms)\n"
+        f"  Rayon parallel: {rust_report['parallel_glyphs_per_sec']:>10.1f} glyphs/sec "
+        f"({rust_report['parallel_ms']:.2f} ms, {rust_report['parallel_speedup']:.2f}x scaling)"
+    )
+
+    payload: dict[str, object] = {"rust": rust_report}
+    if args.compare_python:
+        import time
+        from epigraphy_kit.skeleton_match import (
+            SkeletonConfig,
+            compute_skeleton_descriptor,
+            normalize_stretch_skeleton,
+            split_register_masks,
+        )
+
+        size = 64
+        yy, xx = np.mgrid[0:size, 0:size]
+        templates = []
+        for seed in range(64):
+            img = (238.0 - ((xx + yy) / (2.0 * size)) * 18.0).astype(np.float32)
+            sx, sy = seed % 5, (seed // 5) % 5
+            img[8 + sy : 12 + sy, 8 + sx : 54 - sx] = 24.0
+            img[12 + sy : 54 - sy, 10 + sx : 14 + sx] = 24.0
+            img[12 + sy : 54 - sy, 50 - sx : 54 - sx] = 24.0
+            img[12 + sy : 54 - sy, 30:34] = 24.0
+            for b in range(2 + (seed % 3)):
+                by = 20 + b * 11 + (seed % 3)
+                if by + 3 < size - 6:
+                    img[by : by + 3, 14:50] = 24.0
+            templates.append(img)
+
+        cfg = SkeletonConfig()
+        py_n = max(1, int(args.python_n))
+        t0 = time.perf_counter()
+        for i in range(py_n):
+            m = binarize_color_glyph(templates[i % 64])
+            if m is None:
+                continue
+            th, _ = normalize_stretch_skeleton(m, cfg)
+            if th is not None:
+                compute_skeleton_descriptor(th, cfg)
+            up, lo = split_register_masks(m)
+            if up is not None:
+                thu, _ = normalize_stretch_skeleton(up, cfg)
+                if thu is not None:
+                    compute_skeleton_descriptor(thu, cfg)
+            if lo is not None:
+                thl, _ = normalize_stretch_skeleton(lo, cfg)
+                if thl is not None:
+                    compute_skeleton_descriptor(thl, cfg)
+        dt = max(1e-6, time.perf_counter() - t0)
+        py_gps = py_n / dt
+        speedup_st = rust_report["single_thread_glyphs_per_sec"] / py_gps
+        speedup_par = rust_report["parallel_glyphs_per_sec"] / py_gps
+        payload["python"] = {
+            "n_glyphs": py_n,
+            "elapsed_ms": round(dt * 1000.0, 2),
+            "glyphs_per_sec": round(py_gps, 1),
+            "rust_single_thread_speedup": round(speedup_st, 2),
+            "rust_parallel_speedup": round(speedup_par, 2),
+        }
+        print(
+            f"Python baseline (N={py_n}, 1 thread): {py_gps:>10.1f} glyphs/sec ({dt * 1000.0:.2f} ms)\n"
+            f"  Rust speedup  : {speedup_st:.2f}x (1-thread) | {speedup_par:.2f}x (Rayon parallel)"
+        )
+
+    if args.json_out:
+        jp = Path(args.json_out)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"Saved benchmark JSON -> {jp}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="epigraphy-kit",
@@ -1016,8 +1376,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use min(R,G,B) color binarization for vermilion red seal queries.",
     )
-    p_codh.add_argument("--workers", type=int, default=4, help="Worker processes (default: 4).")
+    p_codh.add_argument("--workers", type=int, default=4, help="Worker processes/threads (default: 4).")
     p_codh.add_argument("--chunk-size", type=int, default=1200, help="Archive members per worker chunk.")
+    p_codh.add_argument(
+        "--mode",
+        choices=("full", "top", "bot", "balanced"),
+        default="balanced",
+        help="Register scoring mode when using the Rust engine (default: balanced).",
+    )
+    p_codh.add_argument(
+        "--engine",
+        choices=("auto", "rust", "python"),
+        default="auto",
+        help="Execution engine: auto-detect compiled epigraphy-rs or force rust/python (default: auto).",
+    )
     p_codh.add_argument("--no-sheets", action="store_true", help="Skip contact sheet PNG generation.")
     p_codh.set_defaults(func=_cmd_match_codh)
 
@@ -1160,6 +1532,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ink darkness threshold for horizontal bar detection (default: 0.35).",
     )
     p_trace.add_argument("--no-sheet", action="store_true", help="Skip side-by-side forensic trace sheet.")
+    p_trace.add_argument(
+        "--engine",
+        choices=("auto", "rust", "python"),
+        default="auto",
+        help="Execution engine: auto-detect compiled epigraphy-rs or force rust/python (default: auto).",
+    )
     p_trace.set_defaults(func=_cmd_trace_ink)
 
     # 10. overlay-compare
@@ -1233,6 +1611,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_wiki.add_argument("--delay", type=float, default=0.25, help="Polite delay between requests in seconds.")
     p_wiki.add_argument("--json-out", default=None, help="Optional path to save JSON metadata report.")
     p_wiki.set_defaults(func=_cmd_fetch_wiki_page)
+
+    # 12. segment-scan
+    p_seg = sub.add_parser(
+        "segment-scan",
+        help="Connected-component woodblock page segmentation + batch 4-orientation descriptor matching (Rust accelerated).",
+    )
+    p_seg.add_argument("--pages-dir", required=True, help="Directory of woodblock page images.")
+    p_seg.add_argument("--queries", "--query", dest="queries", nargs="+", required=True, help="Query glyph image path(s).")
+    p_seg.add_argument("--out-dir", required=True, help="Output directory for segment_scan.json.")
+    p_seg.add_argument(
+        "--mode",
+        choices=("full", "top", "bot", "balanced"),
+        default="balanced",
+        help="Register scoring mode (default: balanced).",
+    )
+    p_seg.add_argument("--top-k", type=int, default=50, help="Top matches per query (default: 50).")
+    p_seg.add_argument("--color-query", action="store_true", help="Use min(R,G,B) binarization for vermilion queries.")
+    p_seg.add_argument("--dilate-radius", type=int, default=2, help="Morphological dilation radius in px (default: 2).")
+    p_seg.add_argument("--threads", type=int, default=0, help="Rayon thread count (0 = all logical cores).")
+    p_seg.add_argument(
+        "--engine",
+        choices=("auto", "rust", "python"),
+        default="auto",
+        help="Execution engine (default: auto).",
+    )
+    p_seg.set_defaults(func=_cmd_segment_scan)
+
+    # 13. rust-bench
+    p_bench = sub.add_parser(
+        "rust-bench",
+        help="Run the offline synthetic glyph benchmark on the compiled epigraphy-rs Rust engine (optionally comparing vs Python).",
+    )
+    p_bench.add_argument("--n", type=int, default=5000, help="Number of synthetic glyphs for Rust bench (default: 5000).")
+    p_bench.add_argument("--threads", type=int, default=0, help="Rayon thread count (0 = all logical cores).")
+    p_bench.add_argument(
+        "--compare-python",
+        action="store_true",
+        help="Also benchmark the pure-Python pipeline on the same synthetic glyphs and report speedup.",
+    )
+    p_bench.add_argument("--python-n", type=int, default=200, help="Glyph count for Python baseline when --compare-python is set.")
+    p_bench.add_argument("--json-out", default=None, help="Optional path to save JSON benchmark metrics.")
+    p_bench.set_defaults(func=_cmd_rust_bench)
 
     return parser
 

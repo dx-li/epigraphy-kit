@@ -1,0 +1,39 @@
+[package]
+name = "epigraphy-rs"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.78"
+license = "MIT"
+description = "High-performance Rust epigraphy engine: parallel CODH ZIP scanning, Zhang-Suen/Guo-Hall skeletonization, 4-orientation Sobel HOG descriptors, native-pixel ink forensics, and woodblock segmentation."
+repository = "https://github.com/dx-li/epigraphy-kit"
+
+[lib]
+name = "epigraphy_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "epigraphy-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "=1.0.86"
+clap = { version = "=4.5.4", features = ["derive"] }
+clap_builder = "=4.5.2"
+clap_derive = "=4.5.4"
+clap_lex = "=0.7.0"
+image = { version = "=0.24.9", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
+rayon = "=1.10.0"
+rayon-core = "=1.12.1"
+serde = { version = "=1.0.203", features = ["derive"] }
+serde_json = "=1.0.120"
+walkdir = "=2.5.0"
+zip = { version = "=0.6.6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "=3.10.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

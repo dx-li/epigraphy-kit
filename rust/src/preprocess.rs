@@ -1,0 +1,1315 @@
+//! Illumination-compensated ink extraction, vermilion-aware `min(R,G,B)` channel loading,
+//! adaptive percentile normalization, tight-bbox square resizing, and pure-Rust
+//! Zhang-Suen / Guo-Hall morphological skeletonization.
+
+use anyhow::{Context, Result};
+use image::DynamicImage;
+use std::collections::VecDeque;
+use std::path::Path;
+
+/// 2D single-channel floating-point image stored in row-major order.
+#[derive(Clone, Debug)]
+pub struct GrayImageF32 {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<f32>,
+}
+
+impl GrayImageF32 {
+    #[inline]
+    pub fn zeros(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            data: vec![0.0; width * height],
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(width: usize, height: usize, data: Vec<f32>) -> Self {
+        assert_eq!(width * height, data.len());
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, x: usize, y: usize) -> f32 {
+        self.data[y * self.width + x]
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: usize, y: usize, val: f32) {
+        self.data[y * self.width + x] = val;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub fn mean(&self) -> f32 {
+        if self.data.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = self.data.iter().map(|&v| v as f64).sum();
+        (sum / self.data.len() as f64) as f32
+    }
+}
+
+/// 2D binary foreground mask (`0` = background, `1` = foreground) in row-major order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryMask {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,
+}
+
+impl BinaryMask {
+    #[inline]
+    pub fn zeros(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            data: vec![0u8; width * height],
+        }
+    }
+
+    #[inline]
+    pub fn from_vec(width: usize, height: usize, data: Vec<u8>) -> Self {
+        assert_eq!(width * height, data.len());
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, x: usize, y: usize) -> bool {
+        self.data[y * self.width + x] != 0
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: usize, y: usize, val: bool) {
+        self.data[y * self.width + x] = if val { 1 } else { 0 };
+    }
+
+    pub fn count_ones(&self) -> usize {
+        self.data.iter().map(|&v| (v != 0) as usize).sum()
+    }
+
+    pub fn to_f32(&self) -> GrayImageF32 {
+        let data = self
+            .data
+            .iter()
+            .map(|&v| if v != 0 { 1.0f32 } else { 0.0f32 })
+            .collect();
+        GrayImageF32 {
+            width: self.width,
+            height: self.height,
+            data,
+        }
+    }
+
+    pub fn crop(&self, bbox: BBox) -> BinaryMask {
+        let w = bbox.width();
+        let h = bbox.height();
+        let mut out = BinaryMask::zeros(w, h);
+        for y in 0..h {
+            let src_start = (bbox.y0 + y) * self.width + bbox.x0;
+            let dst_start = y * w;
+            out.data[dst_start..dst_start + w]
+                .copy_from_slice(&self.data[src_start..src_start + w]);
+        }
+        out
+    }
+}
+
+/// Half-open 2D bounding box `[x0, x1) x [y0, y1)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BBox {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+}
+
+impl BBox {
+    #[inline]
+    pub fn width(&self) -> usize {
+        self.x1.saturating_sub(self.x0)
+    }
+
+    #[inline]
+    pub fn height(&self) -> usize {
+        self.y1.saturating_sub(self.y0)
+    }
+
+    #[inline]
+    pub fn area(&self) -> usize {
+        self.width() * self.height()
+    }
+}
+
+/// Thinning algorithm selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinningMethod {
+    ZhangSuen,
+    GuoHall,
+}
+
+/// Configuration for vermilion-aware glyph binarization (CODH & seal glyphs).
+#[derive(Clone, Debug)]
+pub struct BinarizeConfig {
+    pub bg_sigma_frac: f32,
+    pub inverted_bg_threshold: f32,
+    pub percentile: f64,
+    pub min_contrast: f32,
+    pub threshold_min: f32,
+    pub threshold_frac: f32,
+    pub border_trim: usize,
+    pub min_dim: usize,
+}
+
+impl Default for BinarizeConfig {
+    fn default() -> Self {
+        Self {
+            bg_sigma_frac: 0.25,
+            inverted_bg_threshold: 95.0,
+            percentile: 99.0,
+            min_contrast: 20.0,
+            threshold_min: 18.0,
+            threshold_frac: 0.36,
+            border_trim: 2,
+            min_dim: 12,
+        }
+    }
+}
+
+/// Configuration for curved/unevenly lit artifact ink extraction.
+#[derive(Clone, Debug)]
+pub struct ArtifactExtractConfig {
+    pub bg_sigma_frac: f32,
+    pub border_frac: f32,
+    pub percentile: f64,
+    pub threshold_min: f32,
+    pub threshold_frac: f32,
+    pub min_area_px: usize,
+    pub min_area_frac: f32,
+    pub filter_edge_components: bool,
+    pub edge_y_max_frac: f32,
+    pub edge_y_min_frac: f32,
+    pub edge_x_max_frac: f32,
+    pub edge_x_min_frac: f32,
+}
+
+impl Default for ArtifactExtractConfig {
+    fn default() -> Self {
+        Self {
+            bg_sigma_frac: 0.18,
+            border_frac: 0.04,
+            percentile: 99.2,
+            threshold_min: 18.0,
+            threshold_frac: 0.28,
+            min_area_px: 12,
+            min_area_frac: 0.0012,
+            filter_edge_components: true,
+            edge_y_max_frac: 0.85,
+            edge_y_min_frac: 0.10,
+            edge_x_max_frac: 0.90,
+            edge_x_min_frac: 0.10,
+        }
+    }
+}
+
+/// Load an image from disk.
+pub fn load_image_path(path: &Path) -> Result<DynamicImage> {
+    image::open(path).with_context(|| format!("failed to open image: {}", path.display()))
+}
+
+/// Load an image from raw encoded bytes (PNG/JPEG/TIFF/BMP).
+pub fn load_image_bytes(bytes: &[u8]) -> Result<DynamicImage> {
+    image::load_from_memory(bytes).context("failed to decode image bytes")
+}
+
+/// Extract vermilion-aware `min(R, G, B)` intensity in `[0, 255]`.
+///
+/// Red vermilion seal ink (high R, low G and B) maps to low intensity just like black ink,
+/// eliminating contrast collapse under standard Rec. 601 grayscale conversion.
+pub fn extract_min_rgb(img: &DynamicImage) -> GrayImageF32 {
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let raw = rgb.as_raw();
+    let mut data = Vec::with_capacity((w * h) as usize);
+    for px in raw.chunks_exact(3) {
+        let m = px[0].min(px[1]).min(px[2]);
+        data.push(m as f32);
+    }
+    GrayImageF32 {
+        width: w as usize,
+        height: h as usize,
+        data,
+    }
+}
+
+/// Extract standard Rec. 601 grayscale luma (`0.299 R + 0.587 G + 0.114 B`) in `[0, 255]`.
+pub fn extract_grayscale(img: &DynamicImage) -> GrayImageF32 {
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let raw = rgb.as_raw();
+    let mut data = Vec::with_capacity((w * h) as usize);
+    for px in raw.chunks_exact(3) {
+        let luma = 0.299 * (px[0] as f32) + 0.587 * (px[1] as f32) + 0.114 * (px[2] as f32);
+        data.push(luma);
+    }
+    GrayImageF32 {
+        width: w as usize,
+        height: h as usize,
+        data,
+    }
+}
+
+/// Compute linear-interpolated percentile (`q` in `[0, 100]`), matching `numpy.percentile`.
+pub fn percentile_f32(values: &[f32], q: f64) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut buf: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if buf.is_empty() {
+        return 0.0;
+    }
+    let n = buf.len();
+    if n == 1 {
+        return buf[0];
+    }
+    let q_clamped = q.clamp(0.0, 100.0) / 100.0;
+    let pos = q_clamped * (n - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = (pos - lo as f64) as f32;
+
+    let cmp = |a: &f32, b: &f32| a.total_cmp(b);
+    let (_, lo_val, _) = buf.select_nth_unstable_by(lo, cmp);
+    let v_lo = *lo_val;
+    if lo == hi {
+        return v_lo;
+    }
+    let (_, hi_val, _) = buf.select_nth_unstable_by(hi, cmp);
+    let v_hi = *hi_val;
+    v_lo + (v_hi - v_lo) * frac
+}
+
+/// Compute median of a slice of `f32`.
+#[inline]
+pub fn median_f32(values: &[f32]) -> f32 {
+    percentile_f32(values, 50.0)
+}
+
+#[inline]
+fn reflect_index(idx: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut i = idx;
+    let max_i = (len - 1) as isize;
+    while i < 0 || i > max_i {
+        if i < 0 {
+            i = -i - 1;
+        }
+        if i > max_i {
+            i = 2 * max_i - i + 1;
+        }
+    }
+    i as usize
+}
+
+/// Fast separable 2D Gaussian filter with reflect boundary conditions.
+///
+/// Uses an exact 1D Gaussian kernel truncated at `4 * sigma` for small kernels (`sigma < 4.0`),
+/// and switches to a 3-pass sliding box-filter Gaussian approximation (`O(W*H)` independent
+/// of sigma) when `sigma >= 4.0` to make local background subtraction blazingly fast.
+pub fn gaussian_blur_f32(img: &GrayImageF32, sigma: f32) -> GrayImageF32 {
+    let w = img.width;
+    let h = img.height;
+    if w == 0 || h == 0 || sigma <= 0.05 {
+        return img.clone();
+    }
+
+    if sigma >= 4.0 {
+        return gaussian_blur_box_approx(img, sigma);
+    }
+
+    let radius = ((4.0 * sigma).ceil() as usize).max(1);
+    let ksize = 2 * radius + 1;
+    let mut kernel = vec![0.0f32; ksize];
+    let inv_2sig2 = 1.0 / (2.0 * sigma * sigma);
+    let mut ksum = 0.0f32;
+    for i in 0..ksize {
+        let d = (i as isize - radius as isize) as f32;
+        let v = (-d * d * inv_2sig2).exp();
+        kernel[i] = v;
+        ksum += v;
+    }
+    let inv_sum = 1.0 / ksum;
+    for k in &mut kernel {
+        *k *= inv_sum;
+    }
+
+    // Horizontal pass
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row_off = y * w;
+        let src_row = &img.data[row_off..row_off + w];
+        let dst_row = &mut tmp[row_off..row_off + w];
+
+        // Interior fast path without reflection
+        let x_interior_start = radius.min(w);
+        let x_interior_end = w.saturating_sub(radius);
+
+        for x in 0..x_interior_start {
+            let mut acc = 0.0f32;
+            for k in 0..ksize {
+                let sx = reflect_index(x as isize + k as isize - radius as isize, w);
+                acc += src_row[sx] * kernel[k];
+            }
+            dst_row[x] = acc;
+        }
+        if x_interior_start < x_interior_end {
+            for x in x_interior_start..x_interior_end {
+                let base = x - radius;
+                let mut acc = 0.0f32;
+                for k in 0..ksize {
+                    acc += src_row[base + k] * kernel[k];
+                }
+                dst_row[x] = acc;
+            }
+        }
+        for x in x_interior_end.max(x_interior_start)..w {
+            let mut acc = 0.0f32;
+            for k in 0..ksize {
+                let sx = reflect_index(x as isize + k as isize - radius as isize, w);
+                acc += src_row[sx] * kernel[k];
+            }
+            dst_row[x] = acc;
+        }
+    }
+
+    // Vertical pass
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let dst_row = &mut out[y * w..(y + 1) * w];
+        for k in 0..ksize {
+            let sy = reflect_index(y as isize + k as isize - radius as isize, h);
+            let kv = kernel[k];
+            let src_row = &tmp[sy * w..(sy + 1) * w];
+            for x in 0..w {
+                dst_row[x] += src_row[x] * kv;
+            }
+        }
+    }
+
+    GrayImageF32 {
+        width: w,
+        height: h,
+        data: out,
+    }
+}
+
+/// 3-pass sliding-window box filter approximating a Gaussian of std `sigma` in O(W*H).
+fn gaussian_blur_box_approx(img: &GrayImageF32, sigma: f32) -> GrayImageF32 {
+    let n = 3.0f32;
+    let w_ideal = ((12.0 * sigma * sigma / n) + 1.0).sqrt();
+    let mut wl = w_ideal.floor() as usize;
+    if wl % 2 == 0 {
+        wl = wl.saturating_sub(1);
+    }
+    wl = wl.max(1);
+    let wu = wl + 2;
+    let m_ideal = (12.0 * sigma * sigma - n * (wl * wl) as f32 - 4.0 * n * wl as f32 - 3.0 * n)
+        / (-4.0 * wl as f32 - 4.0);
+    let m = m_ideal.round().clamp(0.0, n) as usize;
+    let radii = [
+        if 0 < m { wl / 2 } else { wu / 2 },
+        if 1 < m { wl / 2 } else { wu / 2 },
+        if 2 < m { wl / 2 } else { wu / 2 },
+    ];
+
+    let mut cur = img.clone();
+    let mut tmp = vec![0.0f32; img.width * img.height];
+    for &r in &radii {
+        if r == 0 {
+            continue;
+        }
+        box_blur_h(&cur.data, &mut tmp, img.width, img.height, r);
+        box_blur_v(&tmp, &mut cur.data, img.width, img.height, r);
+    }
+    cur
+}
+
+fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    let inv = 1.0 / (2 * r + 1) as f32;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let out = &mut dst[y * w..(y + 1) * w];
+        let mut acc = 0.0f32;
+        for dx in -(r as isize)..=(r as isize) {
+            acc += row[reflect_index(dx, w)];
+        }
+        out[0] = acc * inv;
+        for x in 1..w {
+            let add_idx = reflect_index(x as isize + r as isize, w);
+            let sub_idx = reflect_index(x as isize - r as isize - 1, w);
+            acc += row[add_idx] - row[sub_idx];
+            out[x] = acc * inv;
+        }
+    }
+}
+
+fn box_blur_v(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let mut acc = vec![0.0f32; w];
+    for dy in -(r as isize)..=(r as isize) {
+        let sy = reflect_index(dy, h);
+        let row = &src[sy * w..(sy + 1) * w];
+        for x in 0..w {
+            acc[x] += row[x];
+        }
+    }
+    for x in 0..w {
+        dst[x] = acc[x] * inv;
+    }
+    for y in 1..h {
+        let add_y = reflect_index(y as isize + r as isize, h);
+        let sub_y = reflect_index(y as isize - r as isize - 1, h);
+        let add_row = &src[add_y * w..(add_y + 1) * w];
+        let sub_row = &src[sub_y * w..(sub_y + 1) * w];
+        let out = &mut dst[y * w..(y + 1) * w];
+        for x in 0..w {
+            acc[x] += add_row[x] - sub_row[x];
+            out[x] = acc[x] * inv;
+        }
+    }
+}
+
+/// Binarize a color or grayscale glyph using `min(R,G,B)` intensity.
+///
+/// Automatically detects inverted white-on-black rubbings vs dark-on-light paper.
+pub fn binarize_glyph(lum: &GrayImageF32, cfg: &BinarizeConfig) -> Option<BinaryMask> {
+    let w = lum.width;
+    let h = lum.height;
+    if h < cfg.min_dim || w < cfg.min_dim {
+        return None;
+    }
+
+    let mut border = Vec::with_capacity(2 * w + 2 * h);
+    border.extend_from_slice(&lum.data[0..w]);
+    border.extend_from_slice(&lum.data[(h - 1) * w..h * w]);
+    for y in 0..h {
+        border.push(lum.data[y * w]);
+        border.push(lum.data[y * w + (w - 1)]);
+    }
+    let bg_med = median_f32(&border);
+
+    let diff: Vec<f32> = if bg_med < cfg.inverted_bg_threshold {
+        lum.data.iter().map(|&v| v - bg_med).collect()
+    } else {
+        let sigma = (w.max(h) as f32 * cfg.bg_sigma_frac).max(1.0);
+        let bg = gaussian_blur_f32(lum, sigma);
+        bg.data
+            .iter()
+            .zip(lum.data.iter())
+            .map(|(&b, &l)| b - l)
+            .collect()
+    };
+
+    let hi = percentile_f32(&diff, cfg.percentile);
+    if hi < cfg.min_contrast {
+        return None;
+    }
+
+    let thr = cfg.threshold_min.max(hi * cfg.threshold_frac);
+    let mut data: Vec<u8> = diff
+        .iter()
+        .map(|&v| if v > thr { 1u8 } else { 0u8 })
+        .collect();
+
+    if cfg.border_trim > 0 && h > 16 && w > 16 {
+        let bt = cfg.border_trim.min(h / 2).min(w / 2);
+        for y in 0..bt {
+            for x in 0..w {
+                data[y * w + x] = 0;
+                data[(h - 1 - y) * w + x] = 0;
+            }
+        }
+        for y in 0..h {
+            for x in 0..bt {
+                data[y * w + x] = 0;
+                data[y * w + (w - 1 - x)] = 0;
+            }
+        }
+    }
+
+    Some(BinaryMask {
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+/// Extract a cleaned foreground ink mask from an unevenly lit artifact photograph.
+pub fn extract_artifact_mask(lum: &GrayImageF32, cfg: &ArtifactExtractConfig) -> BinaryMask {
+    let w = lum.width;
+    let h = lum.height;
+    if w == 0 || h == 0 {
+        return BinaryMask::zeros(w, h);
+    }
+
+    let sigma = (w.max(h) as f32 * cfg.bg_sigma_frac).max(1.0);
+    let bg = gaussian_blur_f32(lum, sigma);
+    let diff: Vec<f32> = bg
+        .data
+        .iter()
+        .zip(lum.data.iter())
+        .map(|(&b, &l)| b - l)
+        .collect();
+
+    let by = if cfg.border_frac > 0.0 {
+        ((h as f32 * cfg.border_frac) as usize).max(1)
+    } else {
+        0
+    };
+    let bx = if cfg.border_frac > 0.0 {
+        ((w as f32 * cfg.border_frac) as usize).max(1)
+    } else {
+        0
+    };
+    let y_end = h.saturating_sub(by).max((by + 1).min(h));
+    let x_end = w.saturating_sub(bx).max((bx + 1).min(w));
+
+    let mut valid_vals = Vec::with_capacity((y_end.saturating_sub(by)) * (x_end.saturating_sub(bx)));
+    for y in by..y_end {
+        for x in bx..x_end {
+            valid_vals.push(diff[y * w + x]);
+        }
+    }
+    if valid_vals.is_empty() {
+        return BinaryMask::zeros(w, h);
+    }
+
+    let hi = percentile_f32(&valid_vals, cfg.percentile);
+    let thr = cfg.threshold_min.max(hi * cfg.threshold_frac);
+
+    let mut raw_mask = BinaryMask::zeros(w, h);
+    for y in by..y_end {
+        for x in bx..x_end {
+            if diff[y * w + x] > thr {
+                raw_mask.set(x, y, true);
+            }
+        }
+    }
+
+    // 4-connected component filtering (matching scipy.ndimage.label default)
+    let min_area = cfg
+        .min_area_px
+        .max((w as f32 * h as f32 * cfg.min_area_frac) as usize);
+    let mut visited = vec![0u8; w * h];
+    let mut clean = BinaryMask::zeros(w, h);
+    let mut queue = VecDeque::new();
+    let mut coords = Vec::new();
+
+    for sy in by..y_end {
+        for sx in bx..x_end {
+            let sidx = sy * w + sx;
+            if raw_mask.data[sidx] == 0 || visited[sidx] != 0 {
+                continue;
+            }
+            visited[sidx] = 1;
+            queue.clear();
+            coords.clear();
+            queue.push_back((sx, sy));
+
+            let mut min_x = sx;
+            let mut max_x = sx;
+            let mut min_y = sy;
+            let mut max_y = sy;
+            let mut sum_y: usize = 0;
+
+            while let Some((x, y)) = queue.pop_front() {
+                coords.push((x, y));
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                sum_y += y;
+
+                if x > 0 {
+                    let ni = y * w + (x - 1);
+                    if raw_mask.data[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((x - 1, y));
+                    }
+                }
+                if x + 1 < w {
+                    let ni = y * w + (x + 1);
+                    if raw_mask.data[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((x + 1, y));
+                    }
+                }
+                if y > 0 {
+                    let ni = (y - 1) * w + x;
+                    if raw_mask.data[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((x, y - 1));
+                    }
+                }
+                if y + 1 < h {
+                    let ni = (y + 1) * w + x;
+                    if raw_mask.data[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((x, y + 1));
+                    }
+                }
+            }
+
+            if coords.len() < min_area {
+                continue;
+            }
+            if cfg.filter_edge_components {
+                let hf = h as f32;
+                let wf = w as f32;
+                if (min_y as f32) > hf * cfg.edge_y_max_frac
+                    || (max_y as f32) < hf * cfg.edge_y_min_frac
+                {
+                    continue;
+                }
+                if (min_x as f32) > wf * cfg.edge_x_max_frac
+                    || (max_x as f32) < wf * cfg.edge_x_min_frac
+                {
+                    continue;
+                }
+                let mean_y = sum_y as f32 / coords.len() as f32;
+                if mean_y > hf * 0.88 && max_y + by + 2 >= h {
+                    continue;
+                }
+            }
+
+            for &(x, y) in &coords {
+                clean.set(x, y, true);
+            }
+        }
+    }
+
+    clean
+}
+
+/// Extract continuous `[0, 1]` ink intensity map from an aged woodblock page.
+pub fn extract_woodblock_page_ink(
+    lum: &GrayImageF32,
+    bg_sigma: f32,
+    noise_floor: f32,
+    contrast_scale: f32,
+    margin_top: usize,
+    margin_bottom: usize,
+    margin_left: usize,
+    margin_right: usize,
+) -> GrayImageF32 {
+    let w = lum.width;
+    let h = lum.height;
+    let bg = gaussian_blur_f32(lum, bg_sigma);
+    let inv_scale = 1.0 / contrast_scale.max(1e-6);
+    let mut data: Vec<f32> = bg
+        .data
+        .iter()
+        .zip(lum.data.iter())
+        .map(|(&b, &l)| ((b - l - noise_floor) * inv_scale).clamp(0.0, 1.0))
+        .collect();
+
+    let mt = margin_top.min(h);
+    let mb = margin_bottom.min(h);
+    let ml = margin_left.min(w);
+    let mr = margin_right.min(w);
+
+    for y in 0..mt {
+        data[y * w..(y + 1) * w].fill(0.0);
+    }
+    for y in h.saturating_sub(mb)..h {
+        data[y * w..(y + 1) * w].fill(0.0);
+    }
+    for y in 0..h {
+        let row = &mut data[y * w..(y + 1) * w];
+        row[..ml].fill(0.0);
+        row[w.saturating_sub(mr)..].fill(0.0);
+    }
+
+    GrayImageF32 {
+        width: w,
+        height: h,
+        data,
+    }
+}
+
+/// Compute tight foreground bounding box of a binary mask.
+pub fn tight_bbox(mask: &BinaryMask) -> Option<BBox> {
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+
+    for y in 0..mask.height {
+        let row = &mask.data[y * mask.width..(y + 1) * mask.width];
+        for (x, &v) in row.iter().enumerate() {
+            if v != 0 {
+                found = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    if !found {
+        return None;
+    }
+    Some(BBox {
+        x0: min_x,
+        y0: min_y,
+        x1: max_x + 1,
+        y1: max_y + 1,
+    })
+}
+
+/// Center-aligned bilinear resize of a `GrayImageF32`.
+pub fn resize_bilinear_f32(src: &GrayImageF32, dst_w: usize, dst_h: usize) -> GrayImageF32 {
+    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+        return GrayImageF32::zeros(dst_w, dst_h);
+    }
+    if src.width == dst_w && src.height == dst_h {
+        return src.clone();
+    }
+
+    let mut out = vec![0.0f32; dst_w * dst_h];
+    let scale_x = src.width as f32 / dst_w as f32;
+    let scale_y = src.height as f32 / dst_h as f32;
+    let max_x = (src.width - 1) as f32;
+    let max_y = (src.height - 1) as f32;
+
+    // Precompute x interpolation tables
+    let mut x0_tbl = Vec::with_capacity(dst_w);
+    let mut x1_tbl = Vec::with_capacity(dst_w);
+    let mut fx_tbl = Vec::with_capacity(dst_w);
+    for x in 0..dst_w {
+        let sx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(src.width - 1);
+        x0_tbl.push(x0);
+        x1_tbl.push(x1);
+        fx_tbl.push(sx - x0 as f32);
+    }
+
+    for y in 0..dst_h {
+        let sy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src.height - 1);
+        let fy = sy - y0 as f32;
+        let row0 = &src.data[y0 * src.width..(y0 + 1) * src.width];
+        let row1 = &src.data[y1 * src.width..(y1 + 1) * src.width];
+        let dst_row = &mut out[y * dst_w..(y + 1) * dst_w];
+        for x in 0..dst_w {
+            let x0 = x0_tbl[x];
+            let x1 = x1_tbl[x];
+            let fx = fx_tbl[x];
+            let top = row0[x0] + (row0[x1] - row0[x0]) * fx;
+            let bot = row1[x0] + (row1[x1] - row1[x0]) * fx;
+            dst_row[x] = top + (bot - top) * fy;
+        }
+    }
+
+    GrayImageF32 {
+        width: dst_w,
+        height: dst_h,
+        data: out,
+    }
+}
+
+/// Tight-crop a binary mask, center on a padded square canvas preserving aspect ratio,
+/// and bilinear-resize to `size x size`. Returns `(normalized_f32, original_aspect)`.
+pub fn normalize_square_preserve_aspect(
+    mask: &BinaryMask,
+    size: usize,
+    pad_frac: f32,
+    min_pixels: usize,
+) -> Option<(GrayImageF32, f32)> {
+    if mask.count_ones() < min_pixels {
+        return None;
+    }
+    let bbox = tight_bbox(mask)?;
+    let cw = bbox.width();
+    let ch = bbox.height();
+    let aspect = cw as f32 / ch.max(1) as f32;
+
+    let side = cw.max(ch);
+    let pad = ((side as f32 * pad_frac) as usize).max(1);
+    let canvas_side = side + 2 * pad;
+    let mut canvas = GrayImageF32::zeros(canvas_side, canvas_side);
+    let oy = (canvas_side - ch) / 2;
+    let ox = (canvas_side - cw) / 2;
+
+    for y in 0..ch {
+        let src_off = (bbox.y0 + y) * mask.width + bbox.x0;
+        let dst_off = (oy + y) * canvas_side + ox;
+        for x in 0..cw {
+            if mask.data[src_off + x] != 0 {
+                canvas.data[dst_off + x] = 1.0;
+            }
+        }
+    }
+
+    let resized = resize_bilinear_f32(&canvas, size, size);
+    Some((resized, aspect))
+}
+
+/// Tight-crop a binary mask, aspect-stretch into `(size - 2*pad) x (size - 2*pad)`
+/// inside a `size x size` canvas, and threshold back to binary.
+pub fn normalize_square_stretch(
+    mask: &BinaryMask,
+    size: usize,
+    pad: usize,
+    min_pixels: usize,
+    resize_threshold: f32,
+) -> Option<(BinaryMask, f32)> {
+    if mask.count_ones() < min_pixels {
+        return None;
+    }
+    let bbox = tight_bbox(mask)?;
+    let cw = bbox.width();
+    let ch = bbox.height();
+    let aspect = cw as f32 / ch.max(1) as f32;
+
+    let crop = mask.crop(bbox).to_f32();
+    let inner = size.saturating_sub(2 * pad).max(4);
+    let resized = resize_bilinear_f32(&crop, inner, inner);
+
+    let mut out = BinaryMask::zeros(size, size);
+    let mut count = 0usize;
+    for y in 0..inner {
+        let src_row = &resized.data[y * inner..(y + 1) * inner];
+        let dst_off = (pad + y) * size + pad;
+        for x in 0..inner {
+            if src_row[x] > resize_threshold {
+                out.data[dst_off + x] = 1;
+                count += 1;
+            }
+        }
+    }
+    if count < min_pixels {
+        return None;
+    }
+    Some((out, aspect))
+}
+
+/// Fast pure-Rust Zhang-Suen morphological skeletonization.
+///
+/// Thins foreground shapes to 1-pixel topological centerlines with zero per-iteration
+/// heap allocation.
+pub fn skeletonize_zhang_suen(mask: &BinaryMask) -> BinaryMask {
+    let w = mask.width;
+    let h = mask.height;
+    if w < 3 || h < 3 {
+        return mask.clone();
+    }
+
+    let pw = w + 2;
+    let ph = h + 2;
+    let mut img = vec![0u8; pw * ph];
+    for y in 0..h {
+        let src = &mask.data[y * w..(y + 1) * w];
+        let dst = &mut img[(y + 1) * pw + 1..(y + 1) * pw + 1 + w];
+        for x in 0..w {
+            dst[x] = u8::from(src[x] != 0);
+        }
+    }
+
+    let mut to_remove: Vec<usize> = Vec::with_capacity(w * h / 4);
+
+    loop {
+        let mut changed = false;
+        for step in 0..2 {
+            to_remove.clear();
+            for y in 1..=h {
+                let r_prev = (y - 1) * pw;
+                let r_curr = y * pw;
+                let r_next = (y + 1) * pw;
+                for x in 1..=w {
+                    let idx = r_curr + x;
+                    if img[idx] == 0 {
+                        continue;
+                    }
+                    let p2 = img[r_prev + x];
+                    let p3 = img[r_prev + x + 1];
+                    let p4 = img[r_curr + x + 1];
+                    let p5 = img[r_next + x + 1];
+                    let p6 = img[r_next + x];
+                    let p7 = img[r_next + x - 1];
+                    let p8 = img[r_curr + x - 1];
+                    let p9 = img[r_prev + x - 1];
+
+                    let neighbors = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+                    if !(2..=6).contains(&neighbors) {
+                        continue;
+                    }
+
+                    let transitions = ((p2 == 0) & (p3 != 0)) as u8
+                        + ((p3 == 0) & (p4 != 0)) as u8
+                        + ((p4 == 0) & (p5 != 0)) as u8
+                        + ((p5 == 0) & (p6 != 0)) as u8
+                        + ((p6 == 0) & (p7 != 0)) as u8
+                        + ((p7 == 0) & (p8 != 0)) as u8
+                        + ((p8 == 0) & (p9 != 0)) as u8
+                        + ((p9 == 0) & (p2 != 0)) as u8;
+                    if transitions != 1 {
+                        continue;
+                    }
+
+                    let ok = if step == 0 {
+                        (p2 & p4 & p6) == 0 && (p4 & p6 & p8) == 0
+                    } else {
+                        (p2 & p4 & p8) == 0 && (p2 & p6 & p8) == 0
+                    };
+
+                    if ok {
+                        to_remove.push(idx);
+                    }
+                }
+            }
+
+            if !to_remove.is_empty() {
+                for &idx in &to_remove {
+                    img[idx] = 0;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out = BinaryMask::zeros(w, h);
+    for y in 0..h {
+        let src = &img[(y + 1) * pw + 1..(y + 1) * pw + 1 + w];
+        out.data[y * w..(y + 1) * w].copy_from_slice(src);
+    }
+    out
+}
+
+/// Fast pure-Rust Guo-Hall morphological skeletonization.
+///
+/// Produces crisp 1-pixel skeletons with fewer diagonal staircase pixels than Zhang-Suen.
+pub fn skeletonize_guo_hall(mask: &BinaryMask) -> BinaryMask {
+    let w = mask.width;
+    let h = mask.height;
+    if w < 3 || h < 3 {
+        return mask.clone();
+    }
+
+    let pw = w + 2;
+    let ph = h + 2;
+    let mut img = vec![0u8; pw * ph];
+    for y in 0..h {
+        let src = &mask.data[y * w..(y + 1) * w];
+        let dst = &mut img[(y + 1) * pw + 1..(y + 1) * pw + 1 + w];
+        for x in 0..w {
+            dst[x] = u8::from(src[x] != 0);
+        }
+    }
+
+    let mut to_remove: Vec<usize> = Vec::with_capacity(w * h / 4);
+
+    loop {
+        let mut changed = false;
+        for step in 0..2 {
+            to_remove.clear();
+            for y in 1..=h {
+                let r_prev = (y - 1) * pw;
+                let r_curr = y * pw;
+                let r_next = (y + 1) * pw;
+                for x in 1..=w {
+                    let idx = r_curr + x;
+                    if img[idx] == 0 {
+                        continue;
+                    }
+                    let p2 = img[r_prev + x];
+                    let p3 = img[r_prev + x + 1];
+                    let p4 = img[r_curr + x + 1];
+                    let p5 = img[r_next + x + 1];
+                    let p6 = img[r_next + x];
+                    let p7 = img[r_next + x - 1];
+                    let p8 = img[r_curr + x - 1];
+                    let p9 = img[r_prev + x - 1];
+
+                    let c = ((p2 == 0) & ((p3 | p4) != 0)) as u8
+                        + ((p4 == 0) & ((p5 | p6) != 0)) as u8
+                        + ((p6 == 0) & ((p7 | p8) != 0)) as u8
+                        + ((p8 == 0) & ((p9 | p2) != 0)) as u8;
+                    if c != 1 {
+                        continue;
+                    }
+
+                    let n1 = (p9 | p2) + (p3 | p4) + (p5 | p6) + (p7 | p8);
+                    let n2 = (p2 | p3) + (p4 | p5) + (p6 | p7) + (p8 | p9);
+                    let n = n1.min(n2);
+                    if !(2..=3).contains(&n) {
+                        continue;
+                    }
+
+                    let m = if step == 0 {
+                        (p6 | p7 | (1 - p9)) & p8
+                    } else {
+                        (p2 | p3 | (1 - p5)) & p4
+                    };
+
+                    if m == 0 {
+                        to_remove.push(idx);
+                    }
+                }
+            }
+
+            if !to_remove.is_empty() {
+                for &idx in &to_remove {
+                    img[idx] = 0;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out = BinaryMask::zeros(w, h);
+    for y in 0..h {
+        let src = &img[(y + 1) * pw + 1..(y + 1) * pw + 1 + w];
+        out.data[y * w..(y + 1) * w].copy_from_slice(src);
+    }
+    out
+}
+
+/// Dispatch morphological thinning to Zhang-Suen or Guo-Hall.
+pub fn skeletonize(mask: &BinaryMask, method: ThinningMethod) -> BinaryMask {
+    match method {
+        ThinningMethod::ZhangSuen => skeletonize_zhang_suen(mask),
+        ThinningMethod::GuoHall => skeletonize_guo_hall(mask),
+    }
+}
+
+/// 4-connected cross binary dilation (matches `scipy.ndimage.binary_dilation` default).
+pub fn dilate_binary_cross(mask: &BinaryMask, iters: usize) -> BinaryMask {
+    if iters == 0 || mask.width == 0 || mask.height == 0 {
+        return mask.clone();
+    }
+    let w = mask.width;
+    let h = mask.height;
+    let mut cur = mask.data.clone();
+    let mut next = vec![0u8; w * h];
+
+    for _ in 0..iters {
+        next.copy_from_slice(&cur);
+        for y in 0..h {
+            let row_off = y * w;
+            for x in 0..w {
+                if cur[row_off + x] != 0 {
+                    if x > 0 {
+                        next[row_off + x - 1] = 1;
+                    }
+                    if x + 1 < w {
+                        next[row_off + x + 1] = 1;
+                    }
+                    if y > 0 {
+                        next[(y - 1) * w + x] = 1;
+                    }
+                    if y + 1 < h {
+                        next[(y + 1) * w + x] = 1;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+
+    BinaryMask {
+        width: w,
+        height: h,
+        data: cur,
+    }
+}
+
+/// Square `(2*radius + 1) x (2*radius + 1)` binary dilation (separable horizontal + vertical).
+pub fn dilate_binary_box(mask: &BinaryMask, radius: usize) -> BinaryMask {
+    if radius == 0 || mask.width == 0 || mask.height == 0 {
+        return mask.clone();
+    }
+    let w = mask.width;
+    let h = mask.height;
+    let mut horiz = vec![0u8; w * h];
+    for y in 0..h {
+        let row = &mask.data[y * w..(y + 1) * w];
+        let dst = &mut horiz[y * w..(y + 1) * w];
+        let mut count = 0usize;
+        let init_end = radius.min(w - 1);
+        for x in 0..=init_end {
+            count += usize::from(row[x] != 0);
+        }
+        for x in 0..w {
+            if x > radius {
+                count -= usize::from(row[x - radius - 1] != 0);
+            }
+            if x > 0 && x + radius < w {
+                count += usize::from(row[x + radius] != 0);
+            }
+            dst[x] = u8::from(count > 0);
+        }
+    }
+
+    let mut out = vec![0u8; w * h];
+    let mut col_counts = vec![0usize; w];
+    let init_y_end = radius.min(h - 1);
+    for y in 0..=init_y_end {
+        let row = &horiz[y * w..(y + 1) * w];
+        for x in 0..w {
+            col_counts[x] += usize::from(row[x] != 0);
+        }
+    }
+    for y in 0..h {
+        if y > radius {
+            let sub_row = &horiz[(y - radius - 1) * w..(y - radius) * w];
+            for x in 0..w {
+                col_counts[x] -= usize::from(sub_row[x] != 0);
+            }
+        }
+        if y > 0 && y + radius < h {
+            let add_row = &horiz[(y + radius) * w..(y + radius + 1) * w];
+            for x in 0..w {
+                col_counts[x] += usize::from(add_row[x] != 0);
+            }
+        }
+        let dst = &mut out[y * w..(y + 1) * w];
+        for x in 0..w {
+            dst[x] = u8::from(col_counts[x] > 0);
+        }
+    }
+
+    BinaryMask {
+        width: w,
+        height: h,
+        data: out,
+    }
+}
+
+/// Shift a `GrayImageF32` by `(dy, dx)` with zero-padding on vacated edges.
+pub fn shift_f32(img: &GrayImageF32, dy: isize, dx: isize) -> GrayImageF32 {
+    if dy == 0 && dx == 0 {
+        return img.clone();
+    }
+    let w = img.width;
+    let h = img.height;
+    let mut out = GrayImageF32::zeros(w, h);
+    for y in 0..h {
+        let sy = y as isize - dy;
+        if sy < 0 || sy >= h as isize {
+            continue;
+        }
+        let syu = sy as usize;
+        for x in 0..w {
+            let sx = x as isize - dx;
+            if sx < 0 || sx >= w as isize {
+                continue;
+            }
+            out.data[y * w + x] = img.data[syu * w + sx as usize];
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+
+    #[test]
+    fn test_min_rgb_vermilion_matches_black() {
+        let mut red_img = RgbImage::from_pixel(32, 32, Rgb([245, 240, 230]));
+        let mut blk_img = RgbImage::from_pixel(32, 32, Rgb([245, 240, 230]));
+        for y in 8..24 {
+            for x in 14..18 {
+                red_img.put_pixel(x, y, Rgb([215, 22, 18]));
+                blk_img.put_pixel(x, y, Rgb([18, 18, 18]));
+            }
+        }
+        let r_lum = extract_min_rgb(&DynamicImage::ImageRgb8(red_img));
+        let b_lum = extract_min_rgb(&DynamicImage::ImageRgb8(blk_img));
+        let r_mask = binarize_glyph(&r_lum, &BinarizeConfig::default()).unwrap();
+        let b_mask = binarize_glyph(&b_lum, &BinarizeConfig::default()).unwrap();
+        assert!(r_mask.count_ones() >= 50);
+        assert_eq!(r_mask.count_ones(), b_mask.count_ones());
+    }
+
+    #[test]
+    fn test_zhang_suen_and_guo_hall_thin_thick_cross() {
+        let mut mask = BinaryMask::zeros(48, 48);
+        for y in 8..40 {
+            for x in 21..27 {
+                mask.set(x, y, true);
+            }
+        }
+        for y in 21..27 {
+            for x in 8..40 {
+                mask.set(x, y, true);
+            }
+        }
+        let orig = mask.count_ones();
+        let zs = skeletonize_zhang_suen(&mask);
+        let gh = skeletonize_guo_hall(&mask);
+        assert!(zs.count_ones() > 30 && zs.count_ones() < orig / 3);
+        assert!(gh.count_ones() > 30 && gh.count_ones() < orig / 3);
+        // Center intersection stays foreground
+        assert!(zs.get(23, 23) || zs.get(24, 24) || zs.get(23, 24) || zs.get(24, 23));
+    }
+
+    #[test]
+    fn test_percentile_and_normalize_square() {
+        let vals = [0.0f32, 10.0, 20.0, 30.0, 40.0];
+        assert!((percentile_f32(&vals, 50.0) - 20.0).abs() < 1e-5);
+        assert!((percentile_f32(&vals, 25.0) - 10.0).abs() < 1e-5);
+        assert!((percentile_f32(&vals, 90.0) - 36.0).abs() < 1e-5);
+
+        let mut mask = BinaryMask::zeros(60, 40);
+        for y in 10..30 {
+            for x in 15..45 {
+                mask.set(x, y, true);
+            }
+        }
+        let (norm, asp) = normalize_square_preserve_aspect(&mask, 48, 0.08, 10).unwrap();
+        assert_eq!(norm.width, 48);
+        assert_eq!(norm.height, 48);
+        assert!((asp - 1.5).abs() < 0.05);
+    }
+}
