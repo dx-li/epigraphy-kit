@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.21.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "epigraphy-kit"
+version = "0.1.0"
+description = "Segmentation-free FFT ZNCC woodblock scanner, illumination-compensated artifact ink extractor, and archaic script glyph matcher for historical Chinese epigraphy."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "epigraphy-kit contributors" },
+]
+keywords = [
+    "epigraphy",
+    "paleography",
+    "chinese",
+    "woodblock",
+    "seal-script",
+    "computer-vision",
+    "zncc",
+    "fft",
+    "digital-humanities",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Text Processing :: Linguistic",
+]
+dependencies = [
+    "pillow>=10.0.0",
+    "numpy>=1.24.0",
+    "scipy>=1.10.0",
+    "fonttools>=4.40.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+epigraphy-kit = "epigraphy_kit.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/epigraphy_kit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
