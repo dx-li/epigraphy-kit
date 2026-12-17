@@ -572,11 +572,115 @@ pub fn binarize_glyph(lum: &GrayImageF32, cfg: &BinarizeConfig) -> Option<Binary
         }
     }
 
-    Some(BinaryMask {
+    let mask = BinaryMask {
         width: w,
         height: h,
         data,
-    })
+    };
+    Some(remove_dust_specks(&mask))
+}
+
+/// Remove tiny isolated dust specks (`< max(6, 0.5% of total ink)`) via 4-connected
+/// component filtering so stray 1–5px noise cannot distort `tight_bbox`.
+///
+/// Preserves genuine diacritics/dots (`>= max(6, 0.5% of total ink)`) and acts as a
+/// no-op if every component is below the threshold (preventing accidental mask erasure).
+pub fn remove_dust_specks(mask: &BinaryMask) -> BinaryMask {
+    let w = mask.width;
+    let h = mask.height;
+    let total_ink = mask.count_ones();
+    if w == 0 || h == 0 || total_ink == 0 {
+        return mask.clone();
+    }
+
+    let min_comp = 6usize.max(((total_ink as f32) * 0.005).floor() as usize);
+    let mut visited = vec![0u8; w * h];
+    let mut out = BinaryMask::zeros(w, h);
+    let mut queue = VecDeque::with_capacity(64);
+    let mut coords = Vec::with_capacity(64);
+    let mut kept_any = false;
+
+    for sy in 0..h {
+        let row_off = sy * w;
+        for sx in 0..w {
+            let sidx = row_off + sx;
+            if mask.data[sidx] == 0 || visited[sidx] != 0 {
+                continue;
+            }
+            visited[sidx] = 1;
+            queue.clear();
+            coords.clear();
+            queue.push_back((sx, sy));
+
+            while let Some((x, y)) = queue.pop_front() {
+                coords.push((x, y));
+                if x > 0 {
+                    let ni = y * w + (x - 1);
+                    if mask.data[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((x - 1, y));
+                    }
+                }
+                if x + 1 < w {
+                    let ni = y * w + (x + 1);
+                    if mask.data[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((x + 1, y));
+                    }
+                }
+                if y > 0 {
+                    let ni = (y - 1) * w + x;
+                    if mask.data[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((x, y - 1));
+                    }
+                }
+                if y + 1 < h {
+                    let ni = (y + 1) * w + x;
+                    if mask.data[ni] != 0 && visited[ni] == 0 {
+                        visited[ni] = 1;
+                        queue.push_back((x, y + 1));
+                    }
+                }
+            }
+
+            if coords.len() >= min_comp {
+                kept_any = true;
+                for &(x, y) in &coords {
+                    out.data[y * w + x] = 1;
+                }
+            }
+        }
+    }
+
+    if kept_any {
+        out
+    } else {
+        mask.clone()
+    }
+}
+
+/// Compute a deterministic 64-bit FNV-1a hash of a binary mask (dimensions + binary pixels).
+///
+/// Used to detect identical normalized glyph masks across duplicate archives and multi-codepoint aliases.
+#[inline]
+pub fn mask_hash_fnv1a(mask: &BinaryMask) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x00000100000001b3;
+    let mut h = FNV_OFFSET;
+    for b in (mask.width as u64).to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    for b in (mask.height as u64).to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    for &px in &mask.data {
+        h ^= u64::from(px != 0);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
 }
 
 /// Extract a cleaned foreground ink mask from an unevenly lit artifact photograph.
@@ -723,7 +827,7 @@ pub fn extract_artifact_mask(lum: &GrayImageF32, cfg: &ArtifactExtractConfig) ->
         }
     }
 
-    clean
+    remove_dust_specks(&clean)
 }
 
 /// Extract continuous `[0, 1]` ink intensity map from an aged woodblock page.
@@ -1386,5 +1490,62 @@ mod tests {
         assert!(flipped.get(4, 2));
         assert!(!flipped.get(0, 1));
         assert_eq!(flipped.flip_horizontal(), m);
+    }
+
+    #[test]
+    fn test_remove_dust_specks_cleans_noise_preserves_dots_and_fallback() {
+        // Main glyph body (600 px) + genuine dot diacritic (16 px, > 0.5% = 3 px and >= 6 px)
+        // + 1px & 3px corner dust specks that would distort tight_bbox.
+        let mut m = BinaryMask::zeros(80, 80);
+        for y in 20..50 {
+            for x in 20..40 {
+                m.set(x, y, true);
+            }
+        }
+        // Genuine 4x4 diacritic dot above glyph
+        for y in 12..16 {
+            for x in 28..32 {
+                m.set(x, y, true);
+            }
+        }
+        // Isolated 1px and 3px dust specks at far corners
+        m.set(1, 1, true);
+        m.set(78, 78, true);
+        m.set(78, 77, true);
+        m.set(77, 78, true);
+
+        let dirty_bb = tight_bbox(&m).unwrap();
+        assert_eq!(dirty_bb.x0, 1);
+        assert_eq!(dirty_bb.y0, 1);
+        assert_eq!(dirty_bb.x1, 79);
+
+        let cleaned = remove_dust_specks(&m);
+        let clean_bb = tight_bbox(&cleaned).unwrap();
+        assert_eq!(clean_bb.x0, 20);
+        assert_eq!(clean_bb.y0, 12); // Diacritic dot preserved!
+        assert_eq!(clean_bb.x1, 40);
+        assert_eq!(clean_bb.y1, 50);
+        assert!(!cleaned.get(1, 1));
+        assert!(!cleaned.get(78, 78));
+        assert!(cleaned.get(29, 13));
+
+        // Safety fallback: if ALL components are tiny (<6 px), keep original mask intact
+        let mut tiny = BinaryMask::zeros(16, 16);
+        tiny.set(4, 4, true);
+        tiny.set(4, 5, true);
+        tiny.set(10, 10, true);
+        assert_eq!(remove_dust_specks(&tiny), tiny);
+    }
+
+    #[test]
+    fn test_mask_hash_fnv1a_deterministic_and_sensitive() {
+        let mut a = BinaryMask::zeros(64, 64);
+        for y in 10..50 {
+            a.set(32, y, true);
+        }
+        let mut b = a.clone();
+        assert_eq!(mask_hash_fnv1a(&a), mask_hash_fnv1a(&b));
+        b.set(10, 10, true);
+        assert_ne!(mask_hash_fnv1a(&a), mask_hash_fnv1a(&b));
     }
 }

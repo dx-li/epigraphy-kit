@@ -12,6 +12,7 @@ pub mod ink_trace;
 pub mod preprocess;
 pub mod segment;
 pub mod sheet;
+pub mod variants;
 pub mod window_scan;
 
 pub fn version() -> &'static str {

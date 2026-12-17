@@ -2,6 +2,29 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.8.0] - 2026-12-17
+
+### Added
+- **4-Orientation Chamfer Distance Transform with Density-Ratio Guard (`rust/src/features.rs`)**:
+  - Upgraded `ChamferGrid` (zero heap allocation per worker thread) from unoriented to **4-orientation (`0°, 45°, 90°, 135°`)** tangent-binned 2-pass Chamfer (3-4) distance transforms (`4 × 32 × 32 × u16 = 8 KB`) with circular `±45°` angular transition tolerance and full orthogonal `90°` separation.
+  - Added a symmetric foreground-density-ratio hubness guard and solid-interior rejection so dense blotches or tiny high-fill noise specks cannot cheat sparse glyph queries even at `--chamfer-weight 1.0`.
+- **Duplicate-Glyph Deduplication (`--dedup-identical`, default `true`; `--no-dedup` opt-out) & Per-Book Z-Score Normalization (`--zscore-books`)** in `match-codh` (`rust/src/codh.rs`):
+  - Deduplicates identical normalized `64×64` binary masks (64-bit FNV-1a `mask_hash_fnv1a`) and identical quantized `(full_score, top_score, bot_score, chamfer_score)` tuples across mirror archives and multi-codepoint aliases, recording collapsed duplicates in `CodhHit.aliases`.
+  - `--zscore-books` computes per-book `(mean, std)` across all valid glyphs in each `book_id` (`>= 30` valid glyphs, global fallback for smaller books), preserves raw `score`, emits `z_score`, and ranks by z-score so thin red-ink editions cannot drown out black woodblock compendia.
+- **Built-in CJK Paleographic Variant-Alias Equivalence & Distinct-Character Expected Rank (`rust/src/variants.rs`, `rust/src/codh.rs`)**:
+  - Resolves common traditional/orthodox/paleographic/simplified variant pairs (e.g., `為↔爲↔为`, `舉↔擧↔举`, `寶↔寳↔宝`, `德↔悳`, `眞↔真`, and 200+ additional variant groups) during `--expected` calibration rank checks.
+  - Reports both `raw_rank` (1-based post-dedup rank before `--max-per-char`) and `distinct_char_rank` (number of distinct characters ranked ahead + 1) in `ExpectedRankInfo`.
+- **Headword Manifest Labeling (`--manifest <TSV>`) in `segment-scan`** (`rust/src/segment.rs`):
+  - Loads 2-column (`stem\theadword`) or 3+-column (`filename\tstem\theadword`) tab-separated manifests, annotating stdout hits with `[headword]` and emitting `"headword"` in JSON `SegmentHit` records.
+- **Diagnostic Mask & Skeleton Preview (`--save-mask <PATH>`)** on `match-codh` and `segment-scan` (`rust/src/sheet.rs`):
+  - Renders a side-by-side PNG of the preprocessed normalized binary mask and its 1px thinned skeleton so counter collapse or broken thinning can be inspected visually.
+
+### Fixed
+- **Preprocessing Counter Collapse & Dust-Speck BBox Distortion (`rust/src/preprocess.rs`, `rust/src/descriptor.rs`)**:
+  - Added 4-connected `remove_dust_specks` filtering (`< max(6, 0.5% of total ink)`, with fallback guard if all components are small) before `tight_bbox` so stray 1–5px specks cannot shift bounding boxes while preserving real diacritics/dots.
+  - Upgraded `DescriptorConfig::default()` from `48×48` / `resize_threshold = 90/255` (`0.35`) to **`64×64`, `pad = 4`, `resize_threshold = 135/255` (`0.53`)** so thick brush strokes no longer dilate across narrow counters before skeletonization.
+  - Made **aspect-preserving letterboxing (`preserve_aspect: true`) the default** in `epigraphy-rs` (`match-codh`, `segment-scan`, `window-scan`) and `rust_bridge.py` (keeping `--preserve-aspect` accepted for compatibility and adding `--stretch` to opt into legacy square stretching).
+
 ## [0.7.0] - 2026-12-17
 
 ### Added

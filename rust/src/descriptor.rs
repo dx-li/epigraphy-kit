@@ -6,8 +6,9 @@ use crate::features::{
     chamfer_similarity, rotate_binary_mask, validate_chamfer_weight, ChamferGrid, CHAMFER_SIGMA,
 };
 use crate::preprocess::{
-    dilate_binary_cross, gaussian_blur_f32, normalize_square_letterbox, normalize_square_stretch,
-    shift_f32, skeletonize, tight_bbox, BBox, BinaryMask, GrayImageF32, ThinningMethod,
+    dilate_binary_cross, gaussian_blur_f32, mask_hash_fnv1a, normalize_square_letterbox,
+    normalize_square_stretch, shift_f32, skeletonize, tight_bbox, BBox, BinaryMask, GrayImageF32,
+    ThinningMethod,
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -73,10 +74,10 @@ pub struct DescriptorConfig {
 impl Default for DescriptorConfig {
     fn default() -> Self {
         Self {
-            size: 48,
+            size: 64,
             pad: 4,
             dilate_iters: 1,
-            resize_threshold: 90.0 / 255.0,
+            resize_threshold: 135.0 / 255.0,
             min_pixels: 12,
             min_skeleton_pixels: 8,
             blur_sigma: 1.4,
@@ -90,7 +91,7 @@ impl Default for DescriptorConfig {
             aspect_penalty: 0.06,
             top_weight: 1.0,
             bot_weight: 1.0,
-            preserve_aspect: false,
+            preserve_aspect: true,
             chamfer_weight: 0.0,
         }
     }
@@ -153,6 +154,8 @@ pub struct GlyphDescriptor245 {
     pub has_bot: bool,
     pub bands: Option<[[f32; DESC_DIM]; 3]>,
     pub aspect: f32,
+    /// Deterministic 64-bit FNV-1a hash of the normalized binary mask canvas (`size x size`).
+    pub mask_hash: u64,
 }
 
 /// Precomputed shifted query descriptors for alignment-tolerant matching.
@@ -255,12 +258,13 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Prepare both the 1px binary thinned skeleton and the dilated thick skeleton canvas
-/// (`size x size` float32 in `{0.0, 1.0}`) from a binary mask, honoring `cfg.preserve_aspect`.
-pub fn prepare_skeleton_and_thick(
+/// Prepare the normalized binary canvas (`size x size`), its 1px binary thinned skeleton,
+/// and the dilated thick skeleton canvas (`size x size` float32 in `{0.0, 1.0}`), honoring
+/// `cfg.preserve_aspect`.
+pub fn prepare_canvas_skeleton_and_thick(
     mask: &BinaryMask,
     cfg: &DescriptorConfig,
-) -> Option<(BinaryMask, GrayImageF32, f32)> {
+) -> Option<(BinaryMask, BinaryMask, GrayImageF32, f32)> {
     let (canvas, aspect) = if cfg.preserve_aspect {
         normalize_square_letterbox(
             mask,
@@ -280,14 +284,23 @@ pub fn prepare_skeleton_and_thick(
     };
     let mut skel = skeletonize(&canvas, cfg.thinning);
     if skel.count_ones() < cfg.min_skeleton_pixels {
-        skel = canvas;
+        skel = canvas.clone();
     }
     let thick = if cfg.dilate_iters > 0 {
         dilate_binary_cross(&skel, cfg.dilate_iters)
     } else {
         skel.clone()
     };
-    Some((skel, thick.to_f32(), aspect))
+    Some((canvas, skel, thick.to_f32(), aspect))
+}
+
+/// Prepare both the 1px binary thinned skeleton and the dilated thick skeleton canvas
+/// (`size x size` float32 in `{0.0, 1.0}`) from a binary mask, honoring `cfg.preserve_aspect`.
+pub fn prepare_skeleton_and_thick(
+    mask: &BinaryMask,
+    cfg: &DescriptorConfig,
+) -> Option<(BinaryMask, GrayImageF32, f32)> {
+    prepare_canvas_skeleton_and_thick(mask, cfg).map(|(_, skel, thick, aspect)| (skel, thick, aspect))
 }
 
 /// Prepare a thick thinned skeleton canvas (`size x size` float32 in `{0.0, 1.0}`) from a binary mask.
@@ -531,7 +544,9 @@ pub fn compute_glyph_descriptor_with_chamfer(
     chamfer_out: Option<&mut ChamferGrid>,
 ) -> Option<GlyphDescriptor245> {
     let bbox = tight_bbox(mask)?;
-    let (full_skel, full_canvas, aspect) = prepare_skeleton_and_thick(mask, cfg)?;
+    let (norm_canvas, full_skel, full_canvas, aspect) =
+        prepare_canvas_skeleton_and_thick(mask, cfg)?;
+    let mask_hash = mask_hash_fnv1a(&norm_canvas);
     if let Some(cgrid) = chamfer_out {
         cgrid.build_from_mask(&full_skel);
     }
@@ -577,6 +592,7 @@ pub fn compute_glyph_descriptor_with_chamfer(
         has_bot,
         bands,
         aspect,
+        mask_hash,
     })
 }
 

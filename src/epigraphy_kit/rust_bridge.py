@@ -114,7 +114,10 @@ def run_rust_match_codh(
     expected: str | None = None,
     color_query: bool = False,
     mirror: bool = False,
-    preserve_aspect: bool = False,
+    preserve_aspect: bool = True,
+    dedup_identical: bool = True,
+    zscore_books: bool = False,
+    save_mask: PathLike[str] | str | None = None,
     angles: str | Sequence[float] = "0",
     chamfer_weight: float = 0.0,
     top_weight: float = 1.0,
@@ -170,6 +173,14 @@ def run_rust_match_codh(
             cmd.append("--mirror")
         if preserve_aspect:
             cmd.append("--preserve-aspect")
+        else:
+            cmd.append("--stretch")
+        if not dedup_identical:
+            cmd.append("--no-dedup")
+        if zscore_books:
+            cmd.append("--zscore-books")
+        if save_mask is not None:
+            cmd.extend(["--save-mask", str(save_mask)])
         if sheet_out is not None:
             cmd.extend(
                 [
@@ -249,7 +260,9 @@ def run_rust_segment_scan(
     top_k: int = 50,
     color_query: bool = False,
     mirror: bool = False,
-    preserve_aspect: bool = False,
+    preserve_aspect: bool = True,
+    manifest: PathLike[str] | str | None = None,
+    save_mask: PathLike[str] | str | None = None,
     angles: str | Sequence[float] = "0",
     chamfer_weight: float = 0.0,
     top_weight: float = 1.0,
@@ -312,6 +325,12 @@ def run_rust_segment_scan(
             cmd.append("--mirror")
         if preserve_aspect:
             cmd.append("--preserve-aspect")
+        else:
+            cmd.append("--stretch")
+        if manifest is not None:
+            cmd.extend(["--manifest", str(manifest)])
+        if save_mask is not None:
+            cmd.extend(["--save-mask", str(save_mask)])
         if min_width is not None:
             cmd.extend(["--min-width", str(int(min_width))])
         if max_width is not None:
@@ -375,7 +394,7 @@ def run_rust_window_scan(
     mode: str = "balanced",
     color_query: bool = False,
     mirror: bool = False,
-    preserve_aspect: bool = False,
+    preserve_aspect: bool = True,
     angles: str | Sequence[float] = "0",
     chamfer_weight: float = 0.0,
     top_weight: float = 1.0,
@@ -444,6 +463,8 @@ def run_rust_window_scan(
             cmd.append("--mirror")
         if preserve_aspect:
             cmd.append("--preserve-aspect")
+        else:
+            cmd.append("--stretch")
         if crop_box is not None:
             crop_spec = (
                 crop_box

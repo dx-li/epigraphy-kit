@@ -16,8 +16,8 @@ use epigraphy_core::preprocess::{
     binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, ThinningMethod,
 };
 use epigraphy_core::segment::{
-    render_segment_contact_sheets, scan_woodblock_segments, InkPolarity, NormalizedCropBox,
-    SegmentScanConfig,
+    load_headword_manifest, render_segment_contact_sheets, scan_woodblock_segments, InkPolarity,
+    NormalizedCropBox, SegmentScanConfig,
 };
 use epigraphy_core::window_scan::{
     parse_scales, render_window_contact_sheets, scan_woodblock_windows, WindowScanConfig,
@@ -122,9 +122,24 @@ enum Commands {
         /// Score every candidate against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
-        /// Preserve glyph aspect ratio via centered letterbox normalization instead of square stretching.
-        #[arg(long)]
+        /// Preserve glyph aspect ratio via centered letterbox normalization (default since v0.8.0; kept for compatibility).
+        #[arg(long, conflicts_with = "stretch")]
         preserve_aspect: bool,
+        /// Opt out of aspect-preserving letterbox normalization and use legacy square stretching.
+        #[arg(long)]
+        stretch: bool,
+        /// Deduplicate identical normalized masks / quantized score tuples (default: true).
+        #[arg(long, conflicts_with = "no_dedup")]
+        dedup_identical: bool,
+        /// Disable duplicate-glyph deduplication across mirror archives and multi-codepoint aliases.
+        #[arg(long)]
+        no_dedup: bool,
+        /// Normalize scores per book via z-score (`(score - mean) / std` for books with >= 30 valid glyphs) and rank by z-score.
+        #[arg(long)]
+        zscore_books: bool,
+        /// Optional path to save a side-by-side PNG of the preprocessed normalized query mask + 1px skeleton.
+        #[arg(long)]
+        save_mask: Option<PathBuf>,
         /// Comma-separated query rotation angles in degrees (e.g. `-8,0,8`; default: `0`).
         #[arg(long, default_value = "0", allow_hyphen_values = true)]
         angles: String,
@@ -220,9 +235,18 @@ enum Commands {
         /// Score every component against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
-        /// Preserve glyph aspect ratio via centered letterbox normalization instead of square stretching.
-        #[arg(long)]
+        /// Preserve glyph aspect ratio via centered letterbox normalization (default since v0.8.0; kept for compatibility).
+        #[arg(long, conflicts_with = "stretch")]
         preserve_aspect: bool,
+        /// Opt out of aspect-preserving letterbox normalization and use legacy square stretching.
+        #[arg(long)]
+        stretch: bool,
+        /// Optional tab-separated manifest (`stem\theadword` or `file\tstem\theadword`) to label hits with CJK headwords.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Optional path to save side-by-side PNG(s) of each query's preprocessed normalized mask + 1px skeleton.
+        #[arg(long)]
+        save_mask: Option<PathBuf>,
         /// Comma-separated query rotation angles in degrees (e.g. `-8,0,8`; default: `0`).
         #[arg(long, default_value = "0", allow_hyphen_values = true)]
         angles: String,
@@ -347,9 +371,12 @@ enum Commands {
         /// Score every window against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
-        /// Preserve glyph aspect ratio via centered letterbox normalization instead of square stretching.
-        #[arg(long)]
+        /// Preserve glyph aspect ratio via centered letterbox normalization (default since v0.8.0; kept for compatibility).
+        #[arg(long, conflicts_with = "stretch")]
         preserve_aspect: bool,
+        /// Opt out of aspect-preserving letterbox normalization and use legacy square stretching.
+        #[arg(long)]
+        stretch: bool,
         /// Comma-separated query rotation angles in degrees (e.g. `-8,0,8`; default: `0`).
         #[arg(long, default_value = "0", allow_hyphen_values = true)]
         angles: String,
@@ -635,6 +662,11 @@ fn main() -> Result<()> {
             color_query,
             mirror,
             preserve_aspect,
+            stretch,
+            dedup_identical,
+            no_dedup,
+            zscore_books,
+            save_mask,
             angles,
             chamfer_weight,
             top_weight,
@@ -647,6 +679,9 @@ fn main() -> Result<()> {
             sheet_limit,
         } => {
             configure_rayon_threads(threads);
+            let _ = (preserve_aspect, dedup_identical);
+            let effective_preserve_aspect = !stretch;
+            let effective_dedup = !no_dedup;
             let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
             let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
             let parsed_angles = parse_angles(&angles)?;
@@ -657,52 +692,80 @@ fn main() -> Result<()> {
                 color_query,
                 mirror,
                 angles: parsed_angles,
+                dedup_identical: effective_dedup,
+                zscore_books,
+                save_mask,
                 ..Default::default()
             };
             cfg.descriptor.thinning = thinning.into();
             cfg.descriptor.top_weight = top_weight;
             cfg.descriptor.bot_weight = bot_weight;
-            cfg.descriptor.preserve_aspect = preserve_aspect;
+            cfg.descriptor.preserve_aspect = effective_preserve_aspect;
             cfg.descriptor.chamfer_weight = chamfer_weight;
 
             let report = scan_codh_zips(&query, &zips, pool.as_ref(), expected_ch, &cfg)?;
             println!(
-                "Scanned {} CODH entries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, chamfer={:.2}, w={:.2}/{:.2}]",
+                "Scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, chamfer={:.2}, zscore={}, w={:.2}/{:.2}]",
                 report.scanned_entries,
                 report.valid_glyphs,
                 report.filtered_out,
+                report.duplicates_collapsed,
                 report.elapsed_ms,
                 report.glyphs_per_sec,
                 report.mode,
                 report.mirror,
                 if report.preserve_aspect { "letterbox" } else { "stretch" },
                 report.chamfer_weight,
+                report.zscore_books,
                 report.top_weight,
                 report.bot_weight
             );
             for (rank, h) in report.matches.iter().take(12).enumerate() {
                 let mir_tag = if h.mirrored { " [M]" } else { "" };
                 let ang_tag = format_angle_tag(h.angle);
+                let z_tag = h
+                    .z_score
+                    .map(|z| format!(" z={:+.2}", z))
+                    .unwrap_or_default();
+                let alias_tag = if h.aliases.is_empty() {
+                    String::new()
+                } else {
+                    format!(" aliases=[{}]", h.aliases.join(","))
+                };
                 println!(
-                    "  #{:2} {} ({}) [{}] score={:.4}{}{} (full={:.3} top={:.3} bot={:.3})",
+                    "  #{:2} {} ({}) [{}] score={:.4}{}{}{} (full={:.3} top={:.3} bot={:.3}){}",
                     rank + 1,
                     h.char,
                     h.codepoint,
                     h.book_name,
                     h.score,
+                    z_tag,
                     mir_tag,
                     ang_tag,
                     h.full_score,
                     h.top_score,
-                    h.bot_score
+                    h.bot_score,
+                    alias_tag
                 );
             }
             if let Some(exp) = &report.expected_rank {
                 let mir_tag = if exp.mirrored { " [M]" } else { "" };
                 let ang_tag = format_angle_tag(exp.angle);
+                let z_tag = exp
+                    .z_score
+                    .map(|z| format!(" z={:+.2}", z))
+                    .unwrap_or_default();
                 println!(
-                    "  Expected '{}' ({}): rank #{} score={:.4}{}{} [{}]",
-                    exp.char, exp.codepoint, exp.rank, exp.score, mir_tag, ang_tag, exp.book_name
+                    "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4}{}{}{} [{}]",
+                    exp.char,
+                    exp.codepoint,
+                    exp.distinct_char_rank,
+                    exp.raw_rank,
+                    exp.score,
+                    z_tag,
+                    mir_tag,
+                    ang_tag,
+                    exp.book_name
                 );
             }
             if let Some(jp) = &json_out {
@@ -850,6 +913,9 @@ fn main() -> Result<()> {
             color_query,
             mirror,
             preserve_aspect,
+            stretch,
+            manifest,
+            save_mask,
             angles,
             chamfer_weight,
             top_weight,
@@ -875,13 +941,21 @@ fn main() -> Result<()> {
             sheet_limit,
         } => {
             configure_rayon_threads(threads);
+            let _ = preserve_aspect;
+            let effective_preserve_aspect = !stretch;
             let parsed_angles = parse_angles(&angles)?;
+            let loaded_manifest = match manifest.as_deref() {
+                Some(mp) => Some(load_headword_manifest(mp)?),
+                None => None,
+            };
             let mut cfg = SegmentScanConfig {
                 mode: mode.into(),
                 top_k: top,
                 color_query,
                 mirror,
                 angles: parsed_angles,
+                manifest: loaded_manifest,
+                save_mask,
                 dilate_radius,
                 page_from,
                 page_to,
@@ -891,7 +965,7 @@ fn main() -> Result<()> {
             };
             cfg.descriptor.top_weight = top_weight;
             cfg.descriptor.bot_weight = bot_weight;
-            cfg.descriptor.preserve_aspect = preserve_aspect;
+            cfg.descriptor.preserve_aspect = effective_preserve_aspect;
             cfg.descriptor.chamfer_weight = chamfer_weight;
             if let Some(v) = min_width {
                 cfg.min_width = v as usize;
@@ -941,10 +1015,16 @@ fn main() -> Result<()> {
                 for (rank, h) in qr.hits.iter().take(10).enumerate() {
                     let mir_tag = if h.mirrored { " [M]" } else { "" };
                     let ang_tag = format_angle_tag(h.angle);
+                    let hw_tag = h
+                        .headword
+                        .as_deref()
+                        .map(|hw| format!(" [{hw}]"))
+                        .unwrap_or_default();
                     println!(
-                        "  #{:2} {} score={:.4}{}{} box=({},{},{}x{}) fill={:.2}",
+                        "  #{:2} {}{} score={:.4}{}{} box=({},{},{}x{}) fill={:.2}",
                         rank + 1,
                         h.page,
+                        hw_tag,
                         h.score,
                         mir_tag,
                         ang_tag,
@@ -987,6 +1067,7 @@ fn main() -> Result<()> {
             color_query,
             mirror,
             preserve_aspect,
+            stretch,
             angles,
             chamfer_weight,
             top_weight,
@@ -999,6 +1080,8 @@ fn main() -> Result<()> {
             sheet_limit,
         } => {
             configure_rayon_threads(threads);
+            let _ = preserve_aspect;
+            let effective_preserve_aspect = !stretch;
             let parsed_scales = parse_scales(&scales)?;
             let parsed_angles = parse_angles(&angles)?;
             let parsed_crop = match crop_box.as_deref() {
@@ -1027,7 +1110,7 @@ fn main() -> Result<()> {
             };
             cfg.descriptor.top_weight = top_weight;
             cfg.descriptor.bot_weight = bot_weight;
-            cfg.descriptor.preserve_aspect = preserve_aspect;
+            cfg.descriptor.preserve_aspect = effective_preserve_aspect;
             cfg.descriptor.chamfer_weight = chamfer_weight;
 
             let report = scan_woodblock_windows(&pages_dir, &query, &cfg)?;

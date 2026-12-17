@@ -4,16 +4,20 @@
 
 use crate::codh::extract_query_mask_from_path;
 use crate::descriptor::{
-    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer, score_candidate_set,
-    DescriptorConfig, MatchMode, QueryDescriptorSet,
+    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer,
+    prepare_canvas_skeleton_and_thick, score_candidate_set, DescriptorConfig, MatchMode,
+    QueryDescriptorSet,
 };
 use crate::features::ChamferGrid;
 use crate::preprocess::{
-    dilate_binary_box, extract_grayscale, extract_woodblock_page_ink, load_image_path, BBox,
-    BinarizeConfig, BinaryMask, GrayImageF32,
+    dilate_binary_box, extract_grayscale, extract_woodblock_page_ink, load_image_path,
+    remove_dust_specks, BBox, BinarizeConfig, BinaryMask, GrayImageF32,
 };
-use crate::sheet::{render_woodblock_contact_sheet, resolve_query_sheet_path, SheetHitItem};
-use anyhow::{anyhow, Result};
+use crate::sheet::{
+    render_mask_skeleton_preview, render_woodblock_contact_sheet, resolve_query_sheet_path,
+    SheetHitItem,
+};
+use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -119,6 +123,10 @@ pub struct SegmentScanConfig {
     pub mirror: bool,
     /// Query rotation angles in degrees to precompute once before scanning (default: `[0.0]`).
     pub angles: Vec<f32>,
+    /// Optional map from page stem (e.g. `plate001`) to headword label (e.g. `為`), loaded from `--manifest <TSV>`.
+    pub manifest: Option<HashMap<String, String>>,
+    /// Optional path to dump side-by-side normalized mask + 1px skeleton preview PNG(s) for each query.
+    pub save_mask: Option<PathBuf>,
     pub descriptor: DescriptorConfig,
     pub binarize: BinarizeConfig,
 }
@@ -155,10 +163,65 @@ impl Default for SegmentScanConfig {
             color_query: false,
             mirror: false,
             angles: vec![0.0],
+            manifest: None,
+            save_mask: None,
             descriptor: DescriptorConfig::default(),
             binarize: BinarizeConfig::default(),
         }
     }
+}
+
+/// Load a tab-separated headword manifest (`--manifest <TSV>`) mapping page stems to headwords.
+///
+/// Accepts either:
+/// - 3+ columns: `<filename>\t<stem>\t<headword>[\t...]` (indexes both `<stem>` and file stem of `<filename>`)
+/// - 2 columns: `<stem_or_filename>\t<headword>`
+pub fn load_headword_manifest(path: &Path) -> Result<HashMap<String, String>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read manifest TSV: {}", path.display()))?;
+    let mut map = HashMap::new();
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim_end_matches(&['\r', '\n'][..]);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 3 {
+            let c0 = cols[0].trim();
+            let c1 = cols[1].trim();
+            let hw = cols[2].trim();
+            if hw.is_empty() {
+                continue;
+            }
+            if line_idx == 0 && matches!(hw.to_ascii_lowercase().as_str(), "headword" | "char" | "character" | "label") {
+                continue;
+            }
+            if !c1.is_empty() {
+                map.insert(c1.to_string(), hw.to_string());
+            }
+            if let Some(stem0) = Path::new(c0).file_stem().and_then(|s| s.to_str()) {
+                if !stem0.is_empty() {
+                    map.entry(stem0.to_string()).or_insert_with(|| hw.to_string());
+                }
+            }
+        } else if cols.len() == 2 {
+            let c0 = cols[0].trim();
+            let hw = cols[1].trim();
+            if c0.is_empty() || hw.is_empty() {
+                continue;
+            }
+            if line_idx == 0 && matches!(hw.to_ascii_lowercase().as_str(), "headword" | "char" | "character" | "label") {
+                continue;
+            }
+            map.insert(c0.to_string(), hw.to_string());
+            if let Some(stem0) = Path::new(c0).file_stem().and_then(|s| s.to_str()) {
+                if !stem0.is_empty() {
+                    map.entry(stem0.to_string()).or_insert_with(|| hw.to_string());
+                }
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// A segmented candidate glyph region on a woodblock page (bbox in original full-page coordinates).
@@ -174,6 +237,8 @@ pub struct SegmentedComponent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SegmentHit {
     pub page: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headword: Option<String>,
     pub page_path: String,
     pub x: usize,
     pub y: usize,
@@ -441,8 +506,8 @@ pub fn segment_page_components(
                 continue;
             }
 
-            // Extract sharp, un-dilated ink crop inside local_bbox
-            let crop = clean.crop(local_bbox);
+            // Extract sharp, un-dilated ink crop inside local_bbox and strip tiny stray dust specks
+            let crop = remove_dust_specks(&clean.crop(local_bbox));
             let ink_pixels = crop.count_ones();
             if ink_pixels < cfg.min_ink_pixels {
                 continue;
@@ -558,16 +623,25 @@ pub fn scan_woodblock_segments(
     let use_chamfer = cfg.descriptor.chamfer_weight > 0.0;
     let mut queries: Vec<(PathBuf, String, QueryDescriptorSet)> =
         Vec::with_capacity(query_paths.len());
+    let total_queries = query_paths.len();
     for qp in query_paths {
         let qmask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
-        let qdesc =
-            build_query_descriptor_set(&qmask, &cfg.descriptor, cfg.mirror, &effective_angles)
-                .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
         let qname = qp
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("query")
             .to_string();
+        if let Some(ref mask_base) = cfg.save_mask {
+            if let Some((norm_canvas, skel, _, _)) =
+                prepare_canvas_skeleton_and_thick(&qmask, &cfg.descriptor)
+            {
+                let target = resolve_query_sheet_path(mask_base, &qname, total_queries);
+                render_mask_skeleton_preview(&qname, &norm_canvas, &skel, &target)?;
+            }
+        }
+        let qdesc =
+            build_query_descriptor_set(&qmask, &cfg.descriptor, cfg.mirror, &effective_angles)
+                .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
         queries.push((qp.clone(), qname, qdesc));
     }
 
@@ -589,6 +663,10 @@ pub fn scan_woodblock_segments(
                 .and_then(|s| s.to_str())
                 .unwrap_or("page")
                 .to_string();
+            let page_headword = cfg
+                .manifest
+                .as_ref()
+                .and_then(|m| m.get(&page_name).cloned());
             let page_str = page_path.to_string_lossy().to_string();
             let mut chamfer_scratch = ChamferGrid::new();
 
@@ -619,6 +697,7 @@ pub fn scan_woodblock_segments(
                     );
                     local_map.entry(q_idx).or_default().push(SegmentHit {
                         page: page_name.clone(),
+                        headword: page_headword.clone(),
                         page_path: page_str.clone(),
                         x: comp.bbox.x0,
                         y: comp.bbox.y0,
@@ -994,5 +1073,45 @@ mod tests {
         let written = render_segment_contact_sheets(&report, &sheet_path, 4, 16).unwrap();
         assert_eq!(written, vec![sheet_path.clone()]);
         assert!(sheet_path.exists());
+    }
+
+    #[test]
+    fn test_manifest_tsv_loading_and_headword_labeling() {
+        let dir = tempdir().unwrap();
+        let manifest_path = dir.path().join("manifest.tsv");
+        std::fs::write(
+            &manifest_path,
+            "# comment line\nplate001.jpg\tplate001\t為\t/entry/plate001.htm\nplate002.jpg\tplate002\t長\nshort_key\t德\n",
+        )
+        .unwrap();
+
+        let map = load_headword_manifest(&manifest_path).unwrap();
+        assert_eq!(map.get("plate001").map(String::as_str), Some("為"));
+        assert_eq!(map.get("plate002").map(String::as_str), Some("長"));
+        assert_eq!(map.get("short_key").map(String::as_str), Some("德"));
+
+        // Verify end-to-end propagation into SegmentHit JSON + save_mask preview
+        let pages_dir = dir.path().join("pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+        let mut page = GrayImage::from_pixel(220, 220, Luma([236]));
+        draw_arch(&mut page, 60, 70, 20);
+        page.save(pages_dir.join("plate001.png")).unwrap();
+
+        let mut query = GrayImage::from_pixel(64, 64, Luma([240]));
+        draw_arch(&mut query, 16, 14, 20);
+        let qpath = dir.path().join("glyph_q.png");
+        query.save(&qpath).unwrap();
+
+        let mask_preview = dir.path().join("glyph_mask.png");
+        let cfg = SegmentScanConfig {
+            manifest: Some(map),
+            save_mask: Some(mask_preview.clone()),
+            ..Default::default()
+        };
+        let report = scan_woodblock_segments(&pages_dir, &[qpath], &cfg).unwrap();
+        assert!(mask_preview.exists());
+        let top = &report.results[0].hits[0];
+        assert_eq!(top.page, "plate001");
+        assert_eq!(top.headword.as_deref(), Some("為"));
     }
 }

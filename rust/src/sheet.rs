@@ -3,7 +3,7 @@
 //! Used by `match-codh`, `segment-scan`, and `window-scan` (`--sheet-out`).
 
 use crate::features::format_angle_tag;
-use crate::preprocess::load_image_path;
+use crate::preprocess::{load_image_path, BinaryMask};
 use anyhow::{Context, Result};
 use image::{imageops::FilterType, Rgb, RgbImage};
 use std::collections::HashMap;
@@ -389,6 +389,136 @@ fn ascii_glyph_5x7(ch: char) -> [u8; 7] {
         '°' => [0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00],
         _ => [0x00; 7],
     }
+}
+
+/// Render a side-by-side diagnostic PNG of a preprocessed normalized binary mask and its 1px thinned skeleton.
+///
+/// Used by `--save-mask <PATH>` on `match-codh` and `segment-scan` so counter collapse or broken
+/// skeletons can never hide silently.
+pub fn render_mask_skeleton_preview(
+    label: &str,
+    norm_mask: &BinaryMask,
+    skeleton: &BinaryMask,
+    out_path: &Path,
+) -> Result<()> {
+    let scale: u32 = 4;
+    let mw = (norm_mask.width as u32).max(1) * scale;
+    let mh = (norm_mask.height as u32).max(1) * scale;
+    let sw = (skeleton.width as u32).max(1) * scale;
+    let sh = (skeleton.height as u32).max(1) * scale;
+    let panel_w = mw.max(sw).max(192);
+    let panel_h = mh.max(sh).max(192);
+
+    let pad = 16u32;
+    let header_h = 34u32;
+    let sub_h = 22u32;
+    let total_w = pad * 3 + panel_w * 2;
+    let total_h = header_h + sub_h + panel_h + pad * 2;
+
+    let mut canvas = RgbImage::from_pixel(total_w, total_h, COLOR_BG);
+    let header = format!(
+        "MASK/SKEL: {} ({}x{} INK={} SKEL={})",
+        label,
+        norm_mask.width,
+        norm_mask.height,
+        norm_mask.count_ones(),
+        skeleton.count_ones()
+    );
+    draw_ascii_text(&mut canvas, pad, 12, &header, COLOR_TEXT, 1);
+
+    let left_x = pad;
+    let right_x = pad * 2 + panel_w;
+    let img_y = header_h + sub_h;
+
+    draw_ascii_text(
+        &mut canvas,
+        left_x,
+        header_h + 4,
+        "NORMALIZED MASK",
+        COLOR_SUBTEXT,
+        1,
+    );
+    draw_ascii_text(
+        &mut canvas,
+        right_x,
+        header_h + 4,
+        "1PX SKELETON",
+        COLOR_SUBTEXT,
+        1,
+    );
+
+    // Draw panel backgrounds + borders
+    for &(px, border_col) in &[(left_x, COLOR_ORIG_BORDER), (right_x, COLOR_QUERY_ACCENT)] {
+        for y in img_y..img_y + panel_h {
+            for x in px..px + panel_w {
+                let on_border = x == px
+                    || x + 1 == px + panel_w
+                    || y == img_y
+                    || y + 1 == img_y + panel_h;
+                canvas.put_pixel(x, y, if on_border { border_col } else { COLOR_CARD_BG });
+            }
+        }
+    }
+
+    // Blit normalized mask (black ink on white)
+    let ox_m = left_x + (panel_w.saturating_sub(mw)) / 2;
+    let oy_m = img_y + (panel_h.saturating_sub(mh)) / 2;
+    for y in 0..norm_mask.height {
+        for x in 0..norm_mask.width {
+            if norm_mask.get(x, y) {
+                let bx = ox_m + x as u32 * scale;
+                let by = oy_m + y as u32 * scale;
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let tx = bx + dx;
+                        let ty = by + dy;
+                        if tx < left_x + panel_w && ty < img_y + panel_h {
+                            canvas.put_pixel(tx, ty, Rgb([18, 20, 26]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Blit 1px skeleton (crimson centerline over faint silhouette for easy visual audit)
+    let ox_s = right_x + (panel_w.saturating_sub(sw)) / 2;
+    let oy_s = img_y + (panel_h.saturating_sub(sh)) / 2;
+    for y in 0..norm_mask.height.min(skeleton.height) {
+        for x in 0..norm_mask.width.min(skeleton.width) {
+            let is_skel = skeleton.get(x, y);
+            let is_mask = norm_mask.get(x, y);
+            if !is_skel && !is_mask {
+                continue;
+            }
+            let col = if is_skel {
+                Rgb([205, 32, 32])
+            } else {
+                Rgb([216, 224, 236])
+            };
+            let bx = ox_s + x as u32 * scale;
+            let by = oy_s + y as u32 * scale;
+            for dy in 0..scale {
+                for dx in 0..scale {
+                    let tx = bx + dx;
+                    let ty = by + dy;
+                    if tx < right_x + panel_w && ty < img_y + panel_h {
+                        canvas.put_pixel(tx, ty, col);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    canvas
+        .save(out_path)
+        .with_context(|| format!("failed to save mask preview: {}", out_path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -904,6 +904,7 @@ fn test_cli_v070_preserve_aspect_angles_and_chamfer() {
             zpath.to_str().unwrap(),
             "--mode",
             "full",
+            "--stretch",
             "--json-out",
             codh_stretch_json.to_str().unwrap(),
         ])
@@ -1118,4 +1119,141 @@ fn test_cli_v070_preserve_aspect_angles_and_chamfer() {
     assert!((whit["angle"].as_f64().unwrap() - 10.0).abs() < 1e-3);
     let wcs = whit["chamfer_score"].as_f64().unwrap();
     assert!((0.0..=1.0).contains(&wcs) && wcs > 0.70);
+}
+
+#[test]
+fn test_cli_v080_dedup_zscore_variants_manifest_and_save_mask() {
+    let dir = tempdir().unwrap();
+
+    // 1. CODH match-codh: default letterbox, --dedup-identical, --zscore-books,
+    //    --expected 為 -> 爲 (U+7232) with distinct_char_rank & raw_rank, and --save-mask
+    let q_path = dir.path().join("q_arch.png");
+    std::fs::write(&q_path, make_glyph_png(true, false)).unwrap();
+
+    let zpath = dir.path().join("TE00008_v080.zip");
+    {
+        let f = File::create(&zpath).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        // Exact duplicate across TE00008 & TE00015 + multi-codepoint alias
+        zw.start_file("TE00008/characters/U+5217/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(true, false)).unwrap();
+        zw.start_file("TE00015/characters/U+5217/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(true, false)).unwrap();
+        zw.start_file("TE00008/characters/U+8FE3/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(true, false)).unwrap();
+        // Orthodox variant 爲 (U+7232) queried via --expected 為
+        zw.start_file("TE00032/characters/U+7232/003.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(false, false)).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let codh_json = dir.path().join("v080_codh.json");
+    let codh_mask = dir.path().join("v080_codh_mask.png");
+    let out_codh = Command::new(epigraphy_bin())
+        .args([
+            "match-codh",
+            "--query",
+            q_path.to_str().unwrap(),
+            "--zips",
+            zpath.to_str().unwrap(),
+            "--expected",
+            "為",
+            "--zscore-books",
+            "--chamfer-weight",
+            "0.45",
+            "--max-per-char",
+            "1",
+            "--save-mask",
+            codh_mask.to_str().unwrap(),
+            "--json-out",
+            codh_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_codh.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_codh.stderr)
+    );
+    assert!(codh_mask.exists());
+    let cdata: Value = serde_json::from_str(&std::fs::read_to_string(&codh_json).unwrap()).unwrap();
+    assert_eq!(cdata["preserve_aspect"], true);
+    assert_eq!(cdata["dedup_identical"], true);
+    assert_eq!(cdata["zscore_books"], true);
+    assert_eq!(cdata["duplicates_collapsed"], 2);
+    assert_eq!(cdata["expected_rank"]["char"], "爲");
+    assert_eq!(cdata["expected_rank"]["codepoint"], "U+7232");
+    assert_eq!(cdata["expected_rank"]["distinct_char_rank"], 2);
+    assert_eq!(cdata["expected_rank"]["raw_rank"], 2);
+    assert!(cdata["matches"][0]["z_score"].is_number());
+    assert_eq!(cdata["matches"][0]["aliases"].as_array().unwrap().len(), 2);
+
+    // 2. segment-scan with --manifest <TSV> and --save-mask <PATH>
+    let pages_dir = dir.path().join("pages");
+    std::fs::create_dir_all(&pages_dir).unwrap();
+    let mut page = GrayImage::from_pixel(220, 220, Luma([236]));
+    for y in 70..74 {
+        for x in 60..92 {
+            page.put_pixel(x, y, Luma([20]));
+        }
+    }
+    for y in 74..106 {
+        for x in 60..64 {
+            page.put_pixel(x, y, Luma([20]));
+        }
+        for x in 88..92 {
+            page.put_pixel(x, y, Luma([20]));
+        }
+        for x in 74..78 {
+            page.put_pixel(x, y, Luma([20]));
+        }
+    }
+    for y in 88..92 {
+        for x in 64..88 {
+            page.put_pixel(x, y, Luma([20]));
+        }
+    }
+    page.save(pages_dir.join("plate001.png")).unwrap();
+
+    let manifest_path = dir.path().join("manifest.tsv");
+    std::fs::write(&manifest_path, "plate001.jpg\tplate001\t為\t/entry/plate001.htm\n").unwrap();
+
+    let seg_json = dir.path().join("v080_seg.json");
+    let seg_mask = dir.path().join("v080_seg_mask.png");
+    let out_seg = Command::new(epigraphy_bin())
+        .args([
+            "segment-scan",
+            "--pages-dir",
+            pages_dir.to_str().unwrap(),
+            "--query",
+            q_path.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--save-mask",
+            seg_mask.to_str().unwrap(),
+            "--json-out",
+            seg_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_seg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_seg.stderr)
+    );
+    let stdout_seg = String::from_utf8_lossy(&out_seg.stdout);
+    assert!(
+        stdout_seg.contains("plate001 [為]"),
+        "expected `plate001 [為]` in stdout, got:\n{stdout_seg}"
+    );
+    assert!(seg_mask.exists());
+    let sdata: Value = serde_json::from_str(&std::fs::read_to_string(&seg_json).unwrap()).unwrap();
+    assert_eq!(sdata["preserve_aspect"], true);
+    assert_eq!(sdata["results"][0]["hits"][0]["page"], "plate001");
+    assert_eq!(sdata["results"][0]["hits"][0]["headword"], "為");
 }

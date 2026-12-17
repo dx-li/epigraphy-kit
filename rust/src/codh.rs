@@ -1,8 +1,9 @@
 //! Parallel `rayon` ROIS-DS CODH *Tensho* ZIP archive scanner and native Rust contact-sheet renderer.
 
 use crate::descriptor::{
-    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer, score_candidate_set,
-    DescriptorConfig, MatchMode, QueryDescriptorSet,
+    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer,
+    prepare_canvas_skeleton_and_thick, score_candidate_set, DescriptorConfig, MatchMode,
+    QueryDescriptorSet,
 };
 use crate::features::{format_angle_short, ChamferGrid};
 use crate::preprocess::{
@@ -10,9 +11,10 @@ use crate::preprocess::{
     load_image_path, tight_bbox, ArtifactExtractConfig, BinarizeConfig, BinaryMask,
 };
 use crate::sheet::{
-    draw_ascii_text, paste_tile_card, COLOR_BG, COLOR_MIRROR_BORDER, COLOR_ORIG_BORDER,
-    COLOR_QUERY_ACCENT, COLOR_QUERY_BORDER, COLOR_TEXT,
+    draw_ascii_text, paste_tile_card, render_mask_skeleton_preview, COLOR_BG, COLOR_MIRROR_BORDER,
+    COLOR_ORIG_BORDER, COLOR_QUERY_ACCENT, COLOR_QUERY_BORDER, COLOR_TEXT,
 };
+use crate::variants::chars_equivalent;
 use anyhow::{anyhow, Context, Result};
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
@@ -138,6 +140,8 @@ pub struct CodhHit {
     pub zip_path: String,
     pub member: String,
     pub score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_score: Option<f32>,
     pub full_score: f32,
     pub top_score: f32,
     pub bot_score: f32,
@@ -148,15 +152,28 @@ pub struct CodhHit {
     pub angle: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chamfer_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(skip)]
+    pub mask_hash: u64,
 }
 
-/// Calibration rank info for an optional expected character.
+/// Calibration rank info for an optional expected character (variant-alias aware).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExpectedRankInfo {
     pub char: String,
     pub codepoint: String,
+    /// Distinct-character rank (1-based, post-dedup; equals position when `--max-per-char 1`).
     pub rank: usize,
+    /// Raw 1-based rank among all deduped hits before `--max-per-char` filtering.
+    #[serde(default)]
+    pub raw_rank: usize,
+    /// Distinct-character 1-based rank (number of distinct characters ahead + 1).
+    #[serde(default)]
+    pub distinct_char_rank: usize,
     pub score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_score: Option<f32>,
     pub book_id: String,
     pub book_name: String,
     #[serde(default)]
@@ -181,6 +198,12 @@ pub struct CodhScanReport {
     pub chamfer_weight: f32,
     pub top_weight: f32,
     pub bot_weight: f32,
+    #[serde(default)]
+    pub dedup_identical: bool,
+    #[serde(default)]
+    pub zscore_books: bool,
+    #[serde(default)]
+    pub duplicates_collapsed: usize,
     pub scanned_entries: usize,
     pub valid_glyphs: usize,
     pub filtered_out: usize,
@@ -201,6 +224,12 @@ pub struct CodhScanConfig {
     pub mirror: bool,
     /// Query rotation angles in degrees to precompute once before scanning (default: `[0.0]`).
     pub angles: Vec<f32>,
+    /// Deduplicate hits with identical normalized mask hash or identical quantized score tuple (default: `true`).
+    pub dedup_identical: bool,
+    /// Normalize scores per book_id via z-score (`(score - mean) / std` for books with >= 30 valid glyphs) and rank by z-score.
+    pub zscore_books: bool,
+    /// Optional path to dump a side-by-side PNG of the preprocessed normalized mask + 1px skeleton.
+    pub save_mask: Option<PathBuf>,
     pub chunk_size: usize,
     pub min_fill_ratio: f32,
     pub max_fill_ratio: f32,
@@ -220,6 +249,9 @@ impl Default for CodhScanConfig {
             color_query: false,
             mirror: false,
             angles: vec![0.0],
+            dedup_identical: true,
+            zscore_books: false,
+            save_mask: None,
             chunk_size: 256,
             min_fill_ratio: 0.015,
             max_fill_ratio: 0.68,
@@ -292,6 +324,17 @@ pub fn scan_codh_zips(
     cfg.descriptor.validate_weights()?;
 
     let query_mask = extract_query_mask_from_path(query_path, cfg.color_query, &cfg.binarize)?;
+    if let Some(ref mask_out) = cfg.save_mask {
+        if let Some((norm_canvas, skel, _, _)) =
+            prepare_canvas_skeleton_and_thick(&query_mask, &cfg.descriptor)
+        {
+            let qlabel = query_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("QUERY");
+            render_mask_skeleton_preview(qlabel, &norm_canvas, &skel, mask_out)?;
+        }
+    }
     let effective_angles: Vec<f32> = if cfg.angles.is_empty() {
         vec![0.0]
     } else {
@@ -438,6 +481,7 @@ pub fn scan_codh_zips(
                     zip_path: entry.zip_path.to_string_lossy().to_string(),
                     member: entry.member.clone(),
                     score: (bd.score * 10000.0).round() / 10000.0,
+                    z_score: None,
                     full_score: (bd.full_score * 10000.0).round() / 10000.0,
                     top_score: (bd.top_score * 10000.0).round() / 10000.0,
                     bot_score: (bd.bot_score * 10000.0).round() / 10000.0,
@@ -445,6 +489,8 @@ pub fn scan_codh_zips(
                     mirrored: bd.mirrored,
                     angle: bd.angle,
                     chamfer_score: bd.chamfer_score.map(|c| (c * 10000.0).round() / 10000.0),
+                    aliases: Vec::new(),
+                    mask_hash: desc.mask_hash,
                 });
             }
             local_hits
@@ -452,31 +498,78 @@ pub fn scan_codh_zips(
         .collect();
 
     let mut all_hits: Vec<CodhHit> = chunk_hits.into_iter().flatten().collect();
-    all_hits.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-    // Optional calibration rank check
+    // Optional per-book z-score normalization (neutralizes thin red-ink / woodblock contrast bias)
+    if cfg.zscore_books && !all_hits.is_empty() {
+        apply_per_book_zscores(&mut all_hits, 30);
+    }
+
+    // Deterministic ranking sort (by z-score when --zscore-books is active, else raw score)
+    if cfg.zscore_books {
+        all_hits.sort_by(|a, b| {
+            let za = a.z_score.unwrap_or(f32::NEG_INFINITY);
+            let zb = b.z_score.unwrap_or(f32::NEG_INFINITY);
+            zb.total_cmp(&za)
+                .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| a.book_id.cmp(&b.book_id))
+                .then_with(|| a.member.cmp(&b.member))
+        });
+    } else {
+        all_hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.book_id.cmp(&b.book_id))
+                .then_with(|| a.member.cmp(&b.member))
+        });
+    }
+
+    // Optional duplicate-glyph deduplication (identical mask hash or identical quantized score tuple)
+    let (deduped_hits, alias_char_lists, duplicates_collapsed) = if cfg.dedup_identical {
+        deduplicate_identical_hits(all_hits)
+    } else {
+        let n = all_hits.len();
+        (all_hits, vec![Vec::new(); n], 0usize)
+    };
+
+    // Optional calibration rank check (variant-alias aware, reporting both raw_rank and distinct_char_rank)
     let expected_rank = expected_char.and_then(|target| {
-        let target_s = target.to_string();
-        all_hits
-            .iter()
-            .enumerate()
-            .find(|(_, h)| h.char == target_s)
-            .map(|(idx, h)| ExpectedRankInfo {
-                char: h.char.clone(),
-                codepoint: h.codepoint.clone(),
-                rank: idx + 1,
-                score: h.score,
-                book_id: h.book_id.clone(),
-                book_name: h.book_name.clone(),
-                mirrored: h.mirrored,
-                angle: h.angle,
-            })
+        let mut seen_distinct: HashSet<&str> = HashSet::new();
+        for (idx, h) in deduped_hits.iter().enumerate() {
+            let primary_match = h
+                .char
+                .chars()
+                .next()
+                .map(|c| chars_equivalent(c, target))
+                .unwrap_or(false);
+            let alias_match = alias_char_lists[idx]
+                .iter()
+                .any(|&ac| chars_equivalent(ac, target));
+            if primary_match || alias_match {
+                let raw_rank = idx + 1;
+                let distinct_char_rank = seen_distinct.len() + 1;
+                return Some(ExpectedRankInfo {
+                    char: h.char.clone(),
+                    codepoint: h.codepoint.clone(),
+                    rank: distinct_char_rank,
+                    raw_rank,
+                    distinct_char_rank,
+                    score: h.score,
+                    z_score: h.z_score,
+                    book_id: h.book_id.clone(),
+                    book_name: h.book_name.clone(),
+                    mirrored: h.mirrored,
+                    angle: h.angle,
+                });
+            }
+            seen_distinct.insert(h.char.as_str());
+        }
+        None
     });
 
     // Apply max_per_char deduplication & top_k truncation
-    let mut selected = Vec::with_capacity(cfg.top_k.min(all_hits.len()));
+    let mut selected = Vec::with_capacity(cfg.top_k.min(deduped_hits.len()));
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for hit in all_hits {
+    for hit in deduped_hits {
         if cfg.max_per_char > 0 {
             let cnt = counts.entry(hit.char.clone()).or_insert(0);
             if *cnt >= cfg.max_per_char {
@@ -509,6 +602,9 @@ pub fn scan_codh_zips(
         chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,
         bot_weight: cfg.descriptor.bot_weight,
+        dedup_identical: cfg.dedup_identical,
+        zscore_books: cfg.zscore_books,
+        duplicates_collapsed,
         scanned_entries: total_entries,
         valid_glyphs,
         filtered_out,
@@ -517,6 +613,118 @@ pub fn scan_codh_zips(
         expected_rank,
         matches: selected,
     })
+}
+
+/// Compute per-book `(mean, std)` across all valid glyphs in each `book_id` (when a book has
+/// `>= min_book_glyphs` valid glyphs, falling back to global `(mean, std)` for smaller books)
+/// and populate `hit.z_score` on every hit.
+pub fn apply_per_book_zscores(hits: &mut [CodhHit], min_book_glyphs: usize) {
+    if hits.is_empty() {
+        return;
+    }
+    let mut book_stats: HashMap<String, (usize, f64, f64)> = HashMap::new();
+    let mut g_n = 0usize;
+    let mut g_sum = 0.0f64;
+    let mut g_sq = 0.0f64;
+
+    for h in hits.iter() {
+        let s = h.score as f64;
+        g_n += 1;
+        g_sum += s;
+        g_sq += s * s;
+        let entry = book_stats
+            .entry(h.book_id.clone())
+            .or_insert((0usize, 0.0f64, 0.0f64));
+        entry.0 += 1;
+        entry.1 += s;
+        entry.2 += s * s;
+    }
+
+    let g_mean = g_sum / g_n.max(1) as f64;
+    let g_std = ((g_sq / g_n.max(1) as f64) - g_mean * g_mean)
+        .max(0.0)
+        .sqrt();
+
+    let mut book_params: HashMap<String, (f64, f64)> = HashMap::with_capacity(book_stats.len());
+    for (bid, (n, sum, sq)) in book_stats {
+        if n >= min_book_glyphs {
+            let mean = sum / n as f64;
+            let std = ((sq / n as f64) - mean * mean).max(0.0).sqrt();
+            if std > 1e-6 {
+                book_params.insert(bid, (mean, std));
+                continue;
+            }
+        }
+        book_params.insert(bid, (g_mean, g_std));
+    }
+
+    for h in hits.iter_mut() {
+        let (mean, std) = book_params
+            .get(&h.book_id)
+            .copied()
+            .unwrap_or((g_mean, g_std));
+        let z = if std > 1e-6 {
+            ((h.score as f64 - mean) / std) as f32
+        } else {
+            0.0
+        };
+        h.z_score = Some((z * 10000.0).round() / 10000.0);
+    }
+}
+
+/// Deduplicate sorted CODH hits with identical 64-bit normalized mask hash OR identical
+/// quantized `(full_score, top_score, bot_score, chamfer_score)` tuple, keeping the first
+/// (highest-priority) entry and recording collapsed aliases in `aliases`.
+pub fn deduplicate_identical_hits(hits: Vec<CodhHit>) -> (Vec<CodhHit>, Vec<Vec<char>>, usize) {
+    let mut kept: Vec<CodhHit> = Vec::with_capacity(hits.len());
+    let mut alias_chars: Vec<Vec<char>> = Vec::with_capacity(hits.len());
+    let mut seen_hash: HashMap<u64, usize> = HashMap::new();
+    let mut seen_scores: HashMap<(i32, i32, i32, i32), usize> = HashMap::new();
+    let mut collapsed = 0usize;
+
+    for hit in hits {
+        let q_scores = (
+            (hit.full_score * 10000.0).round() as i32,
+            (hit.top_score * 10000.0).round() as i32,
+            (hit.bot_score * 10000.0).round() as i32,
+            hit.chamfer_score
+                .map(|c| (c * 10000.0).round() as i32)
+                .unwrap_or(i32::MIN),
+        );
+
+        let existing = if hit.mask_hash != 0 {
+            seen_hash
+                .get(&hit.mask_hash)
+                .copied()
+                .or_else(|| seen_scores.get(&q_scores).copied())
+        } else {
+            seen_scores.get(&q_scores).copied()
+        };
+
+        if let Some(keeper_idx) = existing {
+            collapsed += 1;
+            let alias_tag = format!("{}[{}]", hit.char, hit.book_id);
+            let keeper = &mut kept[keeper_idx];
+            if !keeper.aliases.contains(&alias_tag) {
+                keeper.aliases.push(alias_tag);
+            }
+            if let Some(ch) = hit.char.chars().next() {
+                if !alias_chars[keeper_idx].contains(&ch) {
+                    alias_chars[keeper_idx].push(ch);
+                }
+            }
+        } else {
+            let idx = kept.len();
+            if hit.mask_hash != 0 {
+                seen_hash.insert(hit.mask_hash, idx);
+            }
+            seen_scores.insert(q_scores, idx);
+            kept.push(hit);
+            alias_chars.push(Vec::new());
+        }
+    }
+
+    (kept, alias_chars, collapsed)
 }
 
 /// Render a visual contact-sheet PNG directly in Rust (query + top matched glyphs from ZIPs).
@@ -818,5 +1026,107 @@ mod tests {
         assert!(report.matches[0].mirrored);
         assert!(report.matches[0].score > 0.88);
         assert!(report.expected_rank.as_ref().unwrap().mirrored);
+    }
+
+    #[test]
+    fn test_codh_dedup_identical_variant_alias_and_distinct_rank() {
+        let dir = tempdir().unwrap();
+        let query_path = dir.path().join("q_arch.png");
+        std::fs::write(&query_path, make_glyph_png("arch", false)).unwrap();
+
+        let zip_path = dir.path().join("TE00008.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            // Two identical mirror-archive copies of distractor U+5217 (列) and multi-codepoint U+8FE3 (迣)
+            // using the exact same arch PNG so they rank #1, plus 2 extra distinct variants of distractor X
+            zw.start_file("TE00008/characters/U+5217/001.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("arch", false)).unwrap();
+            zw.start_file("TE00015/characters/U+5217/001.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("arch", false)).unwrap();
+            zw.start_file("TE00008/characters/U+8FE3/002.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("arch", false)).unwrap();
+
+            // Target stored as orthodox CODH variant 爲 (U+7232), queried with `--expected 為` (U+70BA)
+            zw.start_file("TE00032/characters/U+7232/003.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross_x", false)).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let mask_out = dir.path().join("query_mask.png");
+        let cfg = CodhScanConfig {
+            dedup_identical: true,
+            max_per_char: 1,
+            top_k: 10,
+            save_mask: Some(mask_out.clone()),
+            ..Default::default()
+        };
+        let report =
+            scan_codh_zips(&query_path, &[zip_path], None, Some('為'), &cfg).unwrap();
+        assert!(mask_out.exists(), "save_mask should write preview PNG");
+        assert!(report.dedup_identical);
+        assert_eq!(report.duplicates_collapsed, 2);
+        assert_eq!(report.matches.len(), 2);
+        assert_eq!(report.matches[0].aliases.len(), 2);
+
+        let exp = report
+            .expected_rank
+            .as_ref()
+            .expect("expected 為 should match orthodox variant 爲 (U+7232)");
+        assert_eq!(exp.char, "爲");
+        assert_eq!(exp.codepoint, "U+7232");
+        assert_eq!(exp.raw_rank, 2);
+        assert_eq!(exp.distinct_char_rank, 2);
+        assert_eq!(exp.rank, 2);
+    }
+
+    #[test]
+    fn test_apply_per_book_zscores_neutralizes_book_inflation() {
+        let make_hit = |ch: &str, book: &str, score: f32| CodhHit {
+            char: ch.to_string(),
+            codepoint: "U+4E00".to_string(),
+            book_id: book.to_string(),
+            book_name: book.to_string(),
+            zip_path: String::new(),
+            member: format!("{book}_{ch}.png"),
+            score,
+            z_score: None,
+            full_score: score,
+            top_score: score,
+            bot_score: score,
+            aspect: 1.0,
+            mirrored: false,
+            angle: 0.0,
+            chamfer_score: None,
+            aliases: Vec::new(),
+            mask_hash: 0,
+        };
+
+        // Book A (inflated red-ink book): 35 glyphs centered around 0.65 ± 0.03, top glyph at 0.72 (+2.3σ)
+        // Book B (black woodblock book): 35 glyphs centered around 0.55 ± 0.03, true match at 0.70 (+5.0σ!)
+        let mut hits = Vec::new();
+        for i in 0..34 {
+            let delta = ((i % 7) as f32 - 3.0) * 0.01;
+            hits.push(make_hit("甲", "TE00001", 0.65 + delta));
+            hits.push(make_hit("乙", "TE00032", 0.55 + delta));
+        }
+        hits.push(make_hit("假", "TE00001", 0.72));
+        hits.push(make_hit("爲", "TE00032", 0.70));
+
+        apply_per_book_zscores(&mut hits, 30);
+        hits.sort_by(|a, b| {
+            b.z_score
+                .unwrap_or(f32::NEG_INFINITY)
+                .total_cmp(&a.z_score.unwrap_or(f32::NEG_INFINITY))
+        });
+
+        // Raw score of 假 (0.72) > 爲 (0.70), but per-book z-score puts 爲 #1!
+        assert_eq!(hits[0].char, "爲");
+        assert!(hits[0].z_score.unwrap() > hits[1].z_score.unwrap() + 1.0);
     }
 }

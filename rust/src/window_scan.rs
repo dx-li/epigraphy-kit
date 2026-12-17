@@ -382,6 +382,7 @@ fn score_window_against_queries(
                 has_bot: false,
                 bands: None,
                 aspect,
+                mask_hash: 0,
             };
             if !use_chamfer {
                 return Some(
@@ -431,6 +432,7 @@ fn score_window_against_queries(
                 has_bot: false,
                 bands: None,
                 aspect,
+                mask_hash: 0,
             };
             if !use_chamfer {
                 return Some(
@@ -482,6 +484,7 @@ fn score_window_against_queries(
                 has_bot: true,
                 bands: None,
                 aspect,
+                mask_hash: 0,
             };
             if !use_chamfer {
                 return Some(
@@ -604,6 +607,7 @@ fn score_window_against_queries(
                 has_bot,
                 bands: None,
                 aspect,
+                mask_hash: 0,
             };
             Some(
                 queries

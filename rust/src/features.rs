@@ -1,22 +1,32 @@
-//! Pure-Rust geometric & contour similarity primitives for v0.7.0+:
+//! Pure-Rust geometric & contour similarity primitives for v0.8.0+:
 //! - Bilinear binary-mask rotation with zero-clipping canvas expansion and tight re-cropping
 //! - Comma-separated rotation angle parsing (`--angles -8,0,8`)
-//! - Ultra-fast 2-pass Chamfer (3-4) 2D distance transform on a 32×32 skeleton grid
-//!   with zero heap allocation in candidate scoring hot loops.
+//! - Ultra-fast 4-orientation (`0°, 45°, 90°, 135°`) 2-pass Chamfer (3-4) 2D distance transform
+//!   on a 32×32 skeleton grid with foreground-density-ratio hubness guard and zero heap allocation
+//!   in candidate scoring hot loops.
 
 use crate::preprocess::{tight_bbox, BinaryMask};
 use anyhow::{anyhow, Result};
 
 /// Grid dimension (`32 x 32`) for the fast 2-pass Chamfer (3-4) distance transform.
 pub const CHAMFER_SIZE: usize = 32;
-/// Total pixel count (`1024`) in a `ChamferGrid`.
+/// Total pixel count (`1024`) in a single orientation plane of a `ChamferGrid`.
 pub const CHAMFER_LEN: usize = CHAMFER_SIZE * CHAMFER_SIZE;
+/// Number of undirected tangent orientation planes (`0°, 45°, 90°, 135°`).
+pub const CHAMFER_BINS: usize = 4;
 /// Default exponential decay sigma (in grid pixels) mapping bidirectional Chamfer distance to `[0, 1]`.
 pub const CHAMFER_SIGMA: f32 = 3.5;
 
 const CHAMFER_INF: u16 = 30_000;
 const CHAMFER_ORTHO: u16 = 3;
 const CHAMFER_DIAG: u16 = 4;
+/// Penalty (in 3-4 Chamfer integer units = 16.0 grid pixels) when neither the same nor an
+/// adjacent (`±45°`) orientation bin matches.
+const CHAMFER_MISSING_PENALTY: u16 = 48;
+/// Circular angular transition cost (in 3-4 Chamfer integer units = 3.0 grid pixels) for
+/// matching an adjacent `±45°` tangent bin (prevents staircase-pixel cliff effects on slightly
+/// slanted hand-carved strokes while keeping orthogonal `90°` strokes strongly separated).
+const CHAMFER_ADJ_PENALTY: u16 = 9;
 
 /// Parse a comma- or whitespace-separated list of rotation angles in degrees (e.g. `"-8,0,8"`).
 pub fn parse_angles(spec: &str) -> Result<Vec<f32>> {
@@ -163,18 +173,21 @@ pub fn rotate_binary_mask(mask: &BinaryMask, angle_deg: f32) -> BinaryMask {
     }
 }
 
-/// Fixed-size stack/reusable `32 x 32` Chamfer (3-4) distance transform & foreground index list.
+/// Fixed-size stack/reusable 4-orientation (`0°, 45°, 90°, 135°`) `32 x 32` Chamfer (3-4)
+/// distance transform & foreground index buffer.
 ///
 /// Reusing a single `ChamferGrid` per worker thread performs **zero heap allocations**
-/// across millions of candidate evaluations.
+/// across millions of candidate evaluations (`4 × 1024 × 2 = 8 KB` distance planes).
 #[derive(Clone, Debug)]
 pub struct ChamferGrid {
-    /// 2-pass Chamfer (3-4) distances in units of `1/3` grid pixel.
-    pub dist: [u16; CHAMFER_LEN],
-    /// Compact list of foreground pixel indices (`0..CHAMFER_LEN`).
-    pub fg_indices: [u16; CHAMFER_LEN],
-    /// Number of valid entries in `fg_indices`.
-    pub fg_len: usize,
+    /// 2-pass Chamfer (3-4) distances in units of `1/3` grid pixel per orientation bin.
+    pub dist: [[u16; CHAMFER_LEN]; CHAMFER_BINS],
+    /// Compact lists of foreground pixel indices (`0..CHAMFER_LEN`) per orientation bin.
+    pub fg_indices: [[u16; CHAMFER_LEN]; CHAMFER_BINS],
+    /// Number of valid entries in each `fg_indices[bin]`.
+    pub fg_lens: [usize; CHAMFER_BINS],
+    /// Number of unique occupied foreground cells on the `32 x 32` grid (for density-ratio guard).
+    pub unique_fg: usize,
 }
 
 impl Default for ChamferGrid {
@@ -183,18 +196,105 @@ impl Default for ChamferGrid {
     }
 }
 
-impl ChamferGrid {
-    /// Create an empty reusable `ChamferGrid` buffer (no heap allocations).
-    #[inline]
-    pub fn new() -> Self {
-        Self {
-            dist: [CHAMFER_INF; CHAMFER_LEN],
-            fg_indices: [0u16; CHAMFER_LEN],
-            fg_len: 0,
+/// Run an in-place 2-pass 3-4 Chamfer distance transform on a single `32 x 32` plane.
+#[inline]
+fn run_chamfer_2pass(plane: &mut [u16; CHAMFER_LEN]) {
+    // Pass 1 (forward): top-left -> bottom-right
+    for y in 0..CHAMFER_SIZE {
+        let row = y * CHAMFER_SIZE;
+        let prev_row = row.wrapping_sub(CHAMFER_SIZE);
+        for x in 0..CHAMFER_SIZE {
+            let idx = row + x;
+            let mut d = plane[idx];
+            if d == 0 {
+                continue;
+            }
+            if x > 0 {
+                let cand = plane[idx - 1].saturating_add(CHAMFER_ORTHO);
+                if cand < d {
+                    d = cand;
+                }
+            }
+            if y > 0 {
+                let cand = plane[prev_row + x].saturating_add(CHAMFER_ORTHO);
+                if cand < d {
+                    d = cand;
+                }
+                if x > 0 {
+                    let cand = plane[prev_row + x - 1].saturating_add(CHAMFER_DIAG);
+                    if cand < d {
+                        d = cand;
+                    }
+                }
+                if x + 1 < CHAMFER_SIZE {
+                    let cand = plane[prev_row + x + 1].saturating_add(CHAMFER_DIAG);
+                    if cand < d {
+                        d = cand;
+                    }
+                }
+            }
+            plane[idx] = d;
         }
     }
 
-    /// Build a `ChamferGrid` directly from a normalized binary skeleton or foreground mask.
+    // Pass 2 (backward): bottom-right -> top-left
+    for y in (0..CHAMFER_SIZE).rev() {
+        let row = y * CHAMFER_SIZE;
+        let next_row = row + CHAMFER_SIZE;
+        for x in (0..CHAMFER_SIZE).rev() {
+            let idx = row + x;
+            let mut d = plane[idx];
+            if d == 0 {
+                continue;
+            }
+            if x + 1 < CHAMFER_SIZE {
+                let cand = plane[idx + 1].saturating_add(CHAMFER_ORTHO);
+                if cand < d {
+                    d = cand;
+                }
+            }
+            if y + 1 < CHAMFER_SIZE {
+                let cand = plane[next_row + x].saturating_add(CHAMFER_ORTHO);
+                if cand < d {
+                    d = cand;
+                }
+                if x + 1 < CHAMFER_SIZE {
+                    let cand = plane[next_row + x + 1].saturating_add(CHAMFER_DIAG);
+                    if cand < d {
+                        d = cand;
+                    }
+                }
+                if x > 0 {
+                    let cand = plane[next_row + x - 1].saturating_add(CHAMFER_DIAG);
+                    if cand < d {
+                        d = cand;
+                    }
+                }
+            }
+            plane[idx] = d;
+        }
+    }
+}
+
+impl ChamferGrid {
+    /// Create an empty reusable 4-orientation `ChamferGrid` buffer (no heap allocations).
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            dist: [[CHAMFER_INF; CHAMFER_LEN]; CHAMFER_BINS],
+            fg_indices: [[0u16; CHAMFER_LEN]; CHAMFER_BINS],
+            fg_lens: [0; CHAMFER_BINS],
+            unique_fg: 0,
+        }
+    }
+
+    /// Total oriented foreground samples across all 4 tangent bins.
+    #[inline]
+    pub fn total_fg(&self) -> usize {
+        self.fg_lens[0] + self.fg_lens[1] + self.fg_lens[2] + self.fg_lens[3]
+    }
+
+    /// Build a 4-orientation `ChamferGrid` directly from a normalized binary skeleton/foreground mask.
     pub fn from_mask(mask: &BinaryMask) -> Self {
         let mut grid = Self::new();
         grid.build_from_mask(mask);
@@ -202,10 +302,14 @@ impl ChamferGrid {
     }
 
     /// Populate this reusable buffer in-place from a normalized binary skeleton/foreground mask
-    /// using an ultra-fast 2-pass Chamfer (3-4) distance transform (`O(32*32)`, zero allocation).
+    /// using 3×3 neighborhood tangent binning (`0°, 45°, 90°, 135°`) and 4 ultra-fast 2-pass
+    /// Chamfer (3-4) distance transforms (`O(4 * 32 * 32)`, zero heap allocation).
     pub fn build_from_mask(&mut self, mask: &BinaryMask) {
-        self.dist.fill(CHAMFER_INF);
-        self.fg_len = 0;
+        for bin in 0..CHAMFER_BINS {
+            self.dist[bin].fill(CHAMFER_INF);
+            self.fg_lens[bin] = 0;
+        }
+        self.unique_fg = 0;
 
         let w = mask.width;
         let h = mask.height;
@@ -213,142 +317,215 @@ impl ChamferGrid {
             return;
         }
 
-        // Downsample onto 32x32 grid via pixel projection so thin 1px skeleton strokes never drop out
-        if w == CHAMFER_SIZE && h == CHAMFER_SIZE {
-            for idx in 0..CHAMFER_LEN {
-                if mask.data[idx] != 0 {
-                    self.dist[idx] = 0;
+        let mut unique_occ = [0u8; CHAMFER_LEN];
+
+        // Classify each foreground skeleton pixel into tangent bins from its 3x3 neighborhood
+        // and project onto the 32x32 grid so thin 1px strokes never drop out.
+        for sy in 0..h {
+            let dy = (sy * CHAMFER_SIZE) / h;
+            let dst_row = dy * CHAMFER_SIZE;
+            let row_c = &mask.data[sy * w..(sy + 1) * w];
+            let has_up = sy > 0;
+            let has_dn = sy + 1 < h;
+            let row_u = if has_up {
+                &mask.data[(sy - 1) * w..sy * w]
+            } else {
+                row_c
+            };
+            let row_d = if has_dn {
+                &mask.data[(sy + 1) * w..(sy + 2) * w]
+            } else {
+                row_c
+            };
+
+            for sx in 0..w {
+                if row_c[sx] == 0 {
+                    continue;
                 }
-            }
-        } else {
-            for sy in 0..h {
-                let dy = (sy * CHAMFER_SIZE) / h;
-                let dst_row = dy * CHAMFER_SIZE;
-                let src_row = &mask.data[sy * w..(sy + 1) * w];
-                for sx in 0..w {
-                    if src_row[sx] != 0 {
-                        let dx = (sx * CHAMFER_SIZE) / w;
-                        self.dist[dst_row + dx] = 0;
+                let dx = (sx * CHAMFER_SIZE) / w;
+                let dst_idx = dst_row + dx;
+                unique_occ[dst_idx] = 1;
+
+                let has_l = sx > 0;
+                let has_r = sx + 1 < w;
+
+                let l = u8::from(has_l && row_c[sx - 1] != 0);
+                let r = u8::from(has_r && row_c[sx + 1] != 0);
+                let u = u8::from(has_up && row_u[sx] != 0);
+                let d = u8::from(has_dn && row_d[sx] != 0);
+                let tr = u8::from(has_up && has_r && row_u[sx + 1] != 0);
+                let bl = u8::from(has_dn && has_l && row_d[sx - 1] != 0);
+                let tl = u8::from(has_up && has_l && row_u[sx - 1] != 0);
+                let br = u8::from(has_dn && has_r && row_d[sx + 1] != 0);
+
+                let h_vote = l + r;       // 0° horizontal
+                let d45_vote = tr + bl;   // 45° diagonal (/)
+                let v_vote = u + d;       // 90° vertical
+                let d135_vote = tl + br;  // 135° diagonal (\)
+
+                let neighbors = h_vote + d45_vote + v_vote + d135_vote;
+                // Ignore solid-interior pixels (neighbors >= 7) so unthinned blobs cannot flood all 4 bins
+                if neighbors == 0 || neighbors >= 7 {
+                    continue;
+                }
+
+                let votes = [h_vote, d45_vote, v_vote, d135_vote];
+                let max_v = h_vote.max(d45_vote).max(v_vote).max(d135_vote);
+                let tie_count = votes.iter().filter(|&&v| v == max_v).count();
+                if tie_count <= 2 {
+                    for bin in 0..CHAMFER_BINS {
+                        if votes[bin] == max_v {
+                            self.dist[bin][dst_idx] = 0;
+                        }
                     }
                 }
             }
         }
 
-        // Collect compact foreground indices
-        for idx in 0..CHAMFER_LEN {
-            if self.dist[idx] == 0 {
-                self.fg_indices[self.fg_len] = idx as u16;
-                self.fg_len += 1;
-            }
+        let mut ufg = 0usize;
+        for &occ in &unique_occ {
+            ufg += occ as usize;
         }
-        if self.fg_len == 0 {
+        self.unique_fg = ufg;
+        if ufg == 0 {
             return;
         }
 
-        // Pass 1 (forward): top-left -> bottom-right
-        for y in 0..CHAMFER_SIZE {
-            let row = y * CHAMFER_SIZE;
-            let prev_row = row.wrapping_sub(CHAMFER_SIZE);
-            for x in 0..CHAMFER_SIZE {
-                let idx = row + x;
-                let mut d = self.dist[idx];
-                if d == 0 {
-                    continue;
+        // Collect compact foreground indices and compute 2-pass Chamfer DT per orientation bin
+        let mut any_oriented = false;
+        for bin in 0..CHAMFER_BINS {
+            let mut len = 0usize;
+            for idx in 0..CHAMFER_LEN {
+                if self.dist[bin][idx] == 0 {
+                    self.fg_indices[bin][len] = idx as u16;
+                    len += 1;
                 }
-                if x > 0 {
-                    let cand = self.dist[idx - 1].saturating_add(CHAMFER_ORTHO);
-                    if cand < d {
-                        d = cand;
-                    }
-                }
-                if y > 0 {
-                    let cand = self.dist[prev_row + x].saturating_add(CHAMFER_ORTHO);
-                    if cand < d {
-                        d = cand;
-                    }
-                    if x > 0 {
-                        let cand = self.dist[prev_row + x - 1].saturating_add(CHAMFER_DIAG);
-                        if cand < d {
-                            d = cand;
-                        }
-                    }
-                    if x + 1 < CHAMFER_SIZE {
-                        let cand = self.dist[prev_row + x + 1].saturating_add(CHAMFER_DIAG);
-                        if cand < d {
-                            d = cand;
-                        }
-                    }
-                }
-                self.dist[idx] = d;
+            }
+            self.fg_lens[bin] = len;
+            if len > 0 {
+                any_oriented = true;
+                run_chamfer_2pass(&mut self.dist[bin]);
             }
         }
 
-        // Pass 2 (backward): bottom-right -> top-left
-        for y in (0..CHAMFER_SIZE).rev() {
-            let row = y * CHAMFER_SIZE;
-            let next_row = row + CHAMFER_SIZE;
-            for x in (0..CHAMFER_SIZE).rev() {
-                let idx = row + x;
-                let mut d = self.dist[idx];
-                if d == 0 {
-                    continue;
+        // Defensive fallback for degenerate isolated single-pixel masks
+        if !any_oriented {
+            let mut len = 0usize;
+            for idx in 0..CHAMFER_LEN {
+                if unique_occ[idx] != 0 {
+                    self.dist[0][idx] = 0;
+                    self.fg_indices[0][len] = idx as u16;
+                    len += 1;
                 }
-                if x + 1 < CHAMFER_SIZE {
-                    let cand = self.dist[idx + 1].saturating_add(CHAMFER_ORTHO);
-                    if cand < d {
-                        d = cand;
-                    }
-                }
-                if y + 1 < CHAMFER_SIZE {
-                    let cand = self.dist[next_row + x].saturating_add(CHAMFER_ORTHO);
-                    if cand < d {
-                        d = cand;
-                    }
-                    if x + 1 < CHAMFER_SIZE {
-                        let cand = self.dist[next_row + x + 1].saturating_add(CHAMFER_DIAG);
-                        if cand < d {
-                            d = cand;
-                        }
-                    }
-                    if x > 0 {
-                        let cand = self.dist[next_row + x - 1].saturating_add(CHAMFER_DIAG);
-                        if cand < d {
-                            d = cand;
-                        }
-                    }
-                }
-                self.dist[idx] = d;
+            }
+            self.fg_lens[0] = len;
+            if len > 0 {
+                run_chamfer_2pass(&mut self.dist[0]);
             }
         }
     }
 }
 
-/// Symmetric bidirectional Chamfer contour similarity in `[0.0, 1.0]`.
+/// Symmetric bidirectional 4-orientation Chamfer contour similarity in `[0.0, 1.0]`
+/// with a foreground-density-ratio hubness guard.
 ///
-/// Computes `exp(-mean_bidir_dist / sigma)` where `mean_bidir_dist` is the symmetric average
-/// of the mean 3-4 Chamfer distance from `a`'s foreground pixels to `b` and from `b`'s
-/// foreground pixels to `a`.
+/// Computes orientation-matched bidirectional 3-4 Chamfer distance across the 4 tangent
+/// planes (`0°, 45°, 90°, 135°`), maps `exp(-mean_bidir_dist / sigma)`, and applies a
+/// symmetric foreground-density-ratio guard so dense blobs cannot cheat sparse queries.
 #[inline]
 pub fn chamfer_similarity(a: &ChamferGrid, b: &ChamferGrid, sigma: f32) -> f32 {
-    if a.fg_len == 0 || b.fg_len == 0 {
+    let tot_a = a.total_fg();
+    let tot_b = b.total_fg();
+    if tot_a == 0 || tot_b == 0 || a.unique_fg == 0 || b.unique_fg == 0 {
         return 0.0;
     }
 
     let mut sum_ab = 0u32;
-    for &idx in &a.fg_indices[..a.fg_len] {
-        sum_ab += b.dist[idx as usize] as u32;
-    }
-
     let mut sum_ba = 0u32;
-    for &idx in &b.fg_indices[..b.fg_len] {
-        sum_ba += a.dist[idx as usize] as u32;
+
+    for bin in 0..CHAMFER_BINS {
+        let prev_bin = (bin + CHAMFER_BINS - 1) & 3;
+        let next_bin = (bin + 1) & 3;
+
+        let la = a.fg_lens[bin];
+        if la > 0 {
+            let b_has_same = b.fg_lens[bin] > 0;
+            let b_has_prev = b.fg_lens[prev_bin] > 0;
+            let b_has_next = b.fg_lens[next_bin] > 0;
+            if b_has_same || b_has_prev || b_has_next {
+                let d_same = &b.dist[bin];
+                let d_prev = &b.dist[prev_bin];
+                let d_next = &b.dist[next_bin];
+                for &idx in &a.fg_indices[bin][..la] {
+                    let i = idx as usize;
+                    let mut best = CHAMFER_MISSING_PENALTY;
+                    if b_has_same {
+                        best = best.min(d_same[i]);
+                    }
+                    if b_has_prev {
+                        best = best.min(d_prev[i].saturating_add(CHAMFER_ADJ_PENALTY));
+                    }
+                    if b_has_next {
+                        best = best.min(d_next[i].saturating_add(CHAMFER_ADJ_PENALTY));
+                    }
+                    sum_ab += best as u32;
+                }
+            } else {
+                sum_ab += (la as u32) * (CHAMFER_MISSING_PENALTY as u32);
+            }
+        }
+
+        let lb = b.fg_lens[bin];
+        if lb > 0 {
+            let a_has_same = a.fg_lens[bin] > 0;
+            let a_has_prev = a.fg_lens[prev_bin] > 0;
+            let a_has_next = a.fg_lens[next_bin] > 0;
+            if a_has_same || a_has_prev || a_has_next {
+                let d_same = &a.dist[bin];
+                let d_prev = &a.dist[prev_bin];
+                let d_next = &a.dist[next_bin];
+                for &idx in &b.fg_indices[bin][..lb] {
+                    let i = idx as usize;
+                    let mut best = CHAMFER_MISSING_PENALTY;
+                    if a_has_same {
+                        best = best.min(d_same[i]);
+                    }
+                    if a_has_prev {
+                        best = best.min(d_prev[i].saturating_add(CHAMFER_ADJ_PENALTY));
+                    }
+                    if a_has_next {
+                        best = best.min(d_next[i].saturating_add(CHAMFER_ADJ_PENALTY));
+                    }
+                    sum_ba += best as u32;
+                }
+            } else {
+                sum_ba += (lb as u32) * (CHAMFER_MISSING_PENALTY as u32);
+            }
+        }
     }
 
     // Divide by 3.0 to convert from 3-4 Chamfer integer units back to grid pixels
-    let mean_ab = (sum_ab as f32) / (3.0 * a.fg_len as f32);
-    let mean_ba = (sum_ba as f32) / (3.0 * b.fg_len as f32);
+    let mean_ab = (sum_ab as f32) / (3.0 * tot_a as f32);
+    let mean_ba = (sum_ba as f32) / (3.0 * tot_b as f32);
     let mean_bidir = 0.5 * (mean_ab + mean_ba);
-    (-mean_bidir / sigma.max(1e-3)).exp().clamp(0.0, 1.0)
+    let base_sim = (-mean_bidir / sigma.max(1e-3)).exp().clamp(0.0, 1.0);
+
+    // Symmetric foreground-density-ratio guard: neutral up to ~1.33x stroke-length difference,
+    // smoothly tapering and strongly clamping extreme (>2.2x) dense-blob hubness mismatches.
+    let min_fg = a.unique_fg.min(b.unique_fg) as f32;
+    let max_fg = a.unique_fg.max(b.unique_fg).max(1) as f32;
+    let fg_ratio = (min_fg / max_fg).clamp(0.0, 1.0);
+    let density_guard = if fg_ratio >= 0.75 {
+        1.0
+    } else if fg_ratio >= (1.0 / 2.2) {
+        let low = (1.0f32 / 2.2).sqrt();
+        let t = (fg_ratio - (1.0 / 2.2)) / (0.75 - (1.0 / 2.2));
+        low + t * (1.0 - low)
+    } else {
+        fg_ratio.sqrt() * (fg_ratio * 2.2).sqrt()
+    };
+
+    (base_sim * density_guard).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -443,6 +620,58 @@ mod tests {
         assert!(
             s_ab > s_ad + 0.35,
             "jittered cross ({s_ab:.4}) should strongly beat distant shape ({s_ad:.4})"
+        );
+    }
+
+    #[test]
+    fn test_4orientation_chamfer_separates_orthogonal_strokes_and_blocks_dense_blob_hubness() {
+        // 1. Pure horizontal bar vs pure vertical bar: orthogonal tangents must score very low
+        let mut hbar = BinaryMask::zeros(64, 64);
+        let mut vbar = BinaryMask::zeros(64, 64);
+        for i in 12..52 {
+            hbar.set(i, 32, true);
+            vbar.set(32, i, true);
+        }
+        let g_h = ChamferGrid::from_mask(&hbar);
+        let g_v = ChamferGrid::from_mask(&vbar);
+        assert!(g_h.fg_lens[0] > 10 && g_h.fg_lens[2] == 0);
+        assert!(g_v.fg_lens[2] > 10 && g_v.fg_lens[0] == 0);
+        let s_hv = chamfer_similarity(&g_h, &g_v, CHAMFER_SIGMA);
+        assert!(
+            s_hv < 0.05,
+            "orthogonal 0° vs 90° strokes should score near 0 in 4-orientation Chamfer, got {s_hv:.4}"
+        );
+
+        // 2. Dense noise-mesh hubness attack: dense scribble covering the grid must NOT beat
+        //    a clean slightly-jittered match of a sparse cross!
+        let mut sparse_q = BinaryMask::zeros(64, 64);
+        let mut sparse_jit = BinaryMask::zeros(64, 64);
+        for i in 10..54 {
+            sparse_q.set(32, i, true);
+            sparse_q.set(i, 32, true);
+            sparse_jit.set(34, i, true);
+            sparse_jit.set(i, 34, true);
+        }
+
+        // Dense grid-mesh blob covering every 3rd row & column (high foreground density)
+        let mut dense_blob = BinaryMask::zeros(64, 64);
+        for y in 6..58 {
+            for x in 6..58 {
+                if y % 3 == 0 || x % 3 == 0 {
+                    dense_blob.set(x, y, true);
+                }
+            }
+        }
+
+        let g_q = ChamferGrid::from_mask(&sparse_q);
+        let g_jit = ChamferGrid::from_mask(&sparse_jit);
+        let g_blob = ChamferGrid::from_mask(&dense_blob);
+
+        let s_true = chamfer_similarity(&g_q, &g_jit, CHAMFER_SIGMA);
+        let s_blob = chamfer_similarity(&g_q, &g_blob, CHAMFER_SIGMA);
+        assert!(
+            s_true > 0.70 && s_blob < 0.35 && s_true > s_blob + 0.40,
+            "dense blob ({s_blob:.4}) must NOT hijack sparse query over jittered match ({s_true:.4})"
         );
     }
 }
