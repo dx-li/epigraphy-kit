@@ -2,9 +2,12 @@
 //! with upper/lower register sub-vectors, optional 3-band split-register descriptors,
 //! shift-tolerant query sets, and auto-vectorized dot-product cosine scoring.
 
+use crate::features::{
+    chamfer_similarity, rotate_binary_mask, validate_chamfer_weight, ChamferGrid, CHAMFER_SIGMA,
+};
 use crate::preprocess::{
-    dilate_binary_cross, gaussian_blur_f32, normalize_square_stretch, shift_f32, skeletonize,
-    tight_bbox, BBox, BinaryMask, GrayImageF32, ThinningMethod,
+    dilate_binary_cross, gaussian_blur_f32, normalize_square_letterbox, normalize_square_stretch,
+    shift_f32, skeletonize, tight_bbox, BBox, BinaryMask, GrayImageF32, ThinningMethod,
 };
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -61,6 +64,10 @@ pub struct DescriptorConfig {
     pub top_weight: f32,
     /// Spatial & register weight for the lower half (default `1.0`).
     pub bot_weight: f32,
+    /// When `true`, letterbox-normalize glyph masks preserving true aspect ratio instead of stretching.
+    pub preserve_aspect: bool,
+    /// Blending weight in `[0.0, 1.0]` for bidirectional Chamfer contour similarity (default `0.0` = disabled).
+    pub chamfer_weight: f32,
 }
 
 impl Default for DescriptorConfig {
@@ -83,14 +90,18 @@ impl Default for DescriptorConfig {
             aspect_penalty: 0.06,
             top_weight: 1.0,
             bot_weight: 1.0,
+            preserve_aspect: false,
+            chamfer_weight: 0.0,
         }
     }
 }
 
 impl DescriptorConfig {
-    /// Validate that `top_weight` and `bot_weight` are finite, non-negative, and not both zero.
+    /// Validate that `top_weight` and `bot_weight` are finite, non-negative, and not both zero,
+    /// and that `chamfer_weight` is finite and within `[0.0, 1.0]`.
     pub fn validate_weights(&self) -> Result<()> {
-        validate_register_weights(self.top_weight, self.bot_weight)
+        validate_register_weights(self.top_weight, self.bot_weight)?;
+        validate_chamfer_weight(self.chamfer_weight)
     }
 }
 
@@ -163,6 +174,21 @@ pub struct DualQueryDescriptors {
     pub mirrored: Option<QueryDescriptors>,
 }
 
+/// Single precomputed query variant (specific orientation + rotation angle + optional Chamfer DT).
+#[derive(Clone, Debug)]
+pub struct QueryVariant {
+    pub desc: QueryDescriptors,
+    pub mirrored: bool,
+    pub angle: f32,
+    pub chamfer: Option<ChamferGrid>,
+}
+
+/// Full precomputed bank of query variants covering all requested `--angles` and optional `--mirror`.
+#[derive(Clone, Debug)]
+pub struct QueryDescriptorSet {
+    pub variants: Vec<QueryVariant>,
+}
+
 /// Detailed score breakdown across full and split registers.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
@@ -172,6 +198,10 @@ pub struct ScoreBreakdown {
     pub bot_score: f32,
     #[serde(default)]
     pub mirrored: bool,
+    #[serde(default)]
+    pub angle: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chamfer_score: Option<f32>,
 }
 
 /// SIMD-friendly unrolled dot product over 245-element descriptor vectors.
@@ -225,18 +255,29 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Prepare a thick thinned skeleton canvas (`size x size` float32 in `{0.0, 1.0}`) from a binary mask.
-pub fn prepare_thick_skeleton(
+/// Prepare both the 1px binary thinned skeleton and the dilated thick skeleton canvas
+/// (`size x size` float32 in `{0.0, 1.0}`) from a binary mask, honoring `cfg.preserve_aspect`.
+pub fn prepare_skeleton_and_thick(
     mask: &BinaryMask,
     cfg: &DescriptorConfig,
-) -> Option<(GrayImageF32, f32)> {
-    let (canvas, aspect) = normalize_square_stretch(
-        mask,
-        cfg.size,
-        cfg.pad,
-        cfg.min_pixels,
-        cfg.resize_threshold,
-    )?;
+) -> Option<(BinaryMask, GrayImageF32, f32)> {
+    let (canvas, aspect) = if cfg.preserve_aspect {
+        normalize_square_letterbox(
+            mask,
+            cfg.size,
+            cfg.pad,
+            cfg.min_pixels,
+            cfg.resize_threshold,
+        )?
+    } else {
+        normalize_square_stretch(
+            mask,
+            cfg.size,
+            cfg.pad,
+            cfg.min_pixels,
+            cfg.resize_threshold,
+        )?
+    };
     let mut skel = skeletonize(&canvas, cfg.thinning);
     if skel.count_ones() < cfg.min_skeleton_pixels {
         skel = canvas;
@@ -244,9 +285,17 @@ pub fn prepare_thick_skeleton(
     let thick = if cfg.dilate_iters > 0 {
         dilate_binary_cross(&skel, cfg.dilate_iters)
     } else {
-        skel
+        skel.clone()
     };
-    Some((thick.to_f32(), aspect))
+    Some((skel, thick.to_f32(), aspect))
+}
+
+/// Prepare a thick thinned skeleton canvas (`size x size` float32 in `{0.0, 1.0}`) from a binary mask.
+pub fn prepare_thick_skeleton(
+    mask: &BinaryMask,
+    cfg: &DescriptorConfig,
+) -> Option<(GrayImageF32, f32)> {
+    prepare_skeleton_and_thick(mask, cfg).map(|(_, thick, aspect)| (thick, aspect))
 }
 
 /// Compute a single unit-L2-norm `5 x 7 x 7 = 245-d` descriptor from a thick skeleton canvas
@@ -473,13 +522,19 @@ fn crop_vertical_band(mask: &BinaryMask, bbox: BBox, y_frac_lo: f32, y_frac_hi: 
     })
 }
 
-/// Compute full + top/bottom register (+ optional 3-band) `245-d` descriptors from a binary glyph mask.
-pub fn compute_glyph_descriptor(
+/// Compute full + top/bottom register (+ optional 3-band) `245-d` descriptors from a binary glyph mask,
+/// optionally populating a reusable `ChamferGrid` scratch buffer from the full thinned skeleton with
+/// zero heap allocation.
+pub fn compute_glyph_descriptor_with_chamfer(
     mask: &BinaryMask,
     cfg: &DescriptorConfig,
+    chamfer_out: Option<&mut ChamferGrid>,
 ) -> Option<GlyphDescriptor245> {
     let bbox = tight_bbox(mask)?;
-    let (full_canvas, aspect) = prepare_thick_skeleton(mask, cfg)?;
+    let (full_skel, full_canvas, aspect) = prepare_skeleton_and_thick(mask, cfg)?;
+    if let Some(cgrid) = chamfer_out {
+        cgrid.build_from_mask(&full_skel);
+    }
     let full = compute_full_descriptor_from_canvas(&full_canvas, cfg);
 
     // Overlapping upper & lower registers
@@ -523,6 +578,14 @@ pub fn compute_glyph_descriptor(
         bands,
         aspect,
     })
+}
+
+/// Compute full + top/bottom register (+ optional 3-band) `245-d` descriptors from a binary glyph mask.
+pub fn compute_glyph_descriptor(
+    mask: &BinaryMask,
+    cfg: &DescriptorConfig,
+) -> Option<GlyphDescriptor245> {
+    compute_glyph_descriptor_with_chamfer(mask, cfg, None)
 }
 
 /// Build shift-tolerant query descriptors for fast scoring against large candidate sets.
@@ -613,6 +676,56 @@ pub fn build_dual_query_descriptors(
     Some(DualQueryDescriptors { orig, mirrored })
 }
 
+/// Precompute all rotated (and optionally horizontally mirrored) query descriptors + Chamfer DTs
+/// ONCE before candidate scanning.
+pub fn build_query_descriptor_set(
+    mask: &BinaryMask,
+    cfg: &DescriptorConfig,
+    mirror: bool,
+    angles: &[f32],
+) -> Option<QueryDescriptorSet> {
+    let angle_list: &[f32] = if angles.is_empty() { &[0.0] } else { angles };
+    let need_chamfer = cfg.chamfer_weight > 0.0;
+
+    let mut orientations: Vec<(BinaryMask, bool)> = Vec::with_capacity(if mirror { 2 } else { 1 });
+    orientations.push((mask.clone(), false));
+    if mirror {
+        orientations.push((mask.flip_horizontal(), true));
+    }
+
+    let mut variants = Vec::with_capacity(orientations.len() * angle_list.len());
+    for (base_mask, is_mirrored) in &orientations {
+        for &ang in angle_list {
+            let norm_ang = if ang.abs() < 1e-4 { 0.0 } else { ang };
+            let rot_mask = if norm_ang == 0.0 {
+                base_mask.clone()
+            } else {
+                rotate_binary_mask(base_mask, norm_ang)
+            };
+            if let Some(desc) = build_query_descriptors(&rot_mask, cfg) {
+                let chamfer = if need_chamfer {
+                    prepare_skeleton_and_thick(&rot_mask, cfg)
+                        .map(|(skel, _, _)| ChamferGrid::from_mask(&skel))
+                } else {
+                    None
+                };
+                variants.push(QueryVariant {
+                    desc,
+                    mirrored: *is_mirrored,
+                    angle: norm_ang,
+                    chamfer,
+                });
+            }
+        }
+    }
+
+    if variants.is_empty() {
+        None
+    } else {
+        Some(QueryDescriptorSet { variants })
+    }
+}
+
 #[inline]
 fn best_shift_dot(shifts: &[[f32; DESC_DIM]], cand: &[f32; DESC_DIM]) -> f32 {
     let mut best = -1.0f32;
@@ -701,6 +814,8 @@ pub fn score_candidate_weighted(
         top_score: top_raw,
         bot_score: bot_raw,
         mirrored,
+        angle: 0.0,
+        chamfer_score: None,
     }
 }
 
@@ -739,6 +854,57 @@ pub fn score_candidate_dual(
         }
     }
     orig_bd
+}
+
+/// Score a candidate against a full precomputed `QueryDescriptorSet` (all angles × original/mirrored)
+/// with optional bidirectional Chamfer contour blending, returning the highest-scoring variant.
+#[inline]
+pub fn score_candidate_set(
+    query_set: &QueryDescriptorSet,
+    cand: &GlyphDescriptor245,
+    cand_chamfer: Option<&ChamferGrid>,
+    mode: MatchMode,
+    cfg: &DescriptorConfig,
+) -> ScoreBreakdown {
+    let w_chamfer = cfg.chamfer_weight.clamp(0.0, 1.0);
+    let mut best = ScoreBreakdown {
+        score: f32::NEG_INFINITY,
+        full_score: -1.0,
+        top_score: -1.0,
+        bot_score: -1.0,
+        mirrored: false,
+        angle: 0.0,
+        chamfer_score: None,
+    };
+
+    for v in &query_set.variants {
+        let mut bd = score_candidate_weighted(
+            &v.desc,
+            cand,
+            mode,
+            cfg.aspect_tolerance,
+            cfg.aspect_penalty,
+            cfg.top_weight,
+            cfg.bot_weight,
+            v.mirrored,
+        );
+        bd.angle = v.angle;
+        if w_chamfer > 0.0 {
+            if let (Some(ref qc), Some(cc)) = (&v.chamfer, cand_chamfer) {
+                let csim = chamfer_similarity(qc, cc, CHAMFER_SIGMA);
+                bd.score = (1.0 - w_chamfer) * bd.score + w_chamfer * csim;
+                bd.chamfer_score = Some(csim);
+            }
+        }
+        if bd.score > best.score {
+            best = bd;
+        }
+    }
+
+    if !best.score.is_finite() {
+        best.score = -1.0;
+    }
+    best
 }
 
 #[cfg(test)]
@@ -1007,5 +1173,134 @@ mod tests {
         assert!(validate_register_weights(-0.1, 1.0).is_err());
         assert!(validate_register_weights(0.0, 0.0).is_err());
         assert!(validate_register_weights(1.0, 0.3).is_ok());
+    }
+
+    #[test]
+    fn test_preserve_aspect_separates_narrow_tall_bar_from_wide_square_bar() {
+        // Tall narrow rectangular frame (12x56, aspect ~0.21) vs wide square frame (52x52, aspect 1.0)
+        let mut narrow = BinaryMask::zeros(64, 64);
+        for y in 4..60 {
+            for x in 26..38 {
+                if y < 8 || y >= 56 || x < 29 || x >= 35 {
+                    narrow.set(x, y, true);
+                }
+            }
+        }
+        let mut wide = BinaryMask::zeros(64, 64);
+        for y in 6..58 {
+            for x in 6..58 {
+                if y < 10 || y >= 54 || x < 10 || x >= 54 {
+                    wide.set(x, y, true);
+                }
+            }
+        }
+
+        // Without preserve_aspect, both frames stretch to the same 40x40 square canvas -> high full cosine!
+        let cfg_stretch = DescriptorConfig {
+            preserve_aspect: false,
+            aspect_penalty: 0.0,
+            ..Default::default()
+        };
+        let q_st = build_query_descriptor_set(&narrow, &cfg_stretch, false, &[0.0]).unwrap();
+        let d_st = compute_glyph_descriptor(&wide, &cfg_stretch).unwrap();
+        let s_st = score_candidate_set(&q_st, &d_st, None, MatchMode::Full, &cfg_stretch);
+
+        // With preserve_aspect, narrow stays centered narrow while wide fills the canvas -> much lower score!
+        let cfg_letter = DescriptorConfig {
+            preserve_aspect: true,
+            aspect_penalty: 0.0,
+            ..Default::default()
+        };
+        let q_lt = build_query_descriptor_set(&narrow, &cfg_letter, false, &[0.0]).unwrap();
+        let d_lt_self = compute_glyph_descriptor(&narrow, &cfg_letter).unwrap();
+        let d_lt_wide = compute_glyph_descriptor(&wide, &cfg_letter).unwrap();
+        let s_lt_self = score_candidate_set(&q_lt, &d_lt_self, None, MatchMode::Full, &cfg_letter);
+        let s_lt_wide = score_candidate_set(&q_lt, &d_lt_wide, None, MatchMode::Full, &cfg_letter);
+
+        assert!(s_lt_self.score > 0.95);
+        assert!(
+            s_lt_wide.score < s_st.score - 0.30,
+            "preserve_aspect should sharply separate narrow vs wide frames: stretch={:.4}, letterbox={:.4}",
+            s_st.score,
+            s_lt_wide.score
+        );
+    }
+
+    #[test]
+    fn test_multi_angle_rotation_recovers_tilted_glyph_and_exact_angle() {
+        let cfg = DescriptorConfig::default();
+        let base = make_synthetic_arch_glyph(64);
+        let tilted = rotate_binary_mask(&base, 10.0);
+
+        let q_zero = build_query_descriptor_set(&base, &cfg, false, &[0.0]).unwrap();
+        let q_multi = build_query_descriptor_set(&base, &cfg, false, &[-10.0, 0.0, 10.0]).unwrap();
+        let d_tilted = compute_glyph_descriptor(&tilted, &cfg).unwrap();
+
+        let s_zero = score_candidate_set(&q_zero, &d_tilted, None, MatchMode::Balanced, &cfg);
+        let s_multi = score_candidate_set(&q_multi, &d_tilted, None, MatchMode::Balanced, &cfg);
+
+        assert!(
+            (s_multi.angle - 10.0).abs() < 1e-3,
+            "expected matched angle +10°, got {:?}",
+            s_multi
+        );
+        assert!(
+            s_multi.score > s_zero.score + 0.05 && s_multi.score > 0.85,
+            "multi-angle ({:.4}) should beat 0-only ({:.4})",
+            s_multi.score,
+            s_zero.score
+        );
+    }
+
+    #[test]
+    fn test_chamfer_blend_rewards_jittered_strokes() {
+        let cfg = DescriptorConfig {
+            chamfer_weight: 0.35,
+            ..Default::default()
+        };
+        let arch = make_synthetic_arch_glyph(64);
+        let diag = make_synthetic_diagonal_glyph(64);
+
+        // Jitter inner strokes of arch by 2px
+        let mut arch_jit = BinaryMask::zeros(64, 64);
+        for y in 6..10 {
+            for x in 8..56 {
+                arch_jit.set(x, y, true);
+            }
+        }
+        for y in 10..58 {
+            for x in 10..14 {
+                arch_jit.set(x, y, true);
+            }
+            for x in 50..54 {
+                arch_jit.set(x, y, true);
+            }
+            for x in 32..36 {
+                arch_jit.set(x, y, true);
+            }
+        }
+        for y in 32..36 {
+            for x in 14..50 {
+                arch_jit.set(x, y, true);
+            }
+        }
+
+        let q = build_query_descriptor_set(&arch, &cfg, false, &[0.0]).unwrap();
+        let mut c_jit = ChamferGrid::new();
+        let d_jit = compute_glyph_descriptor_with_chamfer(&arch_jit, &cfg, Some(&mut c_jit)).unwrap();
+        let mut c_diag = ChamferGrid::new();
+        let d_diag = compute_glyph_descriptor_with_chamfer(&diag, &cfg, Some(&mut c_diag)).unwrap();
+
+        let s_jit = score_candidate_set(&q, &d_jit, Some(&c_jit), MatchMode::Balanced, &cfg);
+        let s_diag = score_candidate_set(&q, &d_diag, Some(&c_diag), MatchMode::Balanced, &cfg);
+
+        assert!(s_jit.chamfer_score.is_some());
+        assert!(s_diag.chamfer_score.is_some());
+        let cs_jit = s_jit.chamfer_score.unwrap();
+        let cs_diag = s_diag.chamfer_score.unwrap();
+        assert!((0.0..=1.0).contains(&cs_jit));
+        assert!((0.0..=1.0).contains(&cs_diag));
+        assert!(cs_jit > 0.70, "jittered arch chamfer should be high, got {cs_jit:.4}");
+        assert!(s_jit.score > s_diag.score + 0.30);
     }
 }

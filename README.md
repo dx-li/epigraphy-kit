@@ -321,13 +321,17 @@ epigraphy-rs bench --n 5000
 
 Multi-part archaic Chinese glyphs often have detached radicals (e.g., upper roof + middle arch + lower base) that connected-component labeling splits unless dilated—yet aggressive dilation merges glyphs into adjacent two-line *kaishu* glosses. `window-scan` bypasses connected-component fragility completely using a **2D integral image (summed-area table)** for O(1) ink-fill & outer-border rejection, multi-scale sliding windows scored against all queries in a single pass via 245-d Sobel HOG + thinned density, and per-page IoU NMS (~24–60 pages/sec on Apple Silicon).
 
-In **v0.6.0+**, `match-codh`, `segment-scan`, and `window-scan` all support:
+In **v0.6.0–v0.7.0**, `match-codh`, `segment-scan`, and `window-scan` all support:
+- **`--preserve-aspect`** *(v0.7.0+, default `false`)*: uniform letterbox normalization preserving each glyph's true aspect ratio (centered with clean padding) instead of stretching narrow tall seals to fill a square canvas.
+- **`--angles <LIST>`** *(v0.7.0+, default `"0"`, e.g. `--angles -8,0,8`)*: multi-angle rotation invariance precomputing rotated (and mirrored when combined with `--mirror`) query variants once before scanning, reporting `"angle": <f32>` in JSON and `[+8°]`/`[-8°]` tags in stdout and contact sheets.
+- **`--chamfer-weight <f32>`** *(v0.7.0+, default `0.0`, range `0.0..=1.0`, e.g. `0.35`)*: zero-allocation 2-pass Chamfer (3-4) bidirectional skeleton distance-transform similarity (`exp(-mean_bidir_dist / 3.5)` on a `32×32` grid) blended as `(1 - w) * hog_density + w * chamfer_sim` (applied strictly in Stage B of `window-scan`) to reward curved or slightly shifted brush strokes.
 - **`--mirror`**: dual-orientation scanning against both the original query and its horizontally mirrored (`反書`) variant (precomputed once per query; reports `"mirrored": true/false` on every hit).
 - **`--top-weight <f32>` / `--bot-weight <f32>`** (default `1.0` / `1.0`): decoupled upper/lower register spatial weighting on the `7×7` HOG + density grids and balanced register blend for compound glyphs with one modified register.
 - **`--sheet-out <PATH>`** (`--sheet-cols` default `8`, `--sheet-limit` default `48`): native zero-dependency contact-sheet PNG output with query in cell 0, padded page crops, blue borders for original matches and red borders + `[M]` tags for mirrored matches (exact `--sheet-out` path for 1 query; `<stem>_<query_name>.<ext>` per query when multiple queries are given).
 
 ```bash
 # Scan woodblock dictionary pages across multiple window scales with O(1) fill/border gating,
+# letterbox aspect preservation, multi-angle rotation, Stage-B Chamfer contour blending,
 # dual-orientation mirror scanning, custom register weights, IoU NMS, and native contact sheets
 epigraphy-kit window-scan \
   --pages-dir ./woodblock_pages \
@@ -341,6 +345,9 @@ epigraphy-kit window-scan \
   --crop-box 0.05,0.08,0.95,0.75 \
   --page-from 1 --page-to 200 \
   --mode balanced \
+  --preserve-aspect \
+  --angles -8,0,8 \
+  --chamfer-weight 0.35 \
   --mirror \
   --top-weight 1.0 --bot-weight 0.3 \
   --sheet-out ./window_results/hits.png \
@@ -358,6 +365,9 @@ epigraphy-rs window-scan \
   --max-border-ink 0.35 \
   --nms-iou 0.35 \
   --max-per-page 3 \
+  --preserve-aspect \
+  --angles -8,0,8 \
+  --chamfer-weight 0.35 \
   --mirror \
   --top-weight 1.0 --bot-weight 0.3 \
   --top 50 \

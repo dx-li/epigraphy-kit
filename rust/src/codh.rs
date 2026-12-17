@@ -1,9 +1,10 @@
 //! Parallel `rayon` ROIS-DS CODH *Tensho* ZIP archive scanner and native Rust contact-sheet renderer.
 
 use crate::descriptor::{
-    build_dual_query_descriptors, compute_glyph_descriptor, score_candidate_dual, DescriptorConfig,
-    DualQueryDescriptors, MatchMode,
+    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer, score_candidate_set,
+    DescriptorConfig, MatchMode, QueryDescriptorSet,
 };
+use crate::features::{format_angle_short, ChamferGrid};
 use crate::preprocess::{
     binarize_glyph, extract_artifact_mask, extract_grayscale, extract_min_rgb, load_image_bytes,
     load_image_path, tight_bbox, ArtifactExtractConfig, BinarizeConfig, BinaryMask,
@@ -143,6 +144,10 @@ pub struct CodhHit {
     pub aspect: f32,
     #[serde(default)]
     pub mirrored: bool,
+    #[serde(default)]
+    pub angle: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chamfer_score: Option<f32>,
 }
 
 /// Calibration rank info for an optional expected character.
@@ -156,6 +161,8 @@ pub struct ExpectedRankInfo {
     pub book_name: String,
     #[serde(default)]
     pub mirrored: bool,
+    #[serde(default)]
+    pub angle: f32,
 }
 
 /// Complete JSON-serializable report returned by `scan_codh_zips`.
@@ -166,6 +173,12 @@ pub struct CodhScanReport {
     pub mode: String,
     #[serde(default)]
     pub mirror: bool,
+    #[serde(default)]
+    pub preserve_aspect: bool,
+    #[serde(default)]
+    pub angles: Vec<f32>,
+    #[serde(default)]
+    pub chamfer_weight: f32,
     pub top_weight: f32,
     pub bot_weight: f32,
     pub scanned_entries: usize,
@@ -186,6 +199,8 @@ pub struct CodhScanConfig {
     pub color_query: bool,
     /// When true, score every candidate against both original and horizontally mirrored (`反書`) query.
     pub mirror: bool,
+    /// Query rotation angles in degrees to precompute once before scanning (default: `[0.0]`).
+    pub angles: Vec<f32>,
     pub chunk_size: usize,
     pub min_fill_ratio: f32,
     pub max_fill_ratio: f32,
@@ -204,6 +219,7 @@ impl Default for CodhScanConfig {
             max_per_char: 2,
             color_query: false,
             mirror: false,
+            angles: vec![0.0],
             chunk_size: 256,
             min_fill_ratio: 0.015,
             max_fill_ratio: 0.68,
@@ -276,9 +292,15 @@ pub fn scan_codh_zips(
     cfg.descriptor.validate_weights()?;
 
     let query_mask = extract_query_mask_from_path(query_path, cfg.color_query, &cfg.binarize)?;
-    let query_desc: DualQueryDescriptors =
-        build_dual_query_descriptors(&query_mask, &cfg.descriptor, cfg.mirror)
+    let effective_angles: Vec<f32> = if cfg.angles.is_empty() {
+        vec![0.0]
+    } else {
+        cfg.angles.clone()
+    };
+    let query_desc: QueryDescriptorSet =
+        build_query_descriptor_set(&query_mask, &cfg.descriptor, cfg.mirror, &effective_angles)
             .ok_or_else(|| anyhow!("query glyph has too few pixels to compute descriptor"))?;
+    let use_chamfer = cfg.descriptor.chamfer_weight > 0.0;
 
     // Phase 1: Enumerate all matching ZIP entries
     let mut chunks: Vec<(PathBuf, Vec<ParsedCodhMember>)> = Vec::new();
@@ -343,6 +365,7 @@ pub fn scan_codh_zips(
             };
             let mut raw_buf = Vec::with_capacity(16 * 1024);
             let mut local_hits = Vec::with_capacity(entries.len());
+            let mut chamfer_scratch = ChamferGrid::new();
 
             for entry in entries {
                 raw_buf.clear();
@@ -379,7 +402,15 @@ pub fn scan_codh_zips(
                     filtered_counter.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                let desc = match compute_glyph_descriptor(&mask, &cfg.descriptor) {
+                let desc = match compute_glyph_descriptor_with_chamfer(
+                    &mask,
+                    &cfg.descriptor,
+                    if use_chamfer {
+                        Some(&mut chamfer_scratch)
+                    } else {
+                        None
+                    },
+                ) {
                     Some(d) => d,
                     None => {
                         filtered_counter.fetch_add(1, Ordering::Relaxed);
@@ -388,7 +419,17 @@ pub fn scan_codh_zips(
                 };
 
                 valid_counter.fetch_add(1, Ordering::Relaxed);
-                let bd = score_candidate_dual(&query_desc, &desc, cfg.mode, &cfg.descriptor);
+                let bd = score_candidate_set(
+                    &query_desc,
+                    &desc,
+                    if use_chamfer {
+                        Some(&chamfer_scratch)
+                    } else {
+                        None
+                    },
+                    cfg.mode,
+                    &cfg.descriptor,
+                );
                 local_hits.push(CodhHit {
                     char: entry.ch.to_string(),
                     codepoint: entry.codepoint.clone(),
@@ -402,6 +443,8 @@ pub fn scan_codh_zips(
                     bot_score: (bd.bot_score * 10000.0).round() / 10000.0,
                     aspect: (desc.aspect * 1000.0).round() / 1000.0,
                     mirrored: bd.mirrored,
+                    angle: bd.angle,
+                    chamfer_score: bd.chamfer_score.map(|c| (c * 10000.0).round() / 10000.0),
                 });
             }
             local_hits
@@ -426,6 +469,7 @@ pub fn scan_codh_zips(
                 book_id: h.book_id.clone(),
                 book_name: h.book_name.clone(),
                 mirrored: h.mirrored,
+                angle: h.angle,
             })
     });
 
@@ -460,6 +504,9 @@ pub fn scan_codh_zips(
         query: query_path.to_string_lossy().to_string(),
         mode: cfg.mode.as_str().to_string(),
         mirror: cfg.mirror,
+        preserve_aspect: cfg.descriptor.preserve_aspect,
+        angles: effective_angles,
+        chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,
         bot_weight: cfg.descriptor.bot_weight,
         scanned_entries: total_entries,
@@ -543,10 +590,12 @@ pub fn render_codh_contact_sheet(
             })
             .unwrap_or_else(|| RgbImage::from_pixel(64, 64, Rgb([225, 225, 225])));
 
-        let label = if hit.mirrored {
-            format!("#{} {} {:.2} M", idx + 1, hit.codepoint, hit.score)
-        } else {
-            format!("#{} {} {:.2}", idx + 1, hit.codepoint, hit.score)
+        let ang_s = format_angle_short(hit.angle);
+        let label = match (hit.mirrored, ang_s.is_empty()) {
+            (true, true) => format!("#{} {} {:.2} M", idx + 1, hit.codepoint, hit.score),
+            (false, true) => format!("#{} {} {:.2}", idx + 1, hit.codepoint, hit.score),
+            (true, false) => format!("#{} {} {:.2} M {}", idx + 1, hit.codepoint, hit.score, ang_s),
+            (false, false) => format!("#{} {} {:.2} {}", idx + 1, hit.codepoint, hit.score, ang_s),
         };
         let accent = if hit.mirrored {
             COLOR_MIRROR_BORDER

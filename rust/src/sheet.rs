@@ -2,6 +2,7 @@
 //!
 //! Used by `match-codh`, `segment-scan`, and `window-scan` (`--sheet-out`).
 
+use crate::features::format_angle_tag;
 use crate::preprocess::load_image_path;
 use anyhow::{Context, Result};
 use image::{imageops::FilterType, Rgb, RgbImage};
@@ -28,6 +29,7 @@ pub struct SheetHitItem<'a> {
     pub h: usize,
     pub score: f32,
     pub mirrored: bool,
+    pub angle: f32,
 }
 
 /// Sanitize a query stem for safe inclusion in multi-query contact sheet filenames.
@@ -192,11 +194,9 @@ pub fn render_woodblock_contact_sheet(
             .map(|pg| crop_with_padding(pg, hit.x, hit.y, hit.w, hit.h))
             .unwrap_or_else(|| RgbImage::from_pixel(64, 64, Rgb([225, 225, 225])));
 
-        let line1 = if hit.mirrored {
-            format!("#{:02} {:.3} [M]", idx + 1, hit.score)
-        } else {
-            format!("#{:02} {:.3}", idx + 1, hit.score)
-        };
+        let mir_tag = if hit.mirrored { " [M]" } else { "" };
+        let ang_tag = format_angle_tag(hit.angle);
+        let line1 = format!("#{:02} {:.3}{}{}", idx + 1, hit.score, mir_tag, ang_tag);
         let line2 = fit_tail_label(hit.page, 20);
         let accent = if hit.mirrored {
             COLOR_MIRROR_BORDER
@@ -386,6 +386,7 @@ fn ascii_glyph_5x7(ch: char) -> [u8; 7] {
         '*' => [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00],
         '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '°' => [0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00],
         _ => [0x00; 7],
     }
 }
@@ -438,6 +439,7 @@ mod tests {
                 h: 36,
                 score: 0.91,
                 mirrored: false,
+                angle: 0.0,
             },
             SheetHitItem {
                 page: "plate_0042",
@@ -448,6 +450,7 @@ mod tests {
                 h: 38,
                 score: 0.84,
                 mirrored: true,
+                angle: -8.0,
             },
         ];
 

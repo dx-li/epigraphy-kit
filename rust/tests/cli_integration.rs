@@ -832,3 +832,290 @@ fn test_cli_v060_mirror_weights_and_contact_sheets() {
         "bot-weighted window-scan should pick right glyph (x~175), got x={bot_x}"
     );
 }
+
+#[test]
+fn test_cli_v070_preserve_aspect_angles_and_chamfer() {
+    use epigraphy_core::features::rotate_binary_mask;
+    use epigraphy_core::preprocess::BinaryMask;
+
+    let dir = tempdir().unwrap();
+
+    // Helper: render a BinaryMask into a clean PNG (dark ink on light paper)
+    let mask_to_png = |m: &BinaryMask, pad: u32| -> Vec<u8> {
+        let w = m.width as u32 + 2 * pad;
+        let h = m.height as u32 + 2 * pad;
+        let mut img = GrayImage::from_pixel(w, h, Luma([240]));
+        for y in 0..m.height {
+            for x in 0..m.width {
+                if m.get(x, y) {
+                    img.put_pixel(x as u32 + pad, y as u32 + pad, Luma([20]));
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut Cursor::new(&mut buf), ImageOutputFormat::Png)
+            .unwrap();
+        buf
+    };
+
+    // 1. match-codh --preserve-aspect: tall narrow frame vs wide square frame
+    let mut narrow = BinaryMask::zeros(14, 52);
+    for y in 0..52 {
+        for x in 0..14 {
+            if y < 4 || y >= 48 || x < 3 || x >= 11 {
+                narrow.set(x, y, true);
+            }
+        }
+    }
+    let mut wide = BinaryMask::zeros(48, 48);
+    for y in 0..48 {
+        for x in 0..48 {
+            if y < 4 || y >= 44 || x < 4 || x >= 44 {
+                wide.set(x, y, true);
+            }
+        }
+    }
+
+    let q_narrow_path = dir.path().join("q_narrow.png");
+    std::fs::write(&q_narrow_path, mask_to_png(&narrow, 8)).unwrap();
+
+    let zpath = dir.path().join("TE00001_aspect.zip");
+    {
+        let f = File::create(&zpath).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        zw.start_file("TE00001/characters/U+7ACB/001.png", opts)
+            .unwrap();
+        zw.write_all(&mask_to_png(&narrow, 8)).unwrap();
+        zw.start_file("TE00001/characters/U+56DE/002.png", opts)
+            .unwrap();
+        zw.write_all(&mask_to_png(&wide, 8)).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let codh_stretch_json = dir.path().join("codh_stretch.json");
+    let out_stretch = Command::new(epigraphy_bin())
+        .args([
+            "match-codh",
+            "--query",
+            q_narrow_path.to_str().unwrap(),
+            "--zips",
+            zpath.to_str().unwrap(),
+            "--mode",
+            "full",
+            "--json-out",
+            codh_stretch_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_stretch.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_stretch.stderr)
+    );
+
+    let codh_aspect_json = dir.path().join("codh_aspect.json");
+    let out_aspect = Command::new(epigraphy_bin())
+        .args([
+            "match-codh",
+            "--query",
+            q_narrow_path.to_str().unwrap(),
+            "--zips",
+            zpath.to_str().unwrap(),
+            "--mode",
+            "full",
+            "--preserve-aspect",
+            "--chamfer-weight",
+            "0.35",
+            "--json-out",
+            codh_aspect_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_aspect.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_aspect.stderr)
+    );
+
+    let d_stretch: Value =
+        serde_json::from_str(&std::fs::read_to_string(&codh_stretch_json).unwrap()).unwrap();
+    let d_aspect: Value =
+        serde_json::from_str(&std::fs::read_to_string(&codh_aspect_json).unwrap()).unwrap();
+    assert_eq!(d_aspect["preserve_aspect"], true);
+    assert!((d_aspect["chamfer_weight"].as_f64().unwrap() - 0.35).abs() < 1e-4);
+    let wide_stretch = d_stretch["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["char"] == "回")
+        .unwrap()["score"]
+        .as_f64()
+        .unwrap();
+    let wide_aspect = d_aspect["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["char"] == "回")
+        .unwrap()["score"]
+        .as_f64()
+        .unwrap();
+    assert_eq!(d_aspect["matches"][0]["char"], "立");
+    assert!(
+        wide_aspect < wide_stretch - 0.25,
+        "preserve-aspect should separate narrow vs wide frame: stretch={wide_stretch:.4}, aspect={wide_aspect:.4}"
+    );
+    let cscore = d_aspect["matches"][0]["chamfer_score"].as_f64().unwrap();
+    assert!((0.0..=1.0).contains(&cscore) && cscore > 0.85);
+
+    // 2. segment-scan with --angles -10,0,10 (space-separated leading hyphen!)
+    let mut arch = BinaryMask::zeros(40, 44);
+    for y in 0..4 {
+        for x in 0..40 {
+            arch.set(x, y, true);
+        }
+    }
+    for y in 4..44 {
+        for x in 0..4 {
+            arch.set(x, y, true);
+            arch.set(36 + x, y, true);
+        }
+        for x in 18..22 {
+            arch.set(x, y, true);
+        }
+    }
+    for y in 20..24 {
+        for x in 4..36 {
+            arch.set(x, y, true);
+        }
+    }
+    let tilted_arch = rotate_binary_mask(&arch, 10.0);
+
+    let q_arch_path = dir.path().join("q_arch_upright.png");
+    std::fs::write(&q_arch_path, mask_to_png(&arch, 10)).unwrap();
+
+    let seg_pages = dir.path().join("rot_pages");
+    std::fs::create_dir_all(&seg_pages).unwrap();
+    let mut page = GrayImage::from_pixel(260, 220, Luma([236]));
+    for y in 0..tilted_arch.height {
+        for x in 0..tilted_arch.width {
+            if tilted_arch.get(x, y) {
+                page.put_pixel(45 + x as u32, 65 + y as u32, Luma([20]));
+            }
+        }
+    }
+    // Distractor X on right
+    for i in 0..36u32 {
+        for d in 0..4u32 {
+            page.put_pixel(175 + (i + d).min(38), 70 + i, Luma([20]));
+            page.put_pixel(213 - (i + d).min(38), 70 + i, Luma([20]));
+        }
+    }
+    page.save(seg_pages.join("p-rot.png")).unwrap();
+
+    let seg0_json = dir.path().join("seg_ang0.json");
+    let out_seg0 = Command::new(epigraphy_bin())
+        .args([
+            "segment-scan",
+            "--pages-dir",
+            seg_pages.to_str().unwrap(),
+            "--query",
+            q_arch_path.to_str().unwrap(),
+            "--angles",
+            "0",
+            "--json-out",
+            seg0_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_seg0.status.success());
+
+    let seg_rot_json = dir.path().join("seg_rot.json");
+    let seg_rot_sheet = dir.path().join("seg_rot_sheet.png");
+    let out_seg_rot = Command::new(epigraphy_bin())
+        .args([
+            "segment-scan",
+            "--pages-dir",
+            seg_pages.to_str().unwrap(),
+            "--query",
+            q_arch_path.to_str().unwrap(),
+            "--angles",
+            "-10,0,10",
+            "--chamfer-weight",
+            "0.35",
+            "--json-out",
+            seg_rot_json.to_str().unwrap(),
+            "--sheet-out",
+            seg_rot_sheet.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_seg_rot.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_seg_rot.stderr)
+    );
+    let stdout_seg = String::from_utf8_lossy(&out_seg_rot.stdout);
+    assert!(
+        stdout_seg.contains("[+10°]"),
+        "expected [+10°] tag in stdout, got:\n{stdout_seg}"
+    );
+    assert!(seg_rot_sheet.exists());
+
+    let s0: Value = serde_json::from_str(&std::fs::read_to_string(&seg0_json).unwrap()).unwrap();
+    let srot: Value =
+        serde_json::from_str(&std::fs::read_to_string(&seg_rot_json).unwrap()).unwrap();
+    let hit_rot = &srot["results"][0]["hits"][0];
+    let hit_0 = &s0["results"][0]["hits"][0];
+    assert!(
+        (hit_rot["angle"].as_f64().unwrap() - 10.0).abs() < 1e-3,
+        "expected matched angle +10.0, got {:?}",
+        hit_rot
+    );
+    assert!(
+        hit_rot["score"].as_f64().unwrap() > hit_0["score"].as_f64().unwrap() + 0.04,
+        "multi-angle ({}) should beat 0-only ({})",
+        hit_rot["score"],
+        hit_0["score"]
+    );
+    assert!(hit_rot["chamfer_score"].as_f64().unwrap() > 0.75);
+
+    // 3. window-scan with --preserve-aspect --angles -10,0,10 --chamfer-weight 0.35
+    let win_rot_json = dir.path().join("win_rot.json");
+    let out_win_rot = Command::new(epigraphy_bin())
+        .args([
+            "window-scan",
+            "--pages-dir",
+            seg_pages.to_str().unwrap(),
+            "--query",
+            q_arch_path.to_str().unwrap(),
+            "--scales",
+            "56x60",
+            "--stride",
+            "8",
+            "--preserve-aspect",
+            "--angles",
+            "-10,0,10",
+            "--chamfer-weight",
+            "0.35",
+            "--json-out",
+            win_rot_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_win_rot.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_win_rot.stderr)
+    );
+    let wrot: Value =
+        serde_json::from_str(&std::fs::read_to_string(&win_rot_json).unwrap()).unwrap();
+    assert_eq!(wrot["preserve_aspect"], true);
+    assert!((wrot["chamfer_weight"].as_f64().unwrap() - 0.35).abs() < 1e-4);
+    let whit = &wrot["results"][0]["hits"][0];
+    assert!(whit["x"].as_u64().unwrap() < 100);
+    assert!((whit["angle"].as_f64().unwrap() - 10.0).abs() < 1e-3);
+    let wcs = whit["chamfer_score"].as_f64().unwrap();
+    assert!((0.0..=1.0).contains(&wcs) && wcs > 0.70);
+}

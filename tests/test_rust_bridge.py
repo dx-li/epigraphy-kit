@@ -872,3 +872,263 @@ def test_v060_mirror_weights_and_sheets_rust_engine(tmp_path: Path) -> None:
     assert wbot_sheet.exists()
 
 
+def _build_v070_fixtures(tmp_path: Path) -> dict[str, Path]:
+    from scipy import ndimage
+
+    # 1. Narrow vertical frame (14x52) vs wide square frame (48x48)
+    narrow = np.zeros((52, 14), dtype=bool)
+    narrow[:4, :] = True
+    narrow[-4:, :] = True
+    narrow[:, :3] = True
+    narrow[:, -3:] = True
+
+    wide = np.zeros((48, 48), dtype=bool)
+    wide[:4, :] = True
+    wide[-4:, :] = True
+    wide[:, :4] = True
+    wide[:, -4:] = True
+
+    def _mask_img(mask: np.ndarray, pad: int = 8) -> np.ndarray:
+        h, w = mask.shape
+        out = np.full((h + 2 * pad, w + 2 * pad), 240, dtype=np.uint8)
+        out[pad : pad + h, pad : pad + w][mask] = 20
+        return out
+
+    q_narrow = tmp_path / "q_narrow.png"
+    Image.fromarray(_mask_img(narrow, 8), mode="L").save(q_narrow)
+
+    aspect_pages = tmp_path / "aspect_pages"
+    aspect_pages.mkdir()
+    ap = np.full((200, 260), 236, dtype=np.uint8)
+    ap[60 : 60 + 52, 45 : 45 + 14][narrow] = 20
+    ap[60 : 60 + 48, 160 : 160 + 48][wide] = 20
+    Image.fromarray(ap, mode="L").save(aspect_pages / "p-aspect.png")
+
+    # 2. Upright arch query + page containing +10° tilted arch + distractor X
+    arch = np.zeros((44, 40), dtype=bool)
+    arch[:4, :] = True
+    arch[4:, :4] = True
+    arch[4:, -4:] = True
+    arch[4:, 18:22] = True
+    arch[20:24, 4:36] = True
+
+    q_arch = tmp_path / "q_arch_v070.png"
+    Image.fromarray(_mask_img(arch, 10), mode="L").save(q_arch)
+
+    tilted = ndimage.rotate(arch.astype(np.float32), 10.0, reshape=True, order=1, mode="constant", cval=0.0) >= 0.45
+    rys, rxs = np.where(tilted)
+    tilted_crop = tilted[int(rys.min()) : int(rys.max()) + 1, int(rxs.min()) : int(rxs.max()) + 1]
+
+    rot_pages = tmp_path / "rot_pages"
+    rot_pages.mkdir()
+    rp = np.full((220, 260), 236, dtype=np.uint8)
+    th, tw = tilted_crop.shape
+    rp[65 : 65 + th, 45 : 45 + tw][tilted_crop] = 20
+    for i in range(36):
+        rp[70 + i, 175 + i : 179 + i] = 20
+        rp[70 + i, 210 - i : 214 - i] = 20
+    Image.fromarray(rp, mode="L").save(rot_pages / "p-rot.png")
+
+    return {
+        "q_narrow": q_narrow,
+        "aspect_pages": aspect_pages,
+        "q_arch": q_arch,
+        "rot_pages": rot_pages,
+        "narrow_mask": narrow,
+        "wide_mask": wide,
+    }
+
+
+def test_v070_preserve_aspect_angles_and_chamfer_python_engine(tmp_path: Path) -> None:
+    from epigraphy_kit.cli import _chamfer_grid_py, _chamfer_similarity_py
+
+    # 1. Chamfer DT symmetry, [0, 1] bounds, and 2px jitter resilience
+    base = np.zeros((48, 48), dtype=np.float32)
+    base[8:40, 24] = 1.0
+    base[24, 8:40] = 1.0
+    jitter = np.zeros((48, 48), dtype=np.float32)
+    jitter[8:40, 26] = 1.0
+    jitter[26, 8:40] = 1.0
+    cg_a = _chamfer_grid_py(base)
+    cg_b = _chamfer_grid_py(jitter)
+    s_ab = _chamfer_similarity_py(cg_a, cg_b)
+    s_ba = _chamfer_similarity_py(cg_b, cg_a)
+    assert abs(s_ab - s_ba) < 1e-6
+    assert 0.0 <= s_ab <= 1.0
+    assert s_ab > 0.65
+
+    fx = _build_v070_fixtures(tmp_path)
+
+    # 2. segment-scan --angles -10,0,10 (space-separated leading hyphen) + --preserve-aspect + --chamfer-weight
+    seg_out = tmp_path / "py_seg_v070"
+    seg_sheet = tmp_path / "py_seg_v070.png"
+    rc = main(
+        [
+            "segment-scan",
+            "--pages-dir",
+            str(fx["rot_pages"]),
+            "--queries",
+            str(fx["q_arch"]),
+            "--preserve-aspect",
+            "--angles",
+            "-10,0,10",
+            "--chamfer-weight",
+            "0.35",
+            "--sheet-out",
+            str(seg_sheet),
+            "--engine",
+            "python",
+            "--out-dir",
+            str(seg_out),
+        ]
+    )
+    assert rc == 0
+    sdata = json.loads((seg_out / "segment_scan.json").read_text(encoding="utf-8"))
+    assert sdata["engine"] == "python"
+    assert sdata["preserve_aspect"] is True
+    assert sdata["angles"] == [-10.0, 0.0, 10.0]
+    assert abs(sdata["chamfer_weight"] - 0.35) < 1e-4
+    top_hit = sdata["results"][0]["hits"][0]
+    assert top_hit["x"] < 100
+    assert abs(top_hit["angle"] - 10.0) < 1e-3
+    assert 0.0 <= top_hit["chamfer_score"] <= 1.0
+    assert seg_sheet.exists()
+
+    # 3. window-scan --preserve-aspect --angles -10,0,10 --chamfer-weight 0.35 on Python engine
+    win_out = tmp_path / "py_win_v070"
+    rc = main(
+        [
+            "window-scan",
+            "--pages-dir",
+            str(fx["rot_pages"]),
+            "--queries",
+            str(fx["q_arch"]),
+            "--scales",
+            "56x60",
+            "--stride",
+            "10",
+            "--preserve-aspect",
+            "--angles",
+            "-10,0,10",
+            "--chamfer-weight",
+            "0.35",
+            "--engine",
+            "python",
+            "--out-dir",
+            str(win_out),
+        ]
+    )
+    assert rc == 0
+    wdata = json.loads((win_out / "window_scan.json").read_text(encoding="utf-8"))
+    assert wdata["preserve_aspect"] is True
+    assert wdata["results"][0]["hits"][0]["x"] < 100
+    assert abs(wdata["results"][0]["hits"][0]["angle"] - 10.0) < 1e-3
+    assert 0.0 <= wdata["results"][0]["hits"][0]["chamfer_score"] <= 1.0
+
+
+@pytest.mark.skipif(not rust_bridge.has_rust_engine(), reason="epigraphy-rs release binary not built")
+def test_v070_preserve_aspect_angles_and_chamfer_rust_engine(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    fx = _build_v070_fixtures(tmp_path)
+
+    # 1. CODH match-codh --preserve-aspect + --chamfer-weight 0.35 via CLI (Rust)
+    def _png_bytes(path: Path) -> bytes:
+        return path.read_bytes()
+
+    wide_img = np.full((64, 64), 240, dtype=np.uint8)
+    wide_img[8:56, 8:56][fx["wide_mask"]] = 20
+    wbuf = io.BytesIO()
+    Image.fromarray(wide_img, mode="L").save(wbuf, format="PNG")
+
+    zip_path = tmp_path / "TE00001_v070.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("TE00001/characters/U+7ACB/001.png", _png_bytes(fx["q_narrow"]))
+        zf.writestr("TE00001/characters/U+56DE/002.png", wbuf.getvalue())
+
+    codh_stretch = rust_bridge.run_rust_match_codh(
+        fx["q_narrow"],
+        [zip_path],
+        mode="full",
+        preserve_aspect=False,
+    )
+    codh_out = tmp_path / "rs_codh_v070"
+    rc = main(
+        [
+            "match-codh",
+            "--zips",
+            str(zip_path),
+            "--queries",
+            str(fx["q_narrow"]),
+            "--mode",
+            "full",
+            "--preserve-aspect",
+            "--angles",
+            "-8,0,8",
+            "--chamfer-weight",
+            "0.35",
+            "--engine",
+            "rust",
+            "--out-dir",
+            str(codh_out),
+        ]
+    )
+    assert rc == 0
+    cdata = json.loads((codh_out / "codh_matches.json").read_text(encoding="utf-8"))["q_narrow"]
+    assert cdata["preserve_aspect"] is True
+    assert cdata["angles"] == [-8.0, 0.0, 8.0]
+    assert abs(cdata["chamfer_weight"] - 0.35) < 1e-4
+    assert cdata["matches"][0]["char"] == "立"
+    wide_st = next(m["score"] for m in codh_stretch["matches"] if m["char"] == "回")
+    wide_lt = next(m["score"] for m in cdata["matches"] if m["char"] == "回")
+    assert wide_lt < wide_st - 0.25
+
+    # 2. segment-scan --angles -10,0,10 --chamfer-weight 0.35 via CLI (Rust)
+    seg_out = tmp_path / "rs_seg_v070"
+    rc = main(
+        [
+            "segment-scan",
+            "--pages-dir",
+            str(fx["rot_pages"]),
+            "--queries",
+            str(fx["q_arch"]),
+            "--angles",
+            "-10,0,10",
+            "--chamfer-weight",
+            "0.35",
+            "--engine",
+            "rust",
+            "--out-dir",
+            str(seg_out),
+        ]
+    )
+    assert rc == 0
+    sdata = json.loads((seg_out / "segment_scan.json").read_text(encoding="utf-8"))
+    assert sdata["engine"] == "rust"
+    assert sdata["angles"] == [-10.0, 0.0, 10.0]
+    hit_seg = sdata["results"][0]["hits"][0]
+    assert hit_seg["x"] < 100
+    assert abs(hit_seg["angle"] - 10.0) < 1e-3
+    assert 0.0 <= hit_seg["chamfer_score"] <= 1.0
+
+    # 3. window-scan --preserve-aspect --angles -10,0,10 --chamfer-weight 0.35 via CLI + rust_bridge
+    wdata = rust_bridge.run_rust_window_scan(
+        fx["rot_pages"],
+        [fx["q_arch"]],
+        scales="56x60",
+        stride=8,
+        preserve_aspect=True,
+        angles=[-10.0, 0.0, 10.0],
+        chamfer_weight=0.35,
+    )
+    assert wdata["preserve_aspect"] is True
+    assert wdata["angles"] == [-10.0, 0.0, 10.0]
+    assert abs(wdata["chamfer_weight"] - 0.35) < 1e-4
+    hit_win = wdata["results"][0]["hits"][0]
+    assert hit_win["x"] < 100
+    assert abs(hit_win["angle"] - 10.0) < 1e-3
+    assert 0.70 < hit_win["chamfer_score"] <= 1.0
+
+
+

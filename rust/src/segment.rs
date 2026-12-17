@@ -4,9 +4,10 @@
 
 use crate::codh::extract_query_mask_from_path;
 use crate::descriptor::{
-    build_dual_query_descriptors, compute_glyph_descriptor, score_candidate_dual, DescriptorConfig,
-    DualQueryDescriptors, MatchMode,
+    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer, score_candidate_set,
+    DescriptorConfig, MatchMode, QueryDescriptorSet,
 };
+use crate::features::ChamferGrid;
 use crate::preprocess::{
     dilate_binary_box, extract_grayscale, extract_woodblock_page_ink, load_image_path, BBox,
     BinarizeConfig, BinaryMask, GrayImageF32,
@@ -116,6 +117,8 @@ pub struct SegmentScanConfig {
     pub color_query: bool,
     /// When true, score every component against both original and horizontally mirrored (`反書`) query.
     pub mirror: bool,
+    /// Query rotation angles in degrees to precompute once before scanning (default: `[0.0]`).
+    pub angles: Vec<f32>,
     pub descriptor: DescriptorConfig,
     pub binarize: BinarizeConfig,
 }
@@ -151,6 +154,7 @@ impl Default for SegmentScanConfig {
             top_k: 50,
             color_query: false,
             mirror: false,
+            angles: vec![0.0],
             descriptor: DescriptorConfig::default(),
             binarize: BinarizeConfig::default(),
         }
@@ -184,6 +188,10 @@ pub struct SegmentHit {
     pub ink_pixels: usize,
     #[serde(default)]
     pub mirrored: bool,
+    #[serde(default)]
+    pub angle: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chamfer_score: Option<f32>,
 }
 
 /// Per-query top hits returned by `segment-scan`.
@@ -203,6 +211,12 @@ pub struct SegmentScanReport {
     pub polarity: String,
     #[serde(default)]
     pub mirror: bool,
+    #[serde(default)]
+    pub preserve_aspect: bool,
+    #[serde(default)]
+    pub angles: Vec<f32>,
+    #[serde(default)]
+    pub chamfer_weight: f32,
     pub top_weight: f32,
     pub bot_weight: f32,
     pub pages_total_found: usize,
@@ -535,13 +549,20 @@ pub fn scan_woodblock_segments(
         ));
     }
 
-    // Prepare shifted query descriptors (plus optional mirrored variants) once per query
-    let mut queries: Vec<(PathBuf, String, DualQueryDescriptors)> =
+    // Prepare rotated + optionally mirrored query descriptors (+ Chamfer DTs) once per query
+    let effective_angles: Vec<f32> = if cfg.angles.is_empty() {
+        vec![0.0]
+    } else {
+        cfg.angles.clone()
+    };
+    let use_chamfer = cfg.descriptor.chamfer_weight > 0.0;
+    let mut queries: Vec<(PathBuf, String, QueryDescriptorSet)> =
         Vec::with_capacity(query_paths.len());
     for qp in query_paths {
         let qmask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
-        let qdesc = build_dual_query_descriptors(&qmask, &cfg.descriptor, cfg.mirror)
-            .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
+        let qdesc =
+            build_query_descriptor_set(&qmask, &cfg.descriptor, cfg.mirror, &effective_angles)
+                .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
         let qname = qp
             .file_stem()
             .and_then(|s| s.to_str())
@@ -569,14 +590,33 @@ pub fn scan_woodblock_segments(
                 .unwrap_or("page")
                 .to_string();
             let page_str = page_path.to_string_lossy().to_string();
+            let mut chamfer_scratch = ChamferGrid::new();
 
             for comp in comps {
-                let desc = match compute_glyph_descriptor(&comp.mask, &cfg.descriptor) {
+                let desc = match compute_glyph_descriptor_with_chamfer(
+                    &comp.mask,
+                    &cfg.descriptor,
+                    if use_chamfer {
+                        Some(&mut chamfer_scratch)
+                    } else {
+                        None
+                    },
+                ) {
                     Some(d) => d,
                     None => continue,
                 };
                 for (q_idx, (_, _, qdesc)) in queries.iter().enumerate() {
-                    let bd = score_candidate_dual(qdesc, &desc, cfg.mode, &cfg.descriptor);
+                    let bd = score_candidate_set(
+                        qdesc,
+                        &desc,
+                        if use_chamfer {
+                            Some(&chamfer_scratch)
+                        } else {
+                            None
+                        },
+                        cfg.mode,
+                        &cfg.descriptor,
+                    );
                     local_map.entry(q_idx).or_default().push(SegmentHit {
                         page: page_name.clone(),
                         page_path: page_str.clone(),
@@ -592,6 +632,8 @@ pub fn scan_woodblock_segments(
                         fill_ratio: (comp.fill_ratio * 1000.0).round() / 1000.0,
                         ink_pixels: comp.ink_pixels,
                         mirrored: bd.mirrored,
+                        angle: bd.angle,
+                        chamfer_score: bd.chamfer_score.map(|c| (c * 10000.0).round() / 10000.0),
                     });
                 }
             }
@@ -650,6 +692,9 @@ pub fn scan_woodblock_segments(
         mode: cfg.mode.as_str().to_string(),
         polarity: cfg.polarity.as_str().to_string(),
         mirror: cfg.mirror,
+        preserve_aspect: cfg.descriptor.preserve_aspect,
+        angles: effective_angles,
+        chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,
         bot_weight: cfg.descriptor.bot_weight,
         pages_total_found,
@@ -687,6 +732,7 @@ pub fn render_segment_contact_sheets(
                 h: h.h,
                 score: h.score,
                 mirrored: h.mirrored,
+                angle: h.angle,
             })
             .collect();
         let title = format!("SEGMENT-SCAN: {}", qr.query_name);

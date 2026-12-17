@@ -7,6 +7,7 @@ use epigraphy_core::descriptor::{
     build_query_descriptors, compute_glyph_descriptor, score_candidate, DescriptorConfig,
     MatchMode,
 };
+use epigraphy_core::features::{format_angle_tag, parse_angles};
 use epigraphy_core::ink_trace::{
     compute_ink_darkness_from_path, detect_horizontal_bars, measure_loop_openness,
     render_ink_contours, score_stroke_continuity, InkMapConfig, InkTraceReport, Roi,
@@ -121,6 +122,15 @@ enum Commands {
         /// Score every candidate against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
+        /// Preserve glyph aspect ratio via centered letterbox normalization instead of square stretching.
+        #[arg(long)]
+        preserve_aspect: bool,
+        /// Comma-separated query rotation angles in degrees (e.g. `-8,0,8`; default: `0`).
+        #[arg(long, default_value = "0", allow_hyphen_values = true)]
+        angles: String,
+        /// Blend weight in `[0.0, 1.0]` for bidirectional Chamfer contour similarity (default: `0.0` = disabled).
+        #[arg(long, default_value_t = 0.0)]
+        chamfer_weight: f32,
         /// Upper-register spatial & blend weight (default: 1.0).
         #[arg(long, default_value_t = 1.0)]
         top_weight: f32,
@@ -210,6 +220,15 @@ enum Commands {
         /// Score every component against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
+        /// Preserve glyph aspect ratio via centered letterbox normalization instead of square stretching.
+        #[arg(long)]
+        preserve_aspect: bool,
+        /// Comma-separated query rotation angles in degrees (e.g. `-8,0,8`; default: `0`).
+        #[arg(long, default_value = "0", allow_hyphen_values = true)]
+        angles: String,
+        /// Blend weight in `[0.0, 1.0]` for bidirectional Chamfer contour similarity (default: `0.0` = disabled).
+        #[arg(long, default_value_t = 0.0)]
+        chamfer_weight: f32,
         /// Upper-register spatial & blend weight (default: 1.0).
         #[arg(long, default_value_t = 1.0)]
         top_weight: f32,
@@ -328,6 +347,15 @@ enum Commands {
         /// Score every window against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
+        /// Preserve glyph aspect ratio via centered letterbox normalization instead of square stretching.
+        #[arg(long)]
+        preserve_aspect: bool,
+        /// Comma-separated query rotation angles in degrees (e.g. `-8,0,8`; default: `0`).
+        #[arg(long, default_value = "0", allow_hyphen_values = true)]
+        angles: String,
+        /// Blend weight in `[0.0, 1.0]` for bidirectional Chamfer contour similarity applied in Stage B (default: `0.0` = disabled).
+        #[arg(long, default_value_t = 0.0)]
+        chamfer_weight: f32,
         /// Upper-register spatial & blend weight (default: 1.0).
         #[arg(long, default_value_t = 1.0)]
         top_weight: f32,
@@ -606,6 +634,9 @@ fn main() -> Result<()> {
             expected,
             color_query,
             mirror,
+            preserve_aspect,
+            angles,
+            chamfer_weight,
             top_weight,
             bot_weight,
             thinning,
@@ -618,21 +649,25 @@ fn main() -> Result<()> {
             configure_rayon_threads(threads);
             let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
             let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
+            let parsed_angles = parse_angles(&angles)?;
             let mut cfg = CodhScanConfig {
                 mode: mode.into(),
                 top_k: top,
                 max_per_char,
                 color_query,
                 mirror,
+                angles: parsed_angles,
                 ..Default::default()
             };
             cfg.descriptor.thinning = thinning.into();
             cfg.descriptor.top_weight = top_weight;
             cfg.descriptor.bot_weight = bot_weight;
+            cfg.descriptor.preserve_aspect = preserve_aspect;
+            cfg.descriptor.chamfer_weight = chamfer_weight;
 
             let report = scan_codh_zips(&query, &zips, pool.as_ref(), expected_ch, &cfg)?;
             println!(
-                "Scanned {} CODH entries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, w={:.2}/{:.2}]",
+                "Scanned {} CODH entries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, chamfer={:.2}, w={:.2}/{:.2}]",
                 report.scanned_entries,
                 report.valid_glyphs,
                 report.filtered_out,
@@ -640,19 +675,23 @@ fn main() -> Result<()> {
                 report.glyphs_per_sec,
                 report.mode,
                 report.mirror,
+                if report.preserve_aspect { "letterbox" } else { "stretch" },
+                report.chamfer_weight,
                 report.top_weight,
                 report.bot_weight
             );
             for (rank, h) in report.matches.iter().take(12).enumerate() {
                 let mir_tag = if h.mirrored { " [M]" } else { "" };
+                let ang_tag = format_angle_tag(h.angle);
                 println!(
-                    "  #{:2} {} ({}) [{}] score={:.4}{} (full={:.3} top={:.3} bot={:.3})",
+                    "  #{:2} {} ({}) [{}] score={:.4}{}{} (full={:.3} top={:.3} bot={:.3})",
                     rank + 1,
                     h.char,
                     h.codepoint,
                     h.book_name,
                     h.score,
                     mir_tag,
+                    ang_tag,
                     h.full_score,
                     h.top_score,
                     h.bot_score
@@ -660,9 +699,10 @@ fn main() -> Result<()> {
             }
             if let Some(exp) = &report.expected_rank {
                 let mir_tag = if exp.mirrored { " [M]" } else { "" };
+                let ang_tag = format_angle_tag(exp.angle);
                 println!(
-                    "  Expected '{}' ({}): rank #{} score={:.4}{} [{}]",
-                    exp.char, exp.codepoint, exp.rank, exp.score, mir_tag, exp.book_name
+                    "  Expected '{}' ({}): rank #{} score={:.4}{}{} [{}]",
+                    exp.char, exp.codepoint, exp.rank, exp.score, mir_tag, ang_tag, exp.book_name
                 );
             }
             if let Some(jp) = &json_out {
@@ -809,6 +849,9 @@ fn main() -> Result<()> {
             top,
             color_query,
             mirror,
+            preserve_aspect,
+            angles,
+            chamfer_weight,
             top_weight,
             bot_weight,
             dilate_radius,
@@ -832,11 +875,13 @@ fn main() -> Result<()> {
             sheet_limit,
         } => {
             configure_rayon_threads(threads);
+            let parsed_angles = parse_angles(&angles)?;
             let mut cfg = SegmentScanConfig {
                 mode: mode.into(),
                 top_k: top,
                 color_query,
                 mirror,
+                angles: parsed_angles,
                 dilate_radius,
                 page_from,
                 page_to,
@@ -846,6 +891,8 @@ fn main() -> Result<()> {
             };
             cfg.descriptor.top_weight = top_weight;
             cfg.descriptor.bot_weight = bot_weight;
+            cfg.descriptor.preserve_aspect = preserve_aspect;
+            cfg.descriptor.chamfer_weight = chamfer_weight;
             if let Some(v) = min_width {
                 cfg.min_width = v as usize;
             }
@@ -876,7 +923,7 @@ fn main() -> Result<()> {
 
             let report = scan_woodblock_segments(&pages_dir, &query, &cfg)?;
             println!(
-                "Scanned {}/{} page(s), {} candidate components in {:.1} ms ({:.1} pages/sec, polarity={}, mirror={}, w={:.2}/{:.2})",
+                "Scanned {}/{} page(s), {} candidate components in {:.1} ms ({:.1} pages/sec, polarity={}, mirror={}, aspect={}, chamfer={:.2}, w={:.2}/{:.2})",
                 report.pages_scanned,
                 report.pages_total_found,
                 report.components_extracted,
@@ -884,6 +931,8 @@ fn main() -> Result<()> {
                 report.pages_per_sec,
                 report.polarity,
                 report.mirror,
+                if report.preserve_aspect { "letterbox" } else { "stretch" },
+                report.chamfer_weight,
                 report.top_weight,
                 report.bot_weight
             );
@@ -891,12 +940,14 @@ fn main() -> Result<()> {
                 println!("=== {} (top {}) ===", qr.query_name, qr.hits.len().min(10));
                 for (rank, h) in qr.hits.iter().take(10).enumerate() {
                     let mir_tag = if h.mirrored { " [M]" } else { "" };
+                    let ang_tag = format_angle_tag(h.angle);
                     println!(
-                        "  #{:2} {} score={:.4}{} box=({},{},{}x{}) fill={:.2}",
+                        "  #{:2} {} score={:.4}{}{} box=({},{},{}x{}) fill={:.2}",
                         rank + 1,
                         h.page,
                         h.score,
                         mir_tag,
+                        ang_tag,
                         h.x,
                         h.y,
                         h.w,
@@ -935,6 +986,9 @@ fn main() -> Result<()> {
             mode,
             color_query,
             mirror,
+            preserve_aspect,
+            angles,
+            chamfer_weight,
             top_weight,
             bot_weight,
             top,
@@ -946,6 +1000,7 @@ fn main() -> Result<()> {
         } => {
             configure_rayon_threads(threads);
             let parsed_scales = parse_scales(&scales)?;
+            let parsed_angles = parse_angles(&angles)?;
             let parsed_crop = match crop_box.as_deref() {
                 Some(spec) => Some(parse_crop_box(spec)?),
                 None => None,
@@ -967,14 +1022,17 @@ fn main() -> Result<()> {
                 top_k: top,
                 color_query,
                 mirror,
+                angles: parsed_angles,
                 ..Default::default()
             };
             cfg.descriptor.top_weight = top_weight;
             cfg.descriptor.bot_weight = bot_weight;
+            cfg.descriptor.preserve_aspect = preserve_aspect;
+            cfg.descriptor.chamfer_weight = chamfer_weight;
 
             let report = scan_woodblock_windows(&pages_dir, &query, &cfg)?;
             println!(
-                "Window-scanned {}/{} page(s) (scales={}, stride={}, {} evaluated / {} scored) in {:.1} ms ({:.1} pages/sec, polarity={}, mirror={}, w={:.2}/{:.2})",
+                "Window-scanned {}/{} page(s) (scales={}, stride={}, {} evaluated / {} scored) in {:.1} ms ({:.1} pages/sec, polarity={}, mirror={}, aspect={}, chamfer={:.2}, w={:.2}/{:.2})",
                 report.pages_scanned,
                 report.pages_total_found,
                 report.scales.join(","),
@@ -985,6 +1043,8 @@ fn main() -> Result<()> {
                 report.pages_per_sec,
                 report.polarity,
                 report.mirror,
+                if report.preserve_aspect { "letterbox" } else { "stretch" },
+                report.chamfer_weight,
                 report.top_weight,
                 report.bot_weight
             );
@@ -992,12 +1052,14 @@ fn main() -> Result<()> {
                 println!("=== {} (top {}) ===", qr.query_name, qr.hits.len().min(10));
                 for (rank, h) in qr.hits.iter().take(10).enumerate() {
                     let mir_tag = if h.mirrored { " [M]" } else { "" };
+                    let ang_tag = format_angle_tag(h.angle);
                     println!(
-                        "  #{:2} {} score={:.4}{} box=({},{},{}x{}) scale={}x{} fill={:.2}",
+                        "  #{:2} {} score={:.4}{}{} box=({},{},{}x{}) scale={}x{} fill={:.2}",
                         rank + 1,
                         h.page,
                         h.score,
                         mir_tag,
+                        ang_tag,
                         h.x,
                         h.y,
                         h.w,

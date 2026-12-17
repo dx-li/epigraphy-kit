@@ -941,6 +941,54 @@ pub fn normalize_square_stretch(
     Some((out, aspect))
 }
 
+/// Tight-crop a binary mask, uniformly scale to fit inside `(size - 2*pad) x (size - 2*pad)`
+/// while preserving the glyph's true aspect ratio, center on a clean `size x size` canvas
+/// (letterbox padding), and threshold back to binary.
+pub fn normalize_square_letterbox(
+    mask: &BinaryMask,
+    size: usize,
+    pad: usize,
+    min_pixels: usize,
+    resize_threshold: f32,
+) -> Option<(BinaryMask, f32)> {
+    if mask.count_ones() < min_pixels {
+        return None;
+    }
+    let bbox = tight_bbox(mask)?;
+    let cw = bbox.width();
+    let ch = bbox.height();
+    let aspect = cw as f32 / ch.max(1) as f32;
+
+    let inner = size.saturating_sub(2 * pad).max(4);
+    let max_dim = cw.max(ch).max(1) as f32;
+    let scale = inner as f32 / max_dim;
+    let nw = ((cw as f32 * scale).round() as usize).clamp(1, inner);
+    let nh = ((ch as f32 * scale).round() as usize).clamp(1, inner);
+
+    let crop = mask.crop(bbox).to_f32();
+    let resized = resize_bilinear_f32(&crop, nw, nh);
+
+    let ox = pad + (inner - nw) / 2;
+    let oy = pad + (inner - nh) / 2;
+    let mut out = BinaryMask::zeros(size, size);
+    let mut count = 0usize;
+    for y in 0..nh {
+        let src_row = &resized.data[y * nw..(y + 1) * nw];
+        let dst_off = (oy + y) * size + ox;
+        for x in 0..nw {
+            if src_row[x] > resize_threshold {
+                out.data[dst_off + x] = 1;
+                count += 1;
+            }
+        }
+    }
+    let min_req = min_pixels.min((nw * nh).max(1)).max(4.min(min_pixels));
+    if count < min_req {
+        return None;
+    }
+    Some((out, aspect))
+}
+
 /// Fast pure-Rust Zhang-Suen morphological skeletonization.
 ///
 /// Thins foreground shapes to 1-pixel topological centerlines with zero per-iteration

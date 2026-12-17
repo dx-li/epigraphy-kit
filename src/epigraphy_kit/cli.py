@@ -443,8 +443,9 @@ def _render_python_scan_contact_sheet(
         x1, y1 = min(pw, hx + hw + cpad), min(ph, hy + hh + cpad)
         crop = pg.crop((x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)))
         is_mir = bool(hit.get("mirrored", False))
+        ang_val = float(hit.get("angle", 0.0))  # type: ignore[arg-type]
         sc_val = float(hit["score"])  # type: ignore[arg-type]
-        l1 = f"#{idx + 1:02d} {sc_val:.3f}" + (" [M]" if is_mir else "")
+        l1 = f"#{idx + 1:02d} {sc_val:.3f}" + (" [M]" if is_mir else "") + _format_angle_tag(ang_val)
         pg_name = str(hit["page"])
         l2 = f"..{pg_name[-16:]}" if len(pg_name) > 18 else pg_name
         accent = (210, 45, 45) if is_mir else (45, 105, 185)
@@ -453,6 +454,124 @@ def _render_python_scan_contact_sheet(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path)
     return out_path
+
+
+def _parse_angles_str(spec: str | None) -> list[float]:
+    raw = (spec or "0").strip()
+    angles: list[float] = []
+    for tok in raw.replace(" ", ",").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        deg = float(tok)
+        if not (-180.0 <= deg <= 180.0):
+            raise ValueError(f"--angles values must be in [-180, 180], got {deg}")
+        norm = 0.0 if abs(deg) < 1e-4 else deg
+        if not any(abs(a - norm) < 1e-4 for a in angles):
+            angles.append(norm)
+    if not angles:
+        raise ValueError("Provide at least one angle in --angles (e.g. '0' or '-8,0,8').")
+    return angles
+
+
+def _validate_chamfer_weight(weight: float) -> float:
+    w = float(weight)
+    if not (0.0 <= w <= 1.0):
+        raise ValueError(f"--chamfer-weight must be in [0.0, 1.0], got {w}")
+    return w
+
+
+def _format_angle_tag(angle: float) -> str:
+    if abs(angle) <= 1e-3:
+        return ""
+    rounded = round(angle)
+    if abs(angle - rounded) < 1e-3:
+        return f" [{int(rounded):+d}°]"
+    return f" [{angle:+.1f}°]"
+
+
+def _rotate_binary_mask_py(mask: np.ndarray, angle_deg: float) -> np.ndarray:
+    arr = np.asarray(mask, dtype=bool)
+    if abs(angle_deg) < 1e-4:
+        return arr
+    ys, xs = np.where(arr)
+    if ys.size == 0:
+        return arr
+    crop = arr[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    from scipy import ndimage
+
+    rotated = ndimage.rotate(
+        crop.astype(np.float32),
+        angle_deg,
+        reshape=True,
+        order=1,
+        mode="constant",
+        cval=0.0,
+    ) >= 0.45
+    rys, rxs = np.where(rotated)
+    if rys.size == 0:
+        return rotated
+    return rotated[int(rys.min()) : int(rys.max()) + 1, int(rxs.min()) : int(rxs.max()) + 1]
+
+
+def _normalize_mask_py(
+    mask: np.ndarray,
+    size: int = 48,
+    *,
+    preserve_aspect: bool = False,
+) -> tuple[np.ndarray | None, float]:
+    arr = np.asarray(mask, dtype=bool)
+    ys, xs = np.where(arr)
+    if ys.size < 10:
+        return None, 1.0
+    if preserve_aspect:
+        return normalize_square(arr, size=size)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    crop = arr[y0:y1, x0:x1]
+    ch, cw = crop.shape
+    aspect = float(cw) / float(max(1, ch))
+    pad = max(1, size // 12)
+    inner = max(4, size - 2 * pad)
+    im = Image.fromarray((crop.astype(np.uint8) * 255)).resize(
+        (inner, inner), Image.Resampling.BILINEAR
+    )
+    canvas = np.zeros((size, size), dtype=np.float32)
+    canvas[pad : pad + inner, pad : pad + inner] = np.asarray(im, dtype=np.float32) / 255.0
+    return canvas, aspect
+
+
+def _chamfer_grid_py(norm_canvas: np.ndarray, size: int = 32) -> tuple[np.ndarray, np.ndarray]:
+    from scipy import ndimage
+
+    fg_src = np.asarray(norm_canvas) > 0.35
+    h, w = fg_src.shape
+    fg = np.zeros((size, size), dtype=bool)
+    ys, xs = np.where(fg_src)
+    if ys.size > 0:
+        dy = (ys * size) // max(1, h)
+        dx = (xs * size) // max(1, w)
+        fg[dy, dx] = True
+    fg_flat = np.flatnonzero(fg)
+    if fg_flat.size == 0:
+        return np.full((size * size,), 1000.0, dtype=np.float32), fg_flat
+    dt = ndimage.distance_transform_edt(~fg).astype(np.float32).ravel()
+    return dt, fg_flat
+
+
+def _chamfer_similarity_py(
+    a: tuple[np.ndarray, np.ndarray],
+    b: tuple[np.ndarray, np.ndarray],
+    sigma: float = 3.5,
+) -> float:
+    dt_a, fg_a = a
+    dt_b, fg_b = b
+    if fg_a.size == 0 or fg_b.size == 0:
+        return 0.0
+    mean_ab = float(dt_b[fg_a].mean())
+    mean_ba = float(dt_a[fg_b].mean())
+    mean_bidir = 0.5 * (mean_ab + mean_ba)
+    return float(max(0.0, min(1.0, np.exp(-mean_bidir / max(1e-3, sigma)))))
 
 
 def _apply_register_weights_2d(arr: np.ndarray, top_weight: float, bot_weight: float) -> np.ndarray:
@@ -475,6 +594,9 @@ def _cmd_match_codh(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     engine = _resolve_engine(getattr(args, "engine", "auto"))
     mirror = bool(getattr(args, "mirror", False))
+    preserve_aspect = bool(getattr(args, "preserve_aspect", False))
+    angles = _parse_angles_str(getattr(args, "angles", "0"))
+    chamfer_weight = _validate_chamfer_weight(getattr(args, "chamfer_weight", 0.0))
     top_weight = float(getattr(args, "top_weight", 1.0))
     bot_weight = float(getattr(args, "bot_weight", 1.0))
     explicit_sheet = getattr(args, "sheet_out", None)
@@ -506,6 +628,9 @@ def _cmd_match_codh(args: argparse.Namespace) -> int:
                 expected=exp_char,
                 color_query=args.color_query,
                 mirror=mirror,
+                preserve_aspect=preserve_aspect,
+                angles=angles,
+                chamfer_weight=chamfer_weight,
                 top_weight=top_weight,
                 bot_weight=bot_weight,
                 threads=args.workers if args.workers and args.workers > 0 else 0,
@@ -519,6 +644,9 @@ def _cmd_match_codh(args: argparse.Namespace) -> int:
                 "engine": "rust",
                 "mode": report.get("mode", "balanced"),
                 "mirror": report.get("mirror", mirror),
+                "preserve_aspect": report.get("preserve_aspect", preserve_aspect),
+                "angles": report.get("angles", angles),
+                "chamfer_weight": report.get("chamfer_weight", chamfer_weight),
                 "top_weight": report.get("top_weight", top_weight),
                 "bot_weight": report.get("bot_weight", bot_weight),
                 "scanned_entries": report.get("scanned_entries", 0),
@@ -536,7 +664,10 @@ def _cmd_match_codh(args: argparse.Namespace) -> int:
             )
             for rank, m in enumerate(matches[:12], 1):
                 mir_tag = " [M]" if m.get("mirrored") else ""
-                print(f"  #{rank:2d} {m['char']} [{m['book_name']}] score={m['score']:.4f}{mir_tag}")
+                ang_tag = _format_angle_tag(float(m.get("angle", 0.0)))
+                print(
+                    f"  #{rank:2d} {m['char']} [{m['book_name']}] score={m['score']:.4f}{mir_tag}{ang_tag}"
+                )
             if sheet_out is not None and sheet_out.exists():
                 print(f"  Contact sheet -> {sheet_out}")
 
@@ -1152,6 +1283,9 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
     json_path = out_dir / "segment_scan.json"
     parsed_crop = _parse_crop_box_str(args.crop_box)
     mirror = bool(getattr(args, "mirror", False))
+    preserve_aspect = bool(getattr(args, "preserve_aspect", False))
+    angles = _parse_angles_str(getattr(args, "angles", "0"))
+    chamfer_weight = _validate_chamfer_weight(getattr(args, "chamfer_weight", 0.0))
     top_weight = float(getattr(args, "top_weight", 1.0))
     bot_weight = float(getattr(args, "bot_weight", 1.0))
     sheet_out = getattr(args, "sheet_out", None)
@@ -1169,6 +1303,9 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
             top_k=args.top_k,
             color_query=args.color_query,
             mirror=mirror,
+            preserve_aspect=preserve_aspect,
+            angles=angles,
+            chamfer_weight=chamfer_weight,
             top_weight=top_weight,
             bot_weight=bot_weight,
             dilate_radius=args.dilate_radius,
@@ -1195,6 +1332,8 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
             f"Scanned {report['pages_scanned']}/{report.get('pages_total_found', report['pages_scanned'])} page(s), "
             f"{report['components_extracted']} component(s) in {report['elapsed_ms']:.1f}ms "
             f"[rust, polarity={report.get('polarity', args.polarity)}, mirror={report.get('mirror', mirror)}, "
+            f"aspect={'letterbox' if report.get('preserve_aspect', preserve_aspect) else 'stretch'}, "
+            f"chamfer={report.get('chamfer_weight', chamfer_weight):.2f}, "
             f"w={report.get('top_weight', top_weight):.2f}/{report.get('bot_weight', bot_weight):.2f}]"
         )
         for qr in report.get("results", []):
@@ -1202,8 +1341,9 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
             for rank, h in enumerate(qr["hits"][:10], 1):
                 fill_txt = f" fill={h['fill_ratio']:.2f}" if "fill_ratio" in h else ""
                 mir_tag = " [M]" if h.get("mirrored") else ""
+                ang_tag = _format_angle_tag(float(h.get("angle", 0.0)))
                 print(
-                    f"  #{rank:2d} {h['page']} score={h['score']:.4f}{mir_tag} "
+                    f"  #{rank:2d} {h['page']} score={h['score']:.4f}{mir_tag}{ang_tag} "
                     f"box=({h['x']},{h['y']},{h['w']}x{h['h']}){fill_txt}"
                 )
         print(f"Saved segment-scan JSON -> {json_path}")
@@ -1245,6 +1385,7 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
     descs_coarse = []
     descs_grad = []
     aspects = []
+    cand_chamfers: list[tuple[np.ndarray, np.ndarray]] = []
 
     for p in pages:
         lum = load_grayscale(p)
@@ -1289,7 +1430,7 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
             fill = float(ink_px) / float(bw * bh)
             if fill < min_fill or fill > max_fill:
                 continue
-            norm, norm_asp = normalize_square(crop, size=48)
+            norm, norm_asp = _normalize_mask_py(crop, size=48, preserve_aspect=preserve_aspect)
             if norm is None:
                 continue
             weighted_norm = _apply_register_weights_2d(norm.astype(np.float32), top_weight, bot_weight)
@@ -1300,54 +1441,85 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
             descs_coarse.append(d.blur_coarse)
             descs_grad.append(d.grad_orient)
             aspects.append(norm_asp)
+            if chamfer_weight > 0.0:
+                cand_chamfers.append(_chamfer_grid_py(norm))
 
     results = []
     for q in args.queries:
         qpath = Path(q)
         qmask = binarize_color_glyph(qpath) if args.color_query else extract_artifact_mask(qpath)
-        qnorm, qasp = normalize_square(qmask, size=48)
         hits_list = []
-        if qnorm is not None and seg_records:
+        if qmask is not None and seg_records:
             mf = np.vstack(descs_fine)
             mc = np.vstack(descs_coarse)
             mg = np.vstack(descs_grad)
             ma = np.asarray(aspects, dtype=np.float32)
-            q_weighted = _apply_register_weights_2d(qnorm.astype(np.float32), top_weight, bot_weight)
-            scores = score_descriptor_batch(mf, mc, mg, ma, q_weighted, qasp)
-            mirrored_flags = np.zeros(len(scores), dtype=bool)
+
+            best_scores = np.full(len(seg_records), -np.inf, dtype=np.float32)
+            best_mirrored = np.zeros(len(seg_records), dtype=bool)
+            best_angles = np.zeros(len(seg_records), dtype=np.float32)
+            best_chamfer = np.zeros(len(seg_records), dtype=np.float32)
+
+            orientations = [(qmask, False)]
             if mirror:
-                q_mir = _apply_register_weights_2d(np.fliplr(qnorm).astype(np.float32), top_weight, bot_weight)
-                scores_mir = score_descriptor_batch(mf, mc, mg, ma, q_mir, qasp)
-                better_mir = scores_mir > scores
-                scores = np.where(better_mir, scores_mir, scores)
-                mirrored_flags = better_mir
-            order = np.argsort(-scores)
+                orientations.append((np.fliplr(qmask), True))
+
+            for base_mask, is_mir in orientations:
+                for ang in angles:
+                    rmask = _rotate_binary_mask_py(base_mask, ang)
+                    qnorm, qasp = _normalize_mask_py(rmask, size=48, preserve_aspect=preserve_aspect)
+                    if qnorm is None:
+                        continue
+                    q_weighted = _apply_register_weights_2d(
+                        qnorm.astype(np.float32), top_weight, bot_weight
+                    )
+                    sc_vec = score_descriptor_batch(mf, mc, mg, ma, q_weighted, qasp)
+                    csim_vec: np.ndarray | None = None
+                    if chamfer_weight > 0.0:
+                        q_cg = _chamfer_grid_py(qnorm)
+                        csim_vec = np.asarray(
+                            [_chamfer_similarity_py(q_cg, cc) for cc in cand_chamfers],
+                            dtype=np.float32,
+                        )
+                        sc_vec = (1.0 - chamfer_weight) * sc_vec + chamfer_weight * csim_vec
+                    better = sc_vec > best_scores
+                    best_scores = np.where(better, sc_vec, best_scores)
+                    best_mirrored = np.where(better, is_mir, best_mirrored)
+                    best_angles = np.where(better, float(ang), best_angles)
+                    if csim_vec is not None:
+                        best_chamfer = np.where(better, csim_vec, best_chamfer)
+
+            order = np.argsort(-best_scores)
             per_page: dict[str, int] = {}
             for idx in order:
+                if not np.isfinite(best_scores[int(idx)]):
+                    continue
                 p, (x0, y0, x1, y1), asp, fill, ink_px = seg_records[int(idx)]
                 p_str = str(p)
                 if args.max_per_page > 0 and per_page.get(p_str, 0) >= args.max_per_page:
                     continue
                 per_page[p_str] = per_page.get(p_str, 0) + 1
-                sc = round(float(scores[int(idx)]), 4)
-                hits_list.append(
-                    {
-                        "page": p.stem,
-                        "page_path": p_str,
-                        "x": x0,
-                        "y": y0,
-                        "w": x1 - x0,
-                        "h": y1 - y0,
-                        "score": sc,
-                        "full_score": sc,
-                        "top_score": sc,
-                        "bot_score": sc,
-                        "aspect": round(float(asp), 3),
-                        "fill_ratio": round(float(fill), 3),
-                        "ink_pixels": ink_px,
-                        "mirrored": bool(mirrored_flags[int(idx)]),
-                    }
-                )
+                sc = round(float(best_scores[int(idx)]), 4)
+                hit_obj: dict[str, object] = {
+                    "page": p.stem,
+                    "page_path": p_str,
+                    "x": x0,
+                    "y": y0,
+                    "w": x1 - x0,
+                    "h": y1 - y0,
+                    "score": sc,
+                    "full_score": sc,
+                    "top_score": sc,
+                    "bot_score": sc,
+                    "aspect": round(float(asp), 3),
+                    "fill_ratio": round(float(fill), 3),
+                    "ink_pixels": ink_px,
+                    "mirrored": bool(best_mirrored[int(idx)]),
+                    "angle": float(best_angles[int(idx)]),
+                }
+                if chamfer_weight > 0.0:
+                    hit_obj["chamfer_score"] = round(float(best_chamfer[int(idx)]), 4)
+                hits_list.append(hit_obj)
                 if len(hits_list) >= args.top_k:
                     break
         results.append({"query": str(qpath), "query_name": qpath.stem, "hits": hits_list})
@@ -1359,6 +1531,9 @@ def _cmd_segment_scan(args: argparse.Namespace) -> int:
         "mode": args.mode,
         "polarity": args.polarity,
         "mirror": mirror,
+        "preserve_aspect": preserve_aspect,
+        "angles": angles,
+        "chamfer_weight": chamfer_weight,
         "top_weight": top_weight,
         "bot_weight": bot_weight,
         "pages_total_found": len(all_pages),
@@ -1431,6 +1606,9 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
     scales = _parse_scales_str(args.scales)
     strip_lines = not args.no_strip_lines
     mirror = bool(getattr(args, "mirror", False))
+    preserve_aspect = bool(getattr(args, "preserve_aspect", False))
+    angles = _parse_angles_str(getattr(args, "angles", "0"))
+    chamfer_weight = _validate_chamfer_weight(getattr(args, "chamfer_weight", 0.0))
     top_weight = float(getattr(args, "top_weight", 1.0))
     bot_weight = float(getattr(args, "bot_weight", 1.0))
     sheet_out = getattr(args, "sheet_out", None)
@@ -1459,6 +1637,9 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
             mode=args.mode,
             color_query=args.color_query,
             mirror=mirror,
+            preserve_aspect=preserve_aspect,
+            angles=angles,
+            chamfer_weight=chamfer_weight,
             top_weight=top_weight,
             bot_weight=bot_weight,
             top_k=args.top_k,
@@ -1472,14 +1653,17 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
             f"Window-scanned {report['pages_scanned']}/{report.get('pages_total_found', report['pages_scanned'])} page(s) "
             f"({report['windows_evaluated']} eval / {report['windows_scored']} scored) in {report['elapsed_ms']:.1f}ms "
             f"[rust, polarity={report.get('polarity', args.polarity)}, mirror={report.get('mirror', mirror)}, "
+            f"aspect={'letterbox' if report.get('preserve_aspect', preserve_aspect) else 'stretch'}, "
+            f"chamfer={report.get('chamfer_weight', chamfer_weight):.2f}, "
             f"w={report.get('top_weight', top_weight):.2f}/{report.get('bot_weight', bot_weight):.2f}]"
         )
         for qr in report.get("results", []):
             print(f"=== {qr['query_name']} (top {min(10, len(qr['hits']))}) ===")
             for rank, h in enumerate(qr["hits"][:10], 1):
                 mir_tag = " [M]" if h.get("mirrored") else ""
+                ang_tag = _format_angle_tag(float(h.get("angle", 0.0)))
                 print(
-                    f"  #{rank:2d} {h['page']} score={h['score']:.4f}{mir_tag} "
+                    f"  #{rank:2d} {h['page']} score={h['score']:.4f}{mir_tag}{ang_tag} "
                     f"box=({h['x']},{h['y']},{h['w']}x{h['h']}) scale={h['scale_w']}x{h['scale_h']} fill={h['fill_ratio']:.2f}"
                 )
         print(f"Saved window-scan JSON -> {json_path}")
@@ -1508,14 +1692,30 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
         raise ValueError("No pages matched the requested --page-from / --page-to slice.")
 
     stride = args.stride if args.stride is not None else max(4, min(min(w, h) for w, h in scales) // 4)
-    q_prepared = []
+    q_prepared: list[tuple[Path, str, list[tuple[np.ndarray, float, bool, float, tuple[np.ndarray, np.ndarray] | None]]]] = []
     for q in args.queries:
         qpath = Path(q)
         qmask = binarize_color_glyph(qpath) if args.color_query else extract_artifact_mask(qpath)
-        qnorm, qasp = normalize_square(qmask, size=48)
-        if qnorm is None:
+        if qmask is None:
             raise ValueError(f"Query glyph has too few foreground pixels: {qpath}")
-        q_prepared.append((qpath, qpath.stem, qnorm, qasp))
+        orientations = [(qmask, False)]
+        if mirror:
+            orientations.append((np.fliplr(qmask), True))
+        variants = []
+        for base_mask, is_mir in orientations:
+            for ang in angles:
+                rmask = _rotate_binary_mask_py(base_mask, ang)
+                qnorm, qasp = _normalize_mask_py(rmask, size=48, preserve_aspect=preserve_aspect)
+                if qnorm is None:
+                    continue
+                q_weighted = _apply_register_weights_2d(
+                    qnorm.astype(np.float32), top_weight, bot_weight
+                )
+                q_cg = _chamfer_grid_py(qnorm) if chamfer_weight > 0.0 else None
+                variants.append((q_weighted, qasp, is_mir, float(ang), q_cg))
+        if not variants:
+            raise ValueError(f"Query glyph has too few foreground pixels: {qpath}")
+        q_prepared.append((qpath, qpath.stem, variants))
 
     merged_hits: list[list[dict[str, object]]] = [[] for _ in q_prepared]
     total_eval = 0
@@ -1546,6 +1746,7 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
 
         win_meta: list[tuple[int, int, int, int, int, int, float, float, float, int]] = []
         d_fine, d_coarse, d_grad, d_asp = [], [], [], []
+        win_norms: list[np.ndarray] = []
 
         for sw, sh in scales:
             if sw > mw or sh > mh:
@@ -1583,7 +1784,9 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
                     iw, ih = ix1 - ix0, iy1 - iy0
                     if iw < min_iw or ih < min_ih:
                         continue
-                    norm, asp = normalize_square(crop[iy0:iy1, ix0:ix1], size=48)
+                    norm, asp = _normalize_mask_py(
+                        crop[iy0:iy1, ix0:ix1], size=48, preserve_aspect=preserve_aspect
+                    )
                     if norm is None:
                         continue
                     total_scored += 1
@@ -1593,6 +1796,8 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
                     d_coarse.append(desc.blur_coarse)
                     d_grad.append(desc.grad_orient)
                     d_asp.append(asp)
+                    if chamfer_weight > 0.0:
+                        win_norms.append(norm)
                     win_meta.append(
                         (off_x + x + ix0, off_y + y + iy0, iw, ih, sw, sh, asp, fill, border_ink, ink_cnt)
                     )
@@ -1603,41 +1808,66 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
         mc = np.vstack(d_coarse)
         mg = np.vstack(d_grad)
         ma = np.asarray(d_asp, dtype=np.float32)
+        cand_chamfer_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
-        for q_idx, (_, _, qnorm, qasp) in enumerate(q_prepared):
-            q_weighted = _apply_register_weights_2d(qnorm.astype(np.float32), top_weight, bot_weight)
-            scores = score_descriptor_batch(mf, mc, mg, ma, q_weighted, qasp)
-            mirrored_flags = np.zeros(len(scores), dtype=bool)
-            if mirror:
-                q_mir = _apply_register_weights_2d(np.fliplr(qnorm).astype(np.float32), top_weight, bot_weight)
-                scores_mir = score_descriptor_batch(mf, mc, mg, ma, q_mir, qasp)
-                better_mir = scores_mir > scores
-                scores = np.where(better_mir, scores_mir, scores)
-                mirrored_flags = better_mir
+        for q_idx, (_, _, variants) in enumerate(q_prepared):
+            best_scores = np.full(len(win_meta), -np.inf, dtype=np.float32)
+            best_mirrored = np.zeros(len(win_meta), dtype=bool)
+            best_angles = np.zeros(len(win_meta), dtype=np.float32)
+            best_chamfer = np.zeros(len(win_meta), dtype=np.float32)
+
+            for q_weighted, qasp, is_mir, ang, q_cg in variants:
+                sc_vec = score_descriptor_batch(mf, mc, mg, ma, q_weighted, qasp)
+                csim_vec: np.ndarray | None = None
+                if chamfer_weight > 0.0 and q_cg is not None:
+                    # Stage B Chamfer: evaluate Chamfer only on candidates passing Stage A margin
+                    csim_vec = np.zeros(len(win_meta), dtype=np.float32)
+                    stage_thr = -1.0 if chamfer_weight >= 0.99 else 0.05
+                    blended = sc_vec * (1.0 - chamfer_weight)
+                    for c_idx in range(len(win_meta)):
+                        if sc_vec[c_idx] >= stage_thr:
+                            cc = cand_chamfer_cache.get(c_idx)
+                            if cc is None:
+                                cc = _chamfer_grid_py(win_norms[c_idx])
+                                cand_chamfer_cache[c_idx] = cc
+                            cs = _chamfer_similarity_py(q_cg, cc)
+                            csim_vec[c_idx] = cs
+                            blended[c_idx] = (1.0 - chamfer_weight) * sc_vec[c_idx] + chamfer_weight * cs
+                    sc_vec = blended
+
+                better = sc_vec > best_scores
+                best_scores = np.where(better, sc_vec, best_scores)
+                best_mirrored = np.where(better, is_mir, best_mirrored)
+                best_angles = np.where(better, ang, best_angles)
+                if csim_vec is not None:
+                    best_chamfer = np.where(better, csim_vec, best_chamfer)
+
             raw_hits: list[dict[str, object]] = []
             for idx, (hx, hy, hw, hh, sw, sh, asp, fill, bink, icnt) in enumerate(win_meta):
-                sc = round(float(scores[idx]), 4)
-                raw_hits.append(
-                    {
-                        "page": p.stem,
-                        "page_path": str(p),
-                        "x": hx,
-                        "y": hy,
-                        "w": hw,
-                        "h": hh,
-                        "scale_w": sw,
-                        "scale_h": sh,
-                        "score": sc,
-                        "full_score": sc,
-                        "top_score": sc,
-                        "bot_score": sc,
-                        "aspect": round(float(asp), 3),
-                        "fill_ratio": round(float(fill), 3),
-                        "border_ink": round(float(bink), 3),
-                        "ink_pixels": icnt,
-                        "mirrored": bool(mirrored_flags[idx]),
-                    }
-                )
+                sc = round(float(best_scores[idx]), 4)
+                hit_obj: dict[str, object] = {
+                    "page": p.stem,
+                    "page_path": str(p),
+                    "x": hx,
+                    "y": hy,
+                    "w": hw,
+                    "h": hh,
+                    "scale_w": sw,
+                    "scale_h": sh,
+                    "score": sc,
+                    "full_score": sc,
+                    "top_score": sc,
+                    "bot_score": sc,
+                    "aspect": round(float(asp), 3),
+                    "fill_ratio": round(float(fill), 3),
+                    "border_ink": round(float(bink), 3),
+                    "ink_pixels": icnt,
+                    "mirrored": bool(best_mirrored[idx]),
+                    "angle": float(best_angles[idx]),
+                }
+                if chamfer_weight > 0.0:
+                    hit_obj["chamfer_score"] = round(float(best_chamfer[idx]), 4)
+                raw_hits.append(hit_obj)
             raw_hits.sort(key=lambda h: float(h["score"]), reverse=True)  # type: ignore[arg-type]
             kept: list[dict[str, object]] = []
             for cand in raw_hits:
@@ -1649,7 +1879,7 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
             merged_hits[q_idx].extend(kept)
 
     results = []
-    for (qpath, qname, _, _), hits in zip(q_prepared, merged_hits):
+    for (qpath, qname, _), hits in zip(q_prepared, merged_hits):
         hits.sort(key=lambda h: float(h["score"]), reverse=True)  # type: ignore[arg-type]
         results.append({"query": str(qpath), "query_name": qname, "hits": hits[: args.top_k]})
 
@@ -1660,6 +1890,9 @@ def _cmd_window_scan(args: argparse.Namespace) -> int:
         "mode": args.mode,
         "polarity": args.polarity,
         "mirror": mirror,
+        "preserve_aspect": preserve_aspect,
+        "angles": angles,
+        "chamfer_weight": chamfer_weight,
         "top_weight": top_weight,
         "bot_weight": bot_weight,
         "scales": [f"{w}x{h}" for w, h in scales],
@@ -1780,8 +2013,34 @@ def _cmd_rust_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+class _EpigraphyArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass allowing negative angle lists like `--angles -8,0,8`."""
+
+    @staticmethod
+    def _normalize_argv(args: Sequence[str] | None) -> list[str] | None:
+        if args is None:
+            return None
+        items = list(args)
+        out: list[str] = []
+        i = 0
+        while i < len(items):
+            tok = items[i]
+            if tok == "--angles" and i + 1 < len(items):
+                nxt = items[i + 1]
+                if nxt.startswith("-") and len(nxt) > 1 and (nxt[1].isdigit() or nxt[1] == "."):
+                    out.append(f"--angles={nxt}")
+                    i += 2
+                    continue
+            out.append(tok)
+            i += 1
+        return out
+
+    def parse_known_args(self, args=None, namespace=None):  # type: ignore[override]
+        return super().parse_known_args(self._normalize_argv(args), namespace)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _EpigraphyArgumentParser(
         prog="epigraphy-kit",
         description=(
             "Historical Chinese epigraphy & woodblock glyph-matching toolkit: "
@@ -1977,6 +2236,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--mirror",
         action="store_true",
         help="Score every candidate against both original and horizontally mirrored (`反書`) query.",
+    )
+    p_codh.add_argument(
+        "--preserve-aspect",
+        action="store_true",
+        help="Preserve glyph aspect ratio via centered letterbox normalization instead of square stretching.",
+    )
+    p_codh.add_argument(
+        "--angles",
+        default="0",
+        help="Comma-separated query rotation angles in degrees (e.g. `-8,0,8`; default: `0`).",
+    )
+    p_codh.add_argument(
+        "--chamfer-weight",
+        type=float,
+        default=0.0,
+        help="Blend weight in [0.0, 1.0] for bidirectional Chamfer contour similarity (default: 0.0 = disabled).",
     )
     p_codh.add_argument(
         "--top-weight",
@@ -2254,6 +2529,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Score every component against both original and horizontally mirrored (`反書`) query.",
     )
+    p_seg.add_argument(
+        "--preserve-aspect",
+        action="store_true",
+        help="Preserve glyph aspect ratio via centered letterbox normalization instead of square stretching.",
+    )
+    p_seg.add_argument(
+        "--angles",
+        default="0",
+        help="Comma-separated query rotation angles in degrees (e.g. `-8,0,8`; default: `0`).",
+    )
+    p_seg.add_argument(
+        "--chamfer-weight",
+        type=float,
+        default=0.0,
+        help="Blend weight in [0.0, 1.0] for bidirectional Chamfer contour similarity (default: 0.0 = disabled).",
+    )
     p_seg.add_argument("--top-weight", type=float, default=1.0, help="Upper-register spatial & blend weight (default: 1.0).")
     p_seg.add_argument("--bot-weight", type=float, default=1.0, help="Lower-register spatial & blend weight (default: 1.0).")
     p_seg.add_argument("--dilate-radius", type=int, default=2, help="Morphological dilation radius in px (default: 2).")
@@ -2345,6 +2636,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--mirror",
         action="store_true",
         help="Score every window against both original and horizontally mirrored (`反書`) query.",
+    )
+    p_win.add_argument(
+        "--preserve-aspect",
+        action="store_true",
+        help="Preserve glyph aspect ratio via centered letterbox normalization instead of square stretching.",
+    )
+    p_win.add_argument(
+        "--angles",
+        default="0",
+        help="Comma-separated query rotation angles in degrees (e.g. `-8,0,8`; default: `0`).",
+    )
+    p_win.add_argument(
+        "--chamfer-weight",
+        type=float,
+        default=0.0,
+        help="Blend weight in [0.0, 1.0] for bidirectional Chamfer contour similarity applied in Stage B (default: 0.0 = disabled).",
     )
     p_win.add_argument("--top-weight", type=float, default=1.0, help="Upper-register spatial & blend weight (default: 1.0).")
     p_win.add_argument("--bot-weight", type=float, default=1.0, help="Lower-register spatial & blend weight (default: 1.0).")

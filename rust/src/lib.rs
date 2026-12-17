@@ -7,6 +7,7 @@
 
 pub mod codh;
 pub mod descriptor;
+pub mod features;
 pub mod ink_trace;
 pub mod preprocess;
 pub mod segment;

@@ -2,6 +2,21 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.7.0] - 2026-12-17
+
+### Added
+- **Aspect-Ratio-Preserving Letterbox Normalization (`--preserve-aspect`)** across `match-codh`, `segment-scan`, and `window-scan` (in `epigraphy-rs`, `rust_bridge.py`, and `epigraphy-kit` CLI + Python fallback):
+  - Defaults to `false` (100% backward-compatible with v0.6.0 square-stretched scores and tests).
+  - When enabled, scales binary glyph masks uniformly to fit inside the normalized square canvas centered with clean padding (`normalize_square_letterbox`) instead of horizontally stretching narrow vertical seals into squares.
+- **Multi-Angle Rotation Invariance (`--angles <LIST>`, e.g. `--angles -8,0,8`)** across `match-codh`, `segment-scan`, and `window-scan`:
+  - Defaults to `"0"` (single angle, zero overhead).
+  - Pure-Rust bilinear binary-mask rotation (`rust/src/features.rs::rotate_binary_mask`) with automatic canvas expansion and tight re-cropping so rotated strokes never clip at borders.
+  - Precomputes rotated (and optionally mirrored when combined with `--mirror`) query descriptors once before scanning, keeps the highest-scoring variant per candidate, emits `"angle": <f32>` in JSON hit outputs, and annotates non-zero angles as `[+8°]` / `[-8°]` in stdout and contact sheets.
+- **Fast Bidirectional Chamfer (3-4) Distance-Transform Contour Similarity (`--chamfer-weight <f32>`, default `0.0`)** across `match-codh`, `segment-scan`, and `window-scan`:
+  - Disabled by default (`0.0`) for zero overhead and full backward compatibility.
+  - Computes an ultra-fast 2-pass Chamfer (3-4) 2D distance transform (`rust/src/features.rs::ChamferGrid`) on a `32×32` normalized skeleton grid using reusable stack/worker scratch buffers with **zero heap allocation** in candidate hot loops, returning a symmetric bounded `[0.0, 1.0]` similarity `exp(-mean_bidir_dist / 3.5)` blended as `(1.0 - w) * hog_density_score + w * chamfer_sim` (with `"chamfer_score"` emitted in JSON hits when enabled).
+  - In `window-scan`, Chamfer distance is evaluated strictly in **Stage B** (after Stage A fast HOG/density filtering) so sliding-window scanning stays fast while smoothly rewarding curved or shifted brush strokes.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added

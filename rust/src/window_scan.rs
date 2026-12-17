@@ -9,11 +9,12 @@
 
 use crate::codh::extract_query_mask_from_path;
 use crate::descriptor::{
-    build_dual_query_descriptors, compute_descriptor_from_canvas,
-    compute_full_descriptor_from_canvas, dot_245, prepare_thick_skeleton, score_candidate_dual,
-    DescriptorConfig, DualQueryDescriptors, GlyphDescriptor245, MatchMode, ScoreBreakdown,
-    DESC_DIM,
+    build_query_descriptor_set, compute_descriptor_from_canvas,
+    compute_full_descriptor_from_canvas, dot_245, prepare_skeleton_and_thick,
+    prepare_thick_skeleton, score_candidate_set, DescriptorConfig, GlyphDescriptor245, MatchMode,
+    QueryDescriptorSet, ScoreBreakdown, DESC_DIM,
 };
+use crate::features::ChamferGrid;
 use crate::preprocess::{
     extract_grayscale, extract_woodblock_page_ink, load_image_path, tight_bbox, BBox,
     BinarizeConfig, BinaryMask, GrayImageF32,
@@ -142,6 +143,8 @@ pub struct WindowScanConfig {
     pub color_query: bool,
     /// When true, score each window against both original and horizontally mirrored (`反書`) query.
     pub mirror: bool,
+    /// Query rotation angles in degrees to precompute once before scanning (default: `[0.0]`).
+    pub angles: Vec<f32>,
     pub bg_sigma: f32,
     pub noise_floor: f32,
     pub contrast_scale: f32,
@@ -175,6 +178,7 @@ impl Default for WindowScanConfig {
             top_k: 50,
             color_query: false,
             mirror: false,
+            angles: vec![0.0],
             bg_sigma: 16.0,
             noise_floor: 10.0,
             contrast_scale: 55.0,
@@ -227,6 +231,10 @@ pub struct WindowHit {
     pub ink_pixels: usize,
     #[serde(default)]
     pub mirrored: bool,
+    #[serde(default)]
+    pub angle: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chamfer_score: Option<f32>,
 }
 
 /// Per-query top sliding-window hits.
@@ -246,6 +254,12 @@ pub struct WindowScanReport {
     pub polarity: String,
     #[serde(default)]
     pub mirror: bool,
+    #[serde(default)]
+    pub preserve_aspect: bool,
+    #[serde(default)]
+    pub angles: Vec<f32>,
+    #[serde(default)]
+    pub chamfer_weight: f32,
     pub top_weight: f32,
     pub bot_weight: f32,
     pub scales: Vec<String>,
@@ -334,21 +348,31 @@ fn crop_vertical_band(mask: &BinaryMask, bbox: BBox, y_frac_lo: f32, y_frac_hi: 
     })
 }
 
-/// Fast single-pass scoring of one surviving window against all queries (and optional mirrored variants).
-///
-/// Avoids unnecessary register thinning when `mode` only needs `Full`/`Top`/`Bot`,
-/// and for `Balanced` skips `top`/`bot` thinning if no query (in either orientation) achieves
-/// a minimal `full` score.
+/// Fast single-pass scoring of one surviving window against all queries (and optional
+/// rotated/mirrored variants), applying Chamfer distance ONLY in Stage B so Stage A
+/// fast HOG/density rejection stays blazing fast.
 fn score_window_against_queries(
     crop: &BinaryMask,
     inner_bbox: BBox,
-    queries: &[(PathBuf, String, DualQueryDescriptors)],
+    queries: &[(PathBuf, String, QueryDescriptorSet)],
     cfg: &WindowScanConfig,
+    chamfer_scratch: &mut ChamferGrid,
 ) -> Option<Vec<ScoreBreakdown>> {
     let dcfg = &cfg.descriptor;
+    let use_chamfer = dcfg.chamfer_weight > 0.0;
+    let stage_a_thr = if use_chamfer {
+        if dcfg.chamfer_weight >= 0.99 {
+            -1.0
+        } else {
+            0.05
+        }
+    } else {
+        0.08
+    };
+
     match cfg.mode {
         MatchMode::Full => {
-            let (full_canvas, aspect) = prepare_thick_skeleton(crop, dcfg)?;
+            let (full_skel, full_canvas, aspect) = prepare_skeleton_and_thick(crop, dcfg)?;
             let full = compute_full_descriptor_from_canvas(&full_canvas, dcfg);
             let dummy = GlyphDescriptor245 {
                 full,
@@ -359,10 +383,38 @@ fn score_window_against_queries(
                 bands: None,
                 aspect,
             };
+            if !use_chamfer {
+                return Some(
+                    queries
+                        .iter()
+                        .map(|(_, _, q)| score_candidate_set(q, &dummy, None, MatchMode::Full, dcfg))
+                        .collect(),
+                );
+            }
+            // Stage A fast HOG filter before computing Chamfer DT in Stage B
+            let best_full = queries
+                .iter()
+                .flat_map(|(_, _, q)| q.variants.iter())
+                .map(|v| best_shift_dot(&v.desc.full_shifts, &full))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let cand_chamfer = if best_full >= stage_a_thr {
+                chamfer_scratch.build_from_mask(&full_skel);
+                Some(&*chamfer_scratch)
+            } else {
+                None
+            };
             Some(
                 queries
                     .iter()
-                    .map(|(_, _, q)| score_candidate_dual(q, &dummy, MatchMode::Full, dcfg))
+                    .map(|(_, _, q)| {
+                        if cand_chamfer.is_some() {
+                            score_candidate_set(q, &dummy, cand_chamfer, MatchMode::Full, dcfg)
+                        } else {
+                            let mut bd = score_candidate_set(q, &dummy, None, MatchMode::Full, dcfg);
+                            bd.score *= 1.0 - dcfg.chamfer_weight.clamp(0.0, 1.0);
+                            bd
+                        }
+                    })
                     .collect(),
             )
         }
@@ -380,10 +432,40 @@ fn score_window_against_queries(
                 bands: None,
                 aspect,
             };
+            if !use_chamfer {
+                return Some(
+                    queries
+                        .iter()
+                        .map(|(_, _, q)| score_candidate_set(q, &dummy, None, MatchMode::Top, dcfg))
+                        .collect(),
+                );
+            }
+            let best_top = queries
+                .iter()
+                .flat_map(|(_, _, q)| q.variants.iter())
+                .filter(|v| v.desc.has_top)
+                .map(|v| best_shift_dot(&v.desc.top_shifts, &top))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let cand_chamfer = if best_top >= stage_a_thr {
+                prepare_skeleton_and_thick(crop, dcfg).map(|(skel, _, _)| {
+                    chamfer_scratch.build_from_mask(&skel);
+                    &*chamfer_scratch
+                })
+            } else {
+                None
+            };
             Some(
                 queries
                     .iter()
-                    .map(|(_, _, q)| score_candidate_dual(q, &dummy, MatchMode::Top, dcfg))
+                    .map(|(_, _, q)| {
+                        if cand_chamfer.is_some() {
+                            score_candidate_set(q, &dummy, cand_chamfer, MatchMode::Top, dcfg)
+                        } else {
+                            let mut bd = score_candidate_set(q, &dummy, None, MatchMode::Top, dcfg);
+                            bd.score *= 1.0 - dcfg.chamfer_weight.clamp(0.0, 1.0);
+                            bd
+                        }
+                    })
                     .collect(),
             )
         }
@@ -401,53 +483,95 @@ fn score_window_against_queries(
                 bands: None,
                 aspect,
             };
+            if !use_chamfer {
+                return Some(
+                    queries
+                        .iter()
+                        .map(|(_, _, q)| score_candidate_set(q, &dummy, None, MatchMode::Bot, dcfg))
+                        .collect(),
+                );
+            }
+            let best_bot = queries
+                .iter()
+                .flat_map(|(_, _, q)| q.variants.iter())
+                .filter(|v| v.desc.has_bot)
+                .map(|v| best_shift_dot(&v.desc.bot_shifts, &bot))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let cand_chamfer = if best_bot >= stage_a_thr {
+                prepare_skeleton_and_thick(crop, dcfg).map(|(skel, _, _)| {
+                    chamfer_scratch.build_from_mask(&skel);
+                    &*chamfer_scratch
+                })
+            } else {
+                None
+            };
             Some(
                 queries
                     .iter()
-                    .map(|(_, _, q)| score_candidate_dual(q, &dummy, MatchMode::Bot, dcfg))
+                    .map(|(_, _, q)| {
+                        if cand_chamfer.is_some() {
+                            score_candidate_set(q, &dummy, cand_chamfer, MatchMode::Bot, dcfg)
+                        } else {
+                            let mut bd = score_candidate_set(q, &dummy, None, MatchMode::Bot, dcfg);
+                            bd.score *= 1.0 - dcfg.chamfer_weight.clamp(0.0, 1.0);
+                            bd
+                        }
+                    })
                     .collect(),
             )
         }
         MatchMode::Balanced => {
             // Stage A: compute full thinned descriptor once (respecting spatial top/bot weights)
-            let (full_canvas, aspect) = prepare_thick_skeleton(crop, dcfg)?;
+            let (full_skel, full_canvas, aspect) = prepare_skeleton_and_thick(crop, dcfg)?;
             let full = compute_full_descriptor_from_canvas(&full_canvas, dcfg);
 
-            let full_scores: Vec<(f32, bool)> = queries
+            let full_scores: Vec<(f32, bool, f32)> = queries
                 .iter()
                 .map(|(_, _, q)| {
-                    let s_orig = best_shift_dot(&q.orig.full_shifts, &full);
-                    if let Some(ref mq) = q.mirrored {
-                        let s_mir = best_shift_dot(&mq.full_shifts, &full);
-                        if s_mir > s_orig {
-                            return (s_mir, true);
+                    let mut best = (f32::NEG_INFINITY, false, 0.0f32);
+                    for v in &q.variants {
+                        let s = best_shift_dot(&v.desc.full_shifts, &full);
+                        if s > best.0 {
+                            best = (s, v.mirrored, v.angle);
                         }
                     }
-                    (s_orig, false)
+                    if !best.0.is_finite() {
+                        best.0 = -1.0;
+                    }
+                    best
                 })
                 .collect();
             let best_full = full_scores
                 .iter()
-                .map(|&(s, _)| s)
+                .map(|&(s, _, _)| s)
                 .fold(f32::NEG_INFINITY, f32::max);
 
             // Fast early exit if window has near-zero structural correlation with every query
-            if best_full < 0.08 {
+            // (skips BOTH register thinning AND Stage B Chamfer DT!)
+            if best_full < stage_a_thr {
+                let scale = if use_chamfer {
+                    1.0 - dcfg.chamfer_weight.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 return Some(
                     full_scores
                         .into_iter()
-                        .map(|(fs, mirrored)| ScoreBreakdown {
-                            score: fs,
+                        .map(|(fs, mirrored, angle)| ScoreBreakdown {
+                            score: fs * scale,
                             full_score: fs,
                             top_score: -1.0,
                             bot_score: -1.0,
                             mirrored,
+                            angle,
+                            chamfer_score: None,
                         })
                         .collect(),
                 );
             }
 
-            // Stage B: compute top & bot thinned descriptors only for registers with positive weight
+            // Stage B: compute top & bot thinned descriptors (positive-weight registers only)
+            // and build candidate Chamfer DT once across all queries/angles/mirrors
             let (top, has_top) = if dcfg.top_weight > 0.0 {
                 let top_mask = crop_vertical_band(crop, inner_bbox, 0.0, dcfg.upper_frac);
                 match prepare_thick_skeleton(&top_mask, dcfg) {
@@ -466,6 +590,12 @@ fn score_window_against_queries(
             } else {
                 ([0.0; DESC_DIM], false)
             };
+            let cand_chamfer = if use_chamfer {
+                chamfer_scratch.build_from_mask(&full_skel);
+                Some(&*chamfer_scratch)
+            } else {
+                None
+            };
             let desc = GlyphDescriptor245 {
                 full,
                 top,
@@ -478,7 +608,9 @@ fn score_window_against_queries(
             Some(
                 queries
                     .iter()
-                    .map(|(_, _, q)| score_candidate_dual(q, &desc, MatchMode::Balanced, dcfg))
+                    .map(|(_, _, q)| {
+                        score_candidate_set(q, &desc, cand_chamfer, MatchMode::Balanced, dcfg)
+                    })
                     .collect(),
             )
         }
@@ -520,12 +652,18 @@ pub fn scan_woodblock_windows(
         ));
     }
 
-    let mut queries: Vec<(PathBuf, String, DualQueryDescriptors)> =
+    let effective_angles: Vec<f32> = if cfg.angles.is_empty() {
+        vec![0.0]
+    } else {
+        cfg.angles.clone()
+    };
+    let mut queries: Vec<(PathBuf, String, QueryDescriptorSet)> =
         Vec::with_capacity(query_paths.len());
     for qp in query_paths {
         let qmask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
-        let qdesc = build_dual_query_descriptors(&qmask, &cfg.descriptor, cfg.mirror)
-            .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
+        let qdesc =
+            build_query_descriptor_set(&qmask, &cfg.descriptor, cfg.mirror, &effective_angles)
+                .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
         let qname = qp
             .file_stem()
             .and_then(|s| s.to_str())
@@ -604,6 +742,7 @@ pub fn scan_woodblock_windows(
 
             let mut local_eval = 0usize;
             let mut local_scored = 0usize;
+            let mut chamfer_scratch = ChamferGrid::new();
 
             for &(sw, sh) in &cfg.scales {
                 if sw > w || sh > h {
@@ -664,9 +803,13 @@ pub fn scan_woodblock_windows(
                         }
 
                         local_scored += 1;
-                        if let Some(breakdowns) =
-                            score_window_against_queries(&crop, inner_bbox, &queries, cfg)
-                        {
+                        if let Some(breakdowns) = score_window_against_queries(
+                            &crop,
+                            inner_bbox,
+                            &queries,
+                            cfg,
+                            &mut chamfer_scratch,
+                        ) {
                             let hit_x = offset_x + x + inner_bbox.x0;
                             let hit_y = offset_y + y + inner_bbox.y0;
                             let hit_w = inner_bbox.width();
@@ -692,6 +835,10 @@ pub fn scan_woodblock_windows(
                                     border_ink: (border_ink * 1000.0).round() / 1000.0,
                                     ink_pixels: ink_cnt as usize,
                                     mirrored: bd.mirrored,
+                                    angle: bd.angle,
+                                    chamfer_score: bd
+                                        .chamfer_score
+                                        .map(|c| (c * 10000.0).round() / 10000.0),
                                 });
                             }
                         }
@@ -749,6 +896,9 @@ pub fn scan_woodblock_windows(
         mode: cfg.mode.as_str().to_string(),
         polarity: cfg.polarity.as_str().to_string(),
         mirror: cfg.mirror,
+        preserve_aspect: cfg.descriptor.preserve_aspect,
+        angles: effective_angles,
+        chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,
         bot_weight: cfg.descriptor.bot_weight,
         scales: cfg.scales.iter().map(|(w, h)| format!("{w}x{h}")).collect(),
@@ -789,6 +939,7 @@ pub fn render_window_contact_sheets(
                 h: h.h,
                 score: h.score,
                 mirrored: h.mirrored,
+                angle: h.angle,
             })
             .collect();
         let title = format!("WINDOW-SCAN: {}", qr.query_name);

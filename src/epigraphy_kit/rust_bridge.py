@@ -92,6 +92,16 @@ def _run_rust_cli(
     return proc
 
 
+def _format_angles_spec(angles: str | Sequence[float] | None) -> str:
+    if angles is None:
+        return "0"
+    if isinstance(angles, str):
+        s = angles.strip()
+        return s if s else "0"
+    vals = [f"{float(a):g}" for a in angles]
+    return ",".join(vals) if vals else "0"
+
+
 def run_rust_match_codh(
     query_path: PathLike[str] | str,
     zip_paths: Sequence[PathLike[str] | str],
@@ -104,6 +114,9 @@ def run_rust_match_codh(
     expected: str | None = None,
     color_query: bool = False,
     mirror: bool = False,
+    preserve_aspect: bool = False,
+    angles: str | Sequence[float] = "0",
+    chamfer_weight: float = 0.0,
     top_weight: float = 1.0,
     bot_weight: float = 1.0,
     thinning: str = "zhang-suen",
@@ -116,6 +129,7 @@ def run_rust_match_codh(
 ) -> dict[str, Any]:
     """Run parallel Rust CODH Tensho ZIP matching via `epigraphy-rs match-codh`."""
     bin_path = _require_rust_binary(rust_bin)
+    angles_spec = _format_angles_spec(angles)
     with tempfile.TemporaryDirectory(prefix="epigraphy_rs_codh_") as tmpdir:
         out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "codh.json")
         cmd: list[str] = [
@@ -130,6 +144,9 @@ def run_rust_match_codh(
             str(int(top_k)),
             "--max-per-char",
             str(int(max_per_char)),
+            f"--angles={angles_spec}",
+            "--chamfer-weight",
+            str(float(chamfer_weight)),
             "--top-weight",
             str(float(top_weight)),
             "--bot-weight",
@@ -151,6 +168,8 @@ def run_rust_match_codh(
             cmd.append("--color-query")
         if mirror:
             cmd.append("--mirror")
+        if preserve_aspect:
+            cmd.append("--preserve-aspect")
         if sheet_out is not None:
             cmd.extend(
                 [
@@ -230,6 +249,9 @@ def run_rust_segment_scan(
     top_k: int = 50,
     color_query: bool = False,
     mirror: bool = False,
+    preserve_aspect: bool = False,
+    angles: str | Sequence[float] = "0",
+    chamfer_weight: float = 0.0,
     top_weight: float = 1.0,
     bot_weight: float = 1.0,
     dilate_radius: int = 2,
@@ -255,6 +277,7 @@ def run_rust_segment_scan(
 ) -> dict[str, Any]:
     """Run connected-component woodblock page segmentation & matching via `epigraphy-rs segment-scan`."""
     bin_path = _require_rust_binary(rust_bin)
+    angles_spec = _format_angles_spec(angles)
     with tempfile.TemporaryDirectory(prefix="epigraphy_rs_seg_") as tmpdir:
         out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "segment.json")
         cmd: list[str] = [
@@ -267,6 +290,9 @@ def run_rust_segment_scan(
             mode,
             "--top",
             str(int(top_k)),
+            f"--angles={angles_spec}",
+            "--chamfer-weight",
+            str(float(chamfer_weight)),
             "--top-weight",
             str(float(top_weight)),
             "--bot-weight",
@@ -284,6 +310,8 @@ def run_rust_segment_scan(
             cmd.append("--color-query")
         if mirror:
             cmd.append("--mirror")
+        if preserve_aspect:
+            cmd.append("--preserve-aspect")
         if min_width is not None:
             cmd.extend(["--min-width", str(int(min_width))])
         if max_width is not None:
@@ -347,6 +375,9 @@ def run_rust_window_scan(
     mode: str = "balanced",
     color_query: bool = False,
     mirror: bool = False,
+    preserve_aspect: bool = False,
+    angles: str | Sequence[float] = "0",
+    chamfer_weight: float = 0.0,
     top_weight: float = 1.0,
     bot_weight: float = 1.0,
     top_k: int = 50,
@@ -363,6 +394,7 @@ def run_rust_window_scan(
         scales_spec = scales
     else:
         scales_spec = ",".join(f"{int(w)}x{int(h)}" for w, h in scales)
+    angles_spec = _format_angles_spec(angles)
 
     with tempfile.TemporaryDirectory(prefix="epigraphy_rs_win_") as tmpdir:
         out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "window.json")
@@ -390,6 +422,9 @@ def run_rust_window_scan(
             polarity,
             "--mode",
             mode,
+            f"--angles={angles_spec}",
+            "--chamfer-weight",
+            str(float(chamfer_weight)),
             "--top-weight",
             str(float(top_weight)),
             "--bot-weight",
@@ -407,6 +442,8 @@ def run_rust_window_scan(
             cmd.append("--color-query")
         if mirror:
             cmd.append("--mirror")
+        if preserve_aspect:
+            cmd.append("--preserve-aspect")
         if crop_box is not None:
             crop_spec = (
                 crop_box
