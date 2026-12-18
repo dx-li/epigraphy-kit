@@ -19,7 +19,9 @@
 //!    original grayscale/color ink and natural stroke edges, then writes a tightly padded
 //!    crop (`--pad`) to `--iso-out`.
 
-use crate::preprocess::load_image_path;
+use crate::preprocess::{
+    gaussian_blur_f32, load_image_path, median_f32, percentile_f32, GrayImageF32,
+};
 use crate::sheet::draw_ascii_text;
 use anyhow::{anyhow, bail, Context, Result};
 use image::{Rgb, RgbImage};
@@ -137,8 +139,11 @@ impl CutLine {
 /// Configuration for connected-component extraction and optional Voronoi isolation.
 #[derive(Clone, Debug)]
 pub struct ComponentConfig {
-    /// Explicit dark-ink threshold in `0..=255` (`px < threshold` is ink). `None` uses auto-Otsu.
+    /// Explicit dark-ink threshold in `0..=255` (`px < threshold` is ink). `None` uses auto thresholding.
     pub threshold: Option<u8>,
+    /// Use local Gaussian/box background subtraction (`background - gray`) before thresholding
+    /// (default: `true`; automatically disabled if explicit `threshold` is `Some(...)`).
+    pub local_bg: bool,
     /// Use vermilion-aware `min(R, G, B)` intensity instead of Rec. 601 grayscale luma.
     pub color_ink: bool,
     /// Minimum pixel area to keep a connected component (default: `20`).
@@ -159,6 +164,7 @@ impl Default for ComponentConfig {
     fn default() -> Self {
         Self {
             threshold: None,
+            local_bg: true,
             color_ink: false,
             min_area: 20,
             cut_lines: Vec::new(),
@@ -208,6 +214,8 @@ pub struct ComponentsReport {
     pub height: usize,
     pub threshold: u8,
     pub threshold_auto: bool,
+    #[serde(default)]
+    pub local_bg: bool,
     pub color_ink: bool,
     pub min_area: usize,
     pub background_rgb: [u8; 3],
@@ -398,6 +406,217 @@ pub fn estimate_border_median_rgb(
     } else {
         [median(&mut all_r), median(&mut all_g), median(&mut all_b)]
     }
+}
+
+/// Estimate border-median RGB using a precomputed binary ink mask (`mask[idx] == 0` is background).
+fn estimate_border_median_rgb_from_mask(rgb: &RgbImage, mask: &[u8]) -> [u8; 3] {
+    let (w_u32, h_u32) = rgb.dimensions();
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
+    if w == 0 || h == 0 {
+        return [255, 255, 255];
+    }
+
+    let band = (w.min(h) / 25).clamp(1, 16);
+    let mut bg_r = Vec::new();
+    let mut bg_g = Vec::new();
+    let mut bg_b = Vec::new();
+    let mut all_r = Vec::new();
+    let mut all_g = Vec::new();
+    let mut all_b = Vec::new();
+
+    for y in 0..h {
+        let on_y_border = y < band || y >= h.saturating_sub(band);
+        for x in 0..w {
+            let on_x_border = x < band || x >= w.saturating_sub(band);
+            if !on_y_border && !on_x_border {
+                continue;
+            }
+            let idx = y * w + x;
+            let px = rgb.get_pixel(x as u32, y as u32).0;
+            all_r.push(px[0]);
+            all_g.push(px[1]);
+            all_b.push(px[2]);
+            if mask[idx] == 0 {
+                bg_r.push(px[0]);
+                bg_g.push(px[1]);
+                bg_b.push(px[2]);
+            }
+        }
+    }
+
+    let median = |vals: &mut Vec<u8>| -> u8 {
+        if vals.is_empty() {
+            return 255;
+        }
+        let mid = vals.len() / 2;
+        vals.select_nth_unstable(mid);
+        vals[mid]
+    };
+
+    if bg_r.len() >= 16 {
+        [median(&mut bg_r), median(&mut bg_g), median(&mut bg_b)]
+    } else {
+        [median(&mut all_r), median(&mut all_g), median(&mut all_b)]
+    }
+}
+
+/// Extract dark-ink binary mask using two-pass substrate-masked local Gaussian/box background
+/// subtraction (`background - gray`), preventing curved-vessel illumination/shadow gradients
+/// from merging into foreground ink components.
+///
+/// Returns `(binary_mask, contrast_threshold_u8, raw_diff, sigma)`.
+fn extract_local_bg_mask(
+    intensity: &[u8],
+    w: usize,
+    h: usize,
+) -> (Vec<u8>, u8, Vec<f32>, f32) {
+    let n = w * h;
+    let lum = GrayImageF32::from_vec(w, h, intensity.iter().map(|&v| v as f32).collect());
+    let sigma = (w.max(h) as f32 * 0.18).max(4.0);
+
+    // Pass 1: coarse local background via fast O(W*H) 3-pass box Gaussian
+    let bg0 = gaussian_blur_f32(&lum, sigma);
+    let diff0: Vec<f32> = bg0
+        .data
+        .iter()
+        .zip(lum.data.iter())
+        .map(|(&b, &l)| b - l)
+        .collect();
+
+    // Pass 2: substrate-masked normalized convolution so thick strokes don't pull down local bg
+    let p99 = percentile_f32(&diff0, 99.0);
+    let bg = if p99 > 4.0 {
+        let thr0 = p99 * 0.25;
+        let sub_mask: Vec<f32> = diff0
+            .iter()
+            .map(|&d| if d < thr0 { 1.0 } else { 0.0 })
+            .collect();
+        let mask_mean = sub_mask.iter().copied().sum::<f32>() / (n.max(1) as f32);
+        if mask_mean > 0.15 {
+            let masked_lum = GrayImageF32::from_vec(
+                w,
+                h,
+                lum.data
+                    .iter()
+                    .zip(sub_mask.iter())
+                    .map(|(&l, &m)| l * m)
+                    .collect(),
+            );
+            let mask_img = GrayImageF32::from_vec(w, h, sub_mask);
+            let num = gaussian_blur_f32(&masked_lum, sigma);
+            let den = gaussian_blur_f32(&mask_img, sigma);
+            let bg_data: Vec<f32> = num
+                .data
+                .iter()
+                .zip(den.data.iter())
+                .zip(bg0.data.iter())
+                .map(|((&nv, &dv), &b0)| if dv > 1e-4 { nv / dv } else { b0 })
+                .collect();
+            GrayImageF32::from_vec(w, h, bg_data)
+        } else {
+            bg0
+        }
+    } else {
+        bg0
+    };
+
+    let diff: Vec<f32> = bg
+        .data
+        .iter()
+        .zip(lum.data.iter())
+        .map(|(&b, &l)| (b - l).max(0.0))
+        .collect();
+
+    let max_diff = diff.iter().copied().fold(0.0f32, f32::max);
+    if max_diff < 12.0 {
+        return (vec![0u8; n], 0, diff, sigma);
+    }
+
+    // Mild geometric illumination-contrast balancing so both multiplicative and additive shadows
+    // preserve ink in darker vessel zones without shifting flat-paper behavior.
+    let bg_med = median_f32(&bg.data).max(40.0);
+    let flat_u8: Vec<u8> = diff
+        .iter()
+        .zip(bg.data.iter())
+        .map(|(&d, &b)| {
+            let adj = d * (bg_med / b.max(40.0)).sqrt();
+            (255.0 - adj.clamp(0.0, 255.0)).round() as u8
+        })
+        .collect();
+
+    let otsu_flat = otsu_threshold_u8(&flat_u8);
+    let eff_flat_thr = otsu_flat.min(255 - 12);
+    let diff_thr = 255u8.saturating_sub(eff_flat_thr);
+
+    let mask: Vec<u8> = flat_u8
+        .iter()
+        .map(|&v| if v < eff_flat_thr { 1u8 } else { 0u8 })
+        .collect();
+
+    (mask, diff_thr, diff, sigma)
+}
+
+/// Estimate a smooth per-pixel local RGB background surface via substrate-masked normalized
+/// Gaussian convolution, excluding ink and anti-aliased ink halos so erased strokes blend
+/// seamlessly into curved-vessel illumination gradients.
+fn compute_local_bg_rgb(
+    src_rgb: &RgbImage,
+    mask: &[u8],
+    diff: &[f32],
+    sigma: f32,
+    fallback_rgb: [u8; 3],
+) -> RgbImage {
+    let (w_u32, h_u32) = src_rgb.dimensions();
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
+    let n = w * h;
+
+    let mut sub_w: Vec<f32> = mask
+        .iter()
+        .zip(diff.iter())
+        .map(|(&m, &d)| if m == 0 && d < 12.0 { 1.0 } else { 0.0 })
+        .collect();
+    let sub_mean = sub_w.iter().copied().sum::<f32>() / (n.max(1) as f32);
+    if sub_mean < 0.05 {
+        sub_w = mask.iter().map(|&m| if m == 0 { 1.0 } else { 0.0 }).collect();
+    }
+
+    let raw = src_rgb.as_raw();
+    let mut r_w = Vec::with_capacity(n);
+    let mut g_w = Vec::with_capacity(n);
+    let mut b_w = Vec::with_capacity(n);
+    for (i, px) in raw.chunks_exact(3).enumerate() {
+        let wi = sub_w[i];
+        r_w.push((px[0] as f32) * wi);
+        g_w.push((px[1] as f32) * wi);
+        b_w.push((px[2] as f32) * wi);
+    }
+
+    let den = gaussian_blur_f32(&GrayImageF32::from_vec(w, h, sub_w), sigma);
+    let r_num = gaussian_blur_f32(&GrayImageF32::from_vec(w, h, r_w), sigma);
+    let g_num = gaussian_blur_f32(&GrayImageF32::from_vec(w, h, g_w), sigma);
+    let b_num = gaussian_blur_f32(&GrayImageF32::from_vec(w, h, b_w), sigma);
+
+    let mut out = RgbImage::new(w_u32, h_u32);
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            let dv = den.data[idx];
+            let px = if dv > 1e-4 {
+                Rgb([
+                    (r_num.data[idx] / dv).round().clamp(0.0, 255.0) as u8,
+                    (g_num.data[idx] / dv).round().clamp(0.0, 255.0) as u8,
+                    (b_num.data[idx] / dv).round().clamp(0.0, 255.0) as u8,
+                ])
+            } else {
+                Rgb(fallback_rgb)
+            };
+            out.put_pixel(x as u32, y as u32, px);
+        }
+    }
+    out
 }
 
 /// Apply pre-labeling bridge cut lines to a binary ink mask (`0` = background, `1` = ink).
@@ -868,6 +1087,33 @@ pub fn voronoi_isolate(
     halo_radius: f32,
     pad: usize,
 ) -> Result<(RgbImage, IsolationSummary)> {
+    voronoi_isolate_with_local_bg(
+        src_rgb,
+        labels,
+        components,
+        kept_ids,
+        erased_ids,
+        background_rgb,
+        None,
+        halo_radius,
+        pad,
+    )
+}
+
+/// Run Voronoi halo-preserving surgical isolation on `src_rgb`, optionally filling erased
+/// strokes with a per-pixel local RGB background surface instead of a uniform border median.
+#[allow(clippy::too_many_arguments)]
+pub fn voronoi_isolate_with_local_bg(
+    src_rgb: &RgbImage,
+    labels: &[u32],
+    components: &[ComponentInfo],
+    kept_ids: &[usize],
+    erased_ids: &[usize],
+    background_rgb: [u8; 3],
+    local_bg_rgb: Option<&RgbImage>,
+    halo_radius: f32,
+    pad: usize,
+) -> Result<(RgbImage, IsolationSummary)> {
     if kept_ids.is_empty() {
         bail!("cannot isolate: kept_ids is empty");
     }
@@ -949,7 +1195,11 @@ pub fn voronoi_isolate(
             let de = dist_erase_sq[idx];
             let dk = dist_keep_sq[idx];
             if de != u64::MAX && de <= halo_sq && de < dk {
-                out.put_pixel(dx as u32, dy as u32, bg_px);
+                let fill = match local_bg_rgb {
+                    Some(lbg) => *lbg.get_pixel(sx as u32, sy as u32),
+                    None => bg_px,
+                };
+                out.put_pixel(dx as u32, dy as u32, fill);
                 pixels_erased += 1;
             } else {
                 out.put_pixel(dx as u32, dy as u32, *src_rgb.get_pixel(sx as u32, sy as u32));
@@ -988,16 +1238,33 @@ pub fn analyze_components_rgb(
     }
 
     let intensity = compute_intensity_u8(src_rgb, cfg.color_ink);
-    let (threshold, threshold_auto) = match cfg.threshold {
-        Some(t) => (t, false),
-        None => (otsu_threshold_u8(&intensity), true),
-    };
-    let background_rgb = estimate_border_median_rgb(src_rgb, &intensity, threshold);
+    let use_local_bg = cfg.local_bg && cfg.threshold.is_none();
 
-    let mut mask: Vec<u8> = intensity
-        .iter()
-        .map(|&v| if v < threshold { 1u8 } else { 0u8 })
-        .collect();
+    let (mut mask, threshold, threshold_auto, background_rgb, local_bg_meta) = if use_local_bg {
+        let (m, diff_thr, diff, sigma) = extract_local_bg_mask(&intensity, w, h);
+        let bg_rgb = estimate_border_median_rgb_from_mask(src_rgb, &m);
+        (m, diff_thr, true, bg_rgb, Some((diff, sigma)))
+    } else {
+        let (thr, auto) = match cfg.threshold {
+            Some(t) => (t, false),
+            None => (otsu_threshold_u8(&intensity), true),
+        };
+        let bg_rgb = estimate_border_median_rgb(src_rgb, &intensity, thr);
+        let m: Vec<u8> = intensity
+            .iter()
+            .map(|&v| if v < thr { 1u8 } else { 0u8 })
+            .collect();
+        (m, thr, auto, bg_rgb, None)
+    };
+
+    let raw_mask_for_bg = if local_bg_meta.is_some()
+        && (cfg.keep_ids.is_some() || cfg.erase_ids.is_some())
+    {
+        Some(mask.clone())
+    } else {
+        None
+    };
+
     apply_cut_lines(&mut mask, w, h, &cfg.cut_lines);
 
     let (labels, components) = label_components_8conn(&mask, w, h, cfg.min_area);
@@ -1019,13 +1286,24 @@ pub fn analyze_components_rgb(
         cfg.erase_ids.as_deref(),
     )? {
         Some((kept_ids, erased_ids)) => {
-            let (iso_img, summary) = voronoi_isolate(
+            let local_bg_surface = match (&local_bg_meta, &raw_mask_for_bg) {
+                (Some((diff, sigma)), Some(rmask)) => Some(compute_local_bg_rgb(
+                    src_rgb,
+                    rmask,
+                    diff,
+                    *sigma,
+                    background_rgb,
+                )),
+                _ => None,
+            };
+            let (iso_img, summary) = voronoi_isolate_with_local_bg(
                 src_rgb,
                 &labels,
                 &components,
                 &kept_ids,
                 &erased_ids,
                 background_rgb,
+                local_bg_surface.as_ref(),
                 cfg.halo_radius,
                 cfg.pad,
             )?;
@@ -1041,6 +1319,7 @@ pub fn analyze_components_rgb(
         height: h,
         threshold,
         threshold_auto,
+        local_bg: use_local_bg,
         color_ink: cfg.color_ink,
         min_area: cfg.min_area,
         background_rgb,
@@ -1365,5 +1644,89 @@ mod tests {
         let res = analyze_components_rgb(&img, "seal.png", &cfg, false).unwrap();
         assert_eq!(res.report.component_count, 2);
         assert_eq!(res.report.background_rgb, [242, 238, 228]);
+    }
+
+    #[test]
+    fn test_local_bg_handles_curved_vessel_shadow_gradient_and_local_voronoi_fill() {
+        // Synthetic curved ceramic/metal vessel (220x180) with steep horizontal shadow gradient:
+        // left glaze ~[236, 232, 224] darkening smoothly to right shadow ~[88, 86, 82].
+        let w = 220u32;
+        let h = 180u32;
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let t = (x as f32) / ((w - 1) as f32);
+                let r = (236.0 * (1.0 - t) + 88.0 * t).round() as u8;
+                let g = (232.0 * (1.0 - t) + 86.0 * t).round() as u8;
+                let b = (224.0 * (1.0 - t) + 82.0 * t).round() as u8;
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+
+        // Left radical C1 (in bright zone: x in 42..62, y in 40..135; area = 1900)
+        for y in 40..135 {
+            for x in 42..62 {
+                img.put_pixel(x, y, Rgb([28, 26, 24]));
+            }
+        }
+        // Right radical C2 (in shadowed zone: x in 152..168, y in 48..132; area = 1344)
+        for y in 48..132 {
+            for x in 152..168 {
+                img.put_pixel(x, y, Rgb([14, 14, 14]));
+            }
+        }
+
+        // Legacy global Otsu is fooled by the curved-vessel shadow gradient and merges
+        // the shadowed right half into foreground!
+        let global_cfg = ComponentConfig {
+            local_bg: false,
+            ..Default::default()
+        };
+        let global_res = analyze_components_rgb(&img, "curved.png", &global_cfg, false).unwrap();
+        assert!(!global_res.report.local_bg);
+        assert!(
+            global_res.report.components[0].area > 5000,
+            "global Otsu should be fooled by shadow gradient (got area {})",
+            global_res.report.components[0].area
+        );
+
+        // Default --local-bg cleanly extracts EXACTLY the 2 ink radicals with zero shadow bleed!
+        let local_cfg = ComponentConfig::default();
+        assert!(local_cfg.local_bg);
+        let local_res = analyze_components_rgb(&img, "curved.png", &local_cfg, false).unwrap();
+        assert!(local_res.report.local_bg);
+        assert_eq!(local_res.report.component_count, 2);
+        assert_eq!(local_res.report.components[0].bbox, [42, 40, 62, 135]);
+        assert_eq!(local_res.report.components[1].bbox, [152, 48, 168, 132]);
+
+        // Voronoi isolation keeping C1 and erasing shadowed C2 fills erased C2 with
+        // the smooth local shadowed background (~[120..145]) instead of bright glaze,
+        // while keeping C1's original ink pixels untouched!
+        let iso_cfg = ComponentConfig {
+            keep_ids: Some(vec![1]),
+            halo_radius: 45.0,
+            pad: 120, // wide enough to include erased C2 location
+            ..Default::default()
+        };
+        let iso_res = analyze_components_rgb(&img, "curved.png", &iso_cfg, false).unwrap();
+        let iso_img = iso_res.isolated_image.as_ref().unwrap();
+        let iso_sum = iso_res.report.isolation.as_ref().unwrap();
+        let cx0 = iso_sum.crop_bbox[0];
+        let cy0 = iso_sum.crop_bbox[1];
+
+        // Kept C1 pixel (50, 80) untouched
+        assert_eq!(
+            *iso_img.get_pixel((50 - cx0) as u32, (80 - cy0) as u32),
+            Rgb([28, 26, 24])
+        );
+        // Erased C2 pixel (160, 90) filled with local shadowed glaze (~127 at x=160), not black ink!
+        let erased_px = iso_img.get_pixel((160 - cx0) as u32, (90 - cy0) as u32).0;
+        let expected_r =
+            (236.0f32 * (1.0 - 160.0 / 219.0) + 88.0f32 * (160.0 / 219.0)).round() as i32;
+        assert!(
+            (erased_px[0] as i32 - expected_r).abs() <= 14,
+            "erased C2 pixel {:?} should match local shadowed glaze ~{expected_r}",
+            erased_px
+        );
     }
 }

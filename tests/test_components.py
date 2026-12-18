@@ -64,7 +64,7 @@ def _make_nested_arch_array(
 
 
 def test_public_exports_and_version() -> None:
-    assert epigraphy_kit.__version__ == "0.11.0"
+    assert epigraphy_kit.__version__ == "0.12.0"
     assert hasattr(epigraphy_kit, "extract_components")
     assert hasattr(epigraphy_kit, "isolate_components")
     assert epigraphy_kit.extract_components is rust_bridge.extract_components
@@ -257,5 +257,48 @@ def test_vermilion_color_ink_and_manual_threshold(tmp_path: Path) -> None:
     rep = extract_components(seal_path, color_ink=True, threshold=120)
     assert rep["threshold"] == 120
     assert rep["threshold_auto"] is False
+    assert rep["local_bg"] is False
     assert rep["color_ink"] is True
     assert rep["component_count"] == 2
+
+
+@pytest.mark.skipif(not rust_bridge.has_rust_engine(), reason="epigraphy-rs binary not built")
+def test_local_bg_shadow_gradient_and_global_threshold_override(tmp_path: Path) -> None:
+    """Verify default local_bg=True separates ink cleanly under a steep curved-vessel shadow gradient."""
+    h, w = 180, 220
+    xs = np.linspace(0.0, 1.0, w, dtype=np.float32)
+    arr = np.empty((h, w, 3), dtype=np.uint8)
+    arr[:, :, 0] = np.round(236.0 * (1.0 - xs) + 88.0 * xs).astype(np.uint8)
+    arr[:, :, 1] = np.round(232.0 * (1.0 - xs) + 86.0 * xs).astype(np.uint8)
+    arr[:, :, 2] = np.round(224.0 * (1.0 - xs) + 82.0 * xs).astype(np.uint8)
+
+    # C1 in bright zone, C2 in shadowed zone
+    arr[40:135, 42:62] = (28, 26, 24)
+    arr[48:132, 152:168] = (14, 14, 14)
+
+    img_path = tmp_path / "curved_shadow.png"
+    Image.fromarray(arr).save(img_path)
+
+    # Legacy global Otsu is fooled by the shadow gradient
+    rep_global = extract_components(img_path, local_bg=False)
+    assert rep_global["local_bg"] is False
+    assert rep_global["components"][0]["area"] > 5000
+
+    # Default local_bg=True cleanly extracts exact 2 components with zero shadow merge
+    rep_local = extract_components(img_path)
+    assert rep_local["local_bg"] is True
+    assert rep_local["component_count"] == 2
+    assert rep_local["components"][0]["bbox"] == [42, 40, 62, 135]
+    assert rep_local["components"][1]["bbox"] == [152, 48, 168, 132]
+
+    # Voronoi isolation preserves kept C1 ink and fills erased C2 with local shadowed glaze
+    iso_path = tmp_path / "curved_iso.png"
+    rep_iso = isolate_components(img_path, iso_path, keep=[1], pad=120, halo_radius=45.0)
+    assert rep_iso["local_bg"] is True
+    assert iso_path.is_file()
+    iso_arr = np.asarray(Image.open(iso_path).convert("RGB"))
+    cx0, cy0, _, _ = rep_iso["isolation"]["crop_bbox"]
+    assert tuple(int(v) for v in iso_arr[80 - cy0, 50 - cx0]) == (28, 26, 24)
+    erased_r = int(iso_arr[90 - cy0, 160 - cx0, 0])
+    expected_r = round(236.0 * (1.0 - 160.0 / 219.0) + 88.0 * (160.0 / 219.0))
+    assert abs(erased_r - expected_r) <= 14

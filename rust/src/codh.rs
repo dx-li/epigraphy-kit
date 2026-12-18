@@ -3,7 +3,7 @@
 use crate::descriptor::{
     build_query_descriptor_set, compute_glyph_descriptor_with_chamfer, merge_multi_aspect_score,
     prepare_canvas_skeleton_and_thick, score_candidate_set, DescriptorConfig, MatchMode,
-    QueryDescriptorSet,
+    QueryDescriptorSet, ScoreBreakdown,
 };
 use crate::features::{format_angle_short, ChamferGrid};
 use crate::preprocess::{
@@ -11,8 +11,9 @@ use crate::preprocess::{
     load_image_path, tight_bbox, ArtifactExtractConfig, BinarizeConfig, BinaryMask,
 };
 use crate::sheet::{
-    draw_ascii_text, paste_tile_card, render_mask_skeleton_preview, COLOR_BG, COLOR_MIRROR_BORDER,
-    COLOR_ORIG_BORDER, COLOR_QUERY_ACCENT, COLOR_QUERY_BORDER, COLOR_TEXT,
+    draw_ascii_text, paste_tile_card, render_mask_skeleton_preview, resolve_query_sheet_path,
+    COLOR_BG, COLOR_MIRROR_BORDER, COLOR_ORIG_BORDER, COLOR_QUERY_ACCENT, COLOR_QUERY_BORDER,
+    COLOR_TEXT,
 };
 use crate::variants::chars_equivalent;
 use anyhow::{anyhow, Context, Result};
@@ -215,6 +216,46 @@ pub struct CodhScanReport {
     pub matches: Vec<CodhHit>,
 }
 
+/// Per-query match results within a multi-query `match-codh` batch report.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueryCodhResult {
+    pub query: String,
+    pub query_name: String,
+    #[serde(default)]
+    pub duplicates_collapsed: usize,
+    pub expected_rank: Option<ExpectedRankInfo>,
+    pub matches: Vec<CodhHit>,
+}
+
+/// Complete JSON-serializable report returned by `scan_codh_zips_batch` (2+ queries).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CodhBatchScanReport {
+    pub engine: String,
+    pub mode: String,
+    #[serde(default)]
+    pub mirror: bool,
+    #[serde(default)]
+    pub preserve_aspect: bool,
+    #[serde(default)]
+    pub multi_aspect: bool,
+    #[serde(default)]
+    pub angles: Vec<f32>,
+    #[serde(default)]
+    pub chamfer_weight: f32,
+    pub top_weight: f32,
+    pub bot_weight: f32,
+    #[serde(default)]
+    pub dedup_identical: bool,
+    #[serde(default)]
+    pub zscore_books: bool,
+    pub scanned_entries: usize,
+    pub valid_glyphs: usize,
+    pub filtered_out: usize,
+    pub elapsed_ms: f64,
+    pub glyphs_per_sec: f64,
+    pub results: Vec<QueryCodhResult>,
+}
+
 /// Configuration for parallel CODH ZIP scanning.
 #[derive(Clone, Debug)]
 pub struct CodhScanConfig {
@@ -318,7 +359,15 @@ pub fn extract_query_mask_from_path(
     }
 }
 
-/// Scan one or more CODH *Tensho* ZIP archives in parallel across all CPU cores using `rayon`.
+struct PreparedCodhQuery {
+    query_path: PathBuf,
+    query_name: String,
+    expected: Option<char>,
+    desc: QueryDescriptorSet,
+    desc_stretch: Option<QueryDescriptorSet>,
+}
+
+/// Scan one or more CODH *Tensho* ZIP archives in parallel for a single query glyph.
 pub fn scan_codh_zips(
     query_path: &Path,
     zip_paths: &[PathBuf],
@@ -326,8 +375,55 @@ pub fn scan_codh_zips(
     expected_char: Option<char>,
     cfg: &CodhScanConfig,
 ) -> Result<CodhScanReport> {
+    let mut batch = scan_codh_zips_batch(
+        &[query_path.to_path_buf()],
+        zip_paths,
+        char_pool,
+        &[expected_char],
+        cfg,
+    )?;
+    let single = batch
+        .results
+        .pop()
+        .ok_or_else(|| anyhow!("internal error: batch CODH scan returned empty results"))?;
+    Ok(CodhScanReport {
+        engine: batch.engine,
+        query: single.query,
+        mode: batch.mode,
+        mirror: batch.mirror,
+        preserve_aspect: batch.preserve_aspect,
+        multi_aspect: batch.multi_aspect,
+        angles: batch.angles,
+        chamfer_weight: batch.chamfer_weight,
+        top_weight: batch.top_weight,
+        bot_weight: batch.bot_weight,
+        dedup_identical: batch.dedup_identical,
+        zscore_books: batch.zscore_books,
+        duplicates_collapsed: single.duplicates_collapsed,
+        scanned_entries: batch.scanned_entries,
+        valid_glyphs: batch.valid_glyphs,
+        filtered_out: batch.filtered_out,
+        elapsed_ms: batch.elapsed_ms,
+        glyphs_per_sec: batch.glyphs_per_sec,
+        expected_rank: single.expected_rank,
+        matches: single.matches,
+    })
+}
+
+/// Scan one or more CODH *Tensho* ZIP archives in a single parallel pass across one or more
+/// query glyphs, decoding and describing each ZIP entry once and scoring all queries simultaneously.
+pub fn scan_codh_zips_batch(
+    query_paths: &[PathBuf],
+    zip_paths: &[PathBuf],
+    char_pool: Option<&HashSet<char>>,
+    expected_chars: &[Option<char>],
+    cfg: &CodhScanConfig,
+) -> Result<CodhBatchScanReport> {
     let t0 = Instant::now();
     cfg.descriptor.validate_weights()?;
+    if query_paths.is_empty() {
+        return Err(anyhow!("provide at least one --query glyph image"));
+    }
 
     let primary_desc_cfg = if cfg.multi_aspect {
         let mut c = cfg.descriptor.clone();
@@ -344,34 +440,55 @@ pub fn scan_codh_zips(
         None
     };
 
-    let query_mask = extract_query_mask_from_path(query_path, cfg.color_query, &cfg.binarize)?;
-    if let Some(ref mask_out) = cfg.save_mask {
-        if let Some((norm_canvas, skel, _, _)) =
-            prepare_canvas_skeleton_and_thick(&query_mask, &primary_desc_cfg)
-        {
-            let qlabel = query_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("QUERY");
-            render_mask_skeleton_preview(qlabel, &norm_canvas, &skel, mask_out)?;
-        }
-    }
     let effective_angles: Vec<f32> = if cfg.angles.is_empty() {
         vec![0.0]
     } else {
         cfg.angles.clone()
     };
-    let query_desc: QueryDescriptorSet = build_query_descriptor_set(
-        &query_mask,
-        &primary_desc_cfg,
-        cfg.mirror,
-        &effective_angles,
-    )
-    .ok_or_else(|| anyhow!("query glyph has too few pixels to compute descriptor"))?;
-    let query_desc_stretch: Option<QueryDescriptorSet> = stretch_desc_cfg
-        .as_ref()
-        .and_then(|scfg| build_query_descriptor_set(&query_mask, scfg, cfg.mirror, &effective_angles));
     let use_chamfer = cfg.descriptor.chamfer_weight > 0.0;
+
+    let total_queries = query_paths.len();
+    let mut prepared_queries: Vec<PreparedCodhQuery> = Vec::with_capacity(total_queries);
+    for (q_idx, qp) in query_paths.iter().enumerate() {
+        let query_mask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
+        let qname = qp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("query")
+            .to_string();
+        if let Some(ref mask_base) = cfg.save_mask {
+            if let Some((norm_canvas, skel, _, _)) =
+                prepare_canvas_skeleton_and_thick(&query_mask, &primary_desc_cfg)
+            {
+                let target = resolve_query_sheet_path(mask_base, &qname, total_queries);
+                render_mask_skeleton_preview(&qname, &norm_canvas, &skel, &target)?;
+            }
+        }
+        let desc = build_query_descriptor_set(
+            &query_mask,
+            &primary_desc_cfg,
+            cfg.mirror,
+            &effective_angles,
+        )
+        .ok_or_else(|| {
+            anyhow!(
+                "query glyph has too few pixels to compute descriptor: {}",
+                qp.display()
+            )
+        })?;
+        let desc_stretch = stretch_desc_cfg.as_ref().and_then(|scfg| {
+            build_query_descriptor_set(&query_mask, scfg, cfg.mirror, &effective_angles)
+        });
+        let expected = expected_chars.get(q_idx).copied().flatten();
+        prepared_queries.push(PreparedCodhQuery {
+            query_path: qp.clone(),
+            query_name: qname,
+            expected,
+            desc,
+            desc_stretch,
+        });
+    }
+    let has_any_stretch = prepared_queries.iter().any(|q| q.desc_stretch.is_some());
 
     // Phase 1: Enumerate all matching ZIP entries
     let mut chunks: Vec<(PathBuf, Vec<ParsedCodhMember>)> = Vec::new();
@@ -419,24 +536,27 @@ pub fn scan_codh_zips(
         }
     }
 
-    // Phase 2: Parallel scan across all CPU cores (each worker opens its own buffered ZipArchive)
+    // Phase 2: Single-pass parallel scan across all CPU cores (each entry decoded & described ONCE)
     let valid_counter = AtomicUsize::new(0);
     let filtered_counter = AtomicUsize::new(0);
 
-    let chunk_hits: Vec<Vec<CodhHit>> = chunks
+    let chunk_hits: Vec<Vec<Vec<CodhHit>>> = chunks
         .par_iter()
         .map(|(zp, entries)| {
             let file = match File::open(zp) {
                 Ok(f) => f,
-                Err(_) => return Vec::new(),
+                Err(_) => return vec![Vec::new(); total_queries],
             };
             let mut archive = match ZipArchive::new(BufReader::new(file)) {
                 Ok(a) => a,
-                Err(_) => return Vec::new(),
+                Err(_) => return vec![Vec::new(); total_queries],
             };
             let mut raw_buf = Vec::with_capacity(16 * 1024);
-            let mut local_hits = Vec::with_capacity(entries.len());
+            let mut local_hits: Vec<Vec<CodhHit>> = (0..total_queries)
+                .map(|_| Vec::with_capacity(entries.len()))
+                .collect();
             let mut chamfer_scratch = ChamferGrid::new();
+            let mut entry_scores: Vec<ScoreBreakdown> = Vec::with_capacity(total_queries);
 
             for entry in entries {
                 raw_buf.clear();
@@ -490,150 +610,185 @@ pub fn scan_codh_zips(
                 };
 
                 valid_counter.fetch_add(1, Ordering::Relaxed);
-                let mut bd = score_candidate_set(
-                    &query_desc,
-                    &desc,
-                    if use_chamfer {
-                        Some(&chamfer_scratch)
-                    } else {
-                        None
-                    },
-                    cfg.mode,
-                    &primary_desc_cfg,
-                );
-                if let (Some(ref qst), Some(ref scfg)) = (&query_desc_stretch, &stretch_desc_cfg) {
-                    if let Some(desc_st) = compute_glyph_descriptor_with_chamfer(
-                        &mask,
-                        scfg,
+                entry_scores.clear();
+                for pq in &prepared_queries {
+                    let bd = score_candidate_set(
+                        &pq.desc,
+                        &desc,
                         if use_chamfer {
-                            Some(&mut chamfer_scratch)
+                            Some(&chamfer_scratch)
                         } else {
                             None
                         },
-                    ) {
-                        let bd_st = score_candidate_set(
-                            qst,
-                            &desc_st,
+                        cfg.mode,
+                        &primary_desc_cfg,
+                    );
+                    entry_scores.push(bd);
+                }
+
+                if has_any_stretch {
+                    if let Some(ref scfg) = stretch_desc_cfg {
+                        if let Some(desc_st) = compute_glyph_descriptor_with_chamfer(
+                            &mask,
+                            scfg,
                             if use_chamfer {
-                                Some(&chamfer_scratch)
+                                Some(&mut chamfer_scratch)
                             } else {
                                 None
                             },
-                            cfg.mode,
-                            scfg,
-                        );
-                        bd = merge_multi_aspect_score(bd, bd_st);
+                        ) {
+                            for (q_idx, pq) in prepared_queries.iter().enumerate() {
+                                if let Some(ref qst) = pq.desc_stretch {
+                                    let bd_st = score_candidate_set(
+                                        qst,
+                                        &desc_st,
+                                        if use_chamfer {
+                                            Some(&chamfer_scratch)
+                                        } else {
+                                            None
+                                        },
+                                        cfg.mode,
+                                        scfg,
+                                    );
+                                    entry_scores[q_idx] =
+                                        merge_multi_aspect_score(entry_scores[q_idx], bd_st);
+                                }
+                            }
+                        }
                     }
                 }
-                local_hits.push(CodhHit {
-                    char: entry.ch.to_string(),
-                    codepoint: entry.codepoint.clone(),
-                    book_id: entry.book_id.clone(),
-                    book_name: resolve_codh_book_label(&entry.book_id),
-                    zip_path: entry.zip_path.to_string_lossy().to_string(),
-                    member: entry.member.clone(),
-                    score: (bd.score * 10000.0).round() / 10000.0,
-                    z_score: None,
-                    full_score: (bd.full_score * 10000.0).round() / 10000.0,
-                    top_score: (bd.top_score * 10000.0).round() / 10000.0,
-                    bot_score: (bd.bot_score * 10000.0).round() / 10000.0,
-                    aspect: (desc.aspect * 1000.0).round() / 1000.0,
-                    mirrored: bd.mirrored,
-                    angle: bd.angle,
-                    chamfer_score: bd.chamfer_score.map(|c| (c * 10000.0).round() / 10000.0),
-                    aliases: Vec::new(),
-                    mask_hash: desc.mask_hash,
-                });
+
+                let ch_str = entry.ch.to_string();
+                let book_name = resolve_codh_book_label(&entry.book_id);
+                let zip_str = entry.zip_path.to_string_lossy().to_string();
+                let aspect_r = (desc.aspect * 1000.0).round() / 1000.0;
+
+                for (q_idx, &bd) in entry_scores.iter().enumerate() {
+                    local_hits[q_idx].push(CodhHit {
+                        char: ch_str.clone(),
+                        codepoint: entry.codepoint.clone(),
+                        book_id: entry.book_id.clone(),
+                        book_name: book_name.clone(),
+                        zip_path: zip_str.clone(),
+                        member: entry.member.clone(),
+                        score: (bd.score * 10000.0).round() / 10000.0,
+                        z_score: None,
+                        full_score: (bd.full_score * 10000.0).round() / 10000.0,
+                        top_score: (bd.top_score * 10000.0).round() / 10000.0,
+                        bot_score: (bd.bot_score * 10000.0).round() / 10000.0,
+                        aspect: aspect_r,
+                        mirrored: bd.mirrored,
+                        angle: bd.angle,
+                        chamfer_score: bd.chamfer_score.map(|c| (c * 10000.0).round() / 10000.0),
+                        aliases: Vec::new(),
+                        mask_hash: desc.mask_hash,
+                    });
+                }
             }
             local_hits
         })
         .collect();
 
-    let mut all_hits: Vec<CodhHit> = chunk_hits.into_iter().flatten().collect();
-
-    // Optional per-book z-score normalization (neutralizes thin red-ink / woodblock contrast bias)
-    if cfg.zscore_books && !all_hits.is_empty() {
-        apply_per_book_zscores(&mut all_hits, 30);
+    let mut per_query_hits: Vec<Vec<CodhHit>> = vec![Vec::new(); total_queries];
+    for chunk in chunk_hits {
+        for (q_idx, hits) in chunk.into_iter().enumerate() {
+            per_query_hits[q_idx].extend(hits);
+        }
     }
 
-    // Deterministic ranking sort (by z-score when --zscore-books is active, else raw score)
-    if cfg.zscore_books {
-        all_hits.sort_by(|a, b| {
-            let za = a.z_score.unwrap_or(f32::NEG_INFINITY);
-            let zb = b.z_score.unwrap_or(f32::NEG_INFINITY);
-            zb.total_cmp(&za)
-                .then_with(|| b.score.total_cmp(&a.score))
-                .then_with(|| a.book_id.cmp(&b.book_id))
-                .then_with(|| a.member.cmp(&b.member))
-        });
-    } else {
-        all_hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.book_id.cmp(&b.book_id))
-                .then_with(|| a.member.cmp(&b.member))
-        });
-    }
+    // Phase 3: Per-query z-score normalization, deterministic sorting, dedup, and truncation (parallel across queries)
+    let results: Vec<QueryCodhResult> = prepared_queries
+        .into_par_iter()
+        .zip(per_query_hits.into_par_iter())
+        .map(|(pq, mut all_hits)| {
+            if cfg.zscore_books && !all_hits.is_empty() {
+                apply_per_book_zscores(&mut all_hits, 30);
+            }
 
-    // Optional duplicate-glyph deduplication (identical mask hash or identical quantized score tuple)
-    let (deduped_hits, alias_char_lists, duplicates_collapsed) = if cfg.dedup_identical {
-        deduplicate_identical_hits(all_hits)
-    } else {
-        let n = all_hits.len();
-        (all_hits, vec![Vec::new(); n], 0usize)
-    };
-
-    // Optional calibration rank check (variant-alias aware, reporting both raw_rank and distinct_char_rank)
-    let expected_rank = expected_char.and_then(|target| {
-        let mut seen_distinct: HashSet<&str> = HashSet::new();
-        for (idx, h) in deduped_hits.iter().enumerate() {
-            let primary_match = h
-                .char
-                .chars()
-                .next()
-                .map(|c| chars_equivalent(c, target))
-                .unwrap_or(false);
-            let alias_match = alias_char_lists[idx]
-                .iter()
-                .any(|&ac| chars_equivalent(ac, target));
-            if primary_match || alias_match {
-                let raw_rank = idx + 1;
-                let distinct_char_rank = seen_distinct.len() + 1;
-                return Some(ExpectedRankInfo {
-                    char: h.char.clone(),
-                    codepoint: h.codepoint.clone(),
-                    rank: distinct_char_rank,
-                    raw_rank,
-                    distinct_char_rank,
-                    score: h.score,
-                    z_score: h.z_score,
-                    book_id: h.book_id.clone(),
-                    book_name: h.book_name.clone(),
-                    mirrored: h.mirrored,
-                    angle: h.angle,
+            if cfg.zscore_books {
+                all_hits.sort_by(|a, b| {
+                    let za = a.z_score.unwrap_or(f32::NEG_INFINITY);
+                    let zb = b.z_score.unwrap_or(f32::NEG_INFINITY);
+                    zb.total_cmp(&za)
+                        .then_with(|| b.score.total_cmp(&a.score))
+                        .then_with(|| a.book_id.cmp(&b.book_id))
+                        .then_with(|| a.member.cmp(&b.member))
+                });
+            } else {
+                all_hits.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.book_id.cmp(&b.book_id))
+                        .then_with(|| a.member.cmp(&b.member))
                 });
             }
-            seen_distinct.insert(h.char.as_str());
-        }
-        None
-    });
 
-    // Apply max_per_char deduplication & top_k truncation
-    let mut selected = Vec::with_capacity(cfg.top_k.min(deduped_hits.len()));
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for hit in deduped_hits {
-        if cfg.max_per_char > 0 {
-            let cnt = counts.entry(hit.char.clone()).or_insert(0);
-            if *cnt >= cfg.max_per_char {
-                continue;
+            let (deduped_hits, alias_char_lists, duplicates_collapsed) = if cfg.dedup_identical {
+                deduplicate_identical_hits(all_hits)
+            } else {
+                let n = all_hits.len();
+                (all_hits, vec![Vec::new(); n], 0usize)
+            };
+
+            let expected_rank = pq.expected.and_then(|target| {
+                let mut seen_distinct: HashSet<&str> = HashSet::new();
+                for (idx, h) in deduped_hits.iter().enumerate() {
+                    let primary_match = h
+                        .char
+                        .chars()
+                        .next()
+                        .map(|c| chars_equivalent(c, target))
+                        .unwrap_or(false);
+                    let alias_match = alias_char_lists[idx]
+                        .iter()
+                        .any(|&ac| chars_equivalent(ac, target));
+                    if primary_match || alias_match {
+                        let raw_rank = idx + 1;
+                        let distinct_char_rank = seen_distinct.len() + 1;
+                        return Some(ExpectedRankInfo {
+                            char: h.char.clone(),
+                            codepoint: h.codepoint.clone(),
+                            rank: distinct_char_rank,
+                            raw_rank,
+                            distinct_char_rank,
+                            score: h.score,
+                            z_score: h.z_score,
+                            book_id: h.book_id.clone(),
+                            book_name: h.book_name.clone(),
+                            mirrored: h.mirrored,
+                            angle: h.angle,
+                        });
+                    }
+                    seen_distinct.insert(h.char.as_str());
+                }
+                None
+            });
+
+            let mut selected = Vec::with_capacity(cfg.top_k.min(deduped_hits.len()));
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for hit in deduped_hits {
+                if cfg.max_per_char > 0 {
+                    let cnt = counts.entry(hit.char.clone()).or_insert(0);
+                    if *cnt >= cfg.max_per_char {
+                        continue;
+                    }
+                    *cnt += 1;
+                }
+                selected.push(hit);
+                if selected.len() >= cfg.top_k {
+                    break;
+                }
             }
-            *cnt += 1;
-        }
-        selected.push(hit);
-        if selected.len() >= cfg.top_k {
-            break;
-        }
-    }
+
+            QueryCodhResult {
+                query: pq.query_path.to_string_lossy().to_string(),
+                query_name: pq.query_name,
+                duplicates_collapsed,
+                expected_rank,
+                matches: selected,
+            }
+        })
+        .collect();
 
     let elapsed_secs = t0.elapsed().as_secs_f64();
     let valid_glyphs = valid_counter.load(Ordering::Relaxed);
@@ -644,9 +799,8 @@ pub fn scan_codh_zips(
         0.0
     };
 
-    Ok(CodhScanReport {
+    Ok(CodhBatchScanReport {
         engine: "rust".to_string(),
-        query: query_path.to_string_lossy().to_string(),
         mode: cfg.mode.as_str().to_string(),
         mirror: cfg.mirror,
         preserve_aspect: primary_desc_cfg.preserve_aspect,
@@ -657,14 +811,12 @@ pub fn scan_codh_zips(
         bot_weight: cfg.descriptor.bot_weight,
         dedup_identical: cfg.dedup_identical,
         zscore_books: cfg.zscore_books,
-        duplicates_collapsed,
         scanned_entries: total_entries,
         valid_glyphs,
         filtered_out,
         elapsed_ms: (elapsed_secs * 1000.0 * 100.0).round() / 100.0,
         glyphs_per_sec: (gps * 10.0).round() / 10.0,
-        expected_rank,
-        matches: selected,
+        results,
     })
 }
 
@@ -887,6 +1039,31 @@ pub fn render_codh_contact_sheet(
         .save(out_path)
         .with_context(|| format!("failed to save contact sheet: {}", out_path.display()))?;
     Ok(())
+}
+
+/// Render per-query visual contact sheets for a `CodhBatchScanReport`.
+///
+/// Writes exact `out_path` when the report contains 1 query, or `<stem>_<query_name>.<ext>`
+/// per query when multiple queries were scanned (matching `segment-scan`'s convention).
+pub fn render_codh_contact_sheets(
+    report: &CodhBatchScanReport,
+    out_path: &Path,
+    cols: usize,
+    limit: usize,
+) -> Result<Vec<PathBuf>> {
+    let total_queries = report.results.len();
+    let mut written = Vec::with_capacity(total_queries);
+    for qr in &report.results {
+        let target = resolve_query_sheet_path(out_path, &qr.query_name, total_queries);
+        let slice = if limit > 0 {
+            &qr.matches[..qr.matches.len().min(limit)]
+        } else {
+            &qr.matches[..]
+        };
+        render_codh_contact_sheet(Path::new(&qr.query), slice, &target, cols)?;
+        written.push(target);
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -1279,5 +1456,68 @@ mod tests {
             score_ma > score_lt + 0.15,
             "multi_aspect should substantially rescue narrow woodblock match: multi={score_ma:.4} vs letterbox={score_lt:.4}"
         );
+    }
+
+    #[test]
+    fn test_codh_batch_multi_query_matches_single_query_and_sheets() {
+        let dir = tempdir().unwrap();
+        let q1 = dir.path().join("q_arch.png");
+        let q2 = dir.path().join("q_cross.png");
+        std::fs::write(&q1, make_glyph_png("arch", false)).unwrap();
+        std::fs::write(&q2, make_glyph_png("cross_x", false)).unwrap();
+
+        let zip_path = dir.path().join("TE00001_batch.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file("TE00001/characters/U+5BCC/001.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("arch", true)).unwrap();
+            zw.start_file("TE00001/characters/U+5FB7/002.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross_x", false)).unwrap();
+            zw.start_file("TE00001/characters/U+7530/003.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("blob", false)).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cfg = CodhScanConfig {
+            mode: MatchMode::Balanced,
+            multi_aspect: true,
+            top_k: 10,
+            ..Default::default()
+        };
+        let single1 = scan_codh_zips(&q1, &[zip_path.clone()], None, Some('富'), &cfg).unwrap();
+        let single2 = scan_codh_zips(&q2, &[zip_path.clone()], None, Some('德'), &cfg).unwrap();
+        let batch = scan_codh_zips_batch(
+            &[q1.clone(), q2.clone()],
+            &[zip_path],
+            None,
+            &[Some('富'), Some('德')],
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(batch.scanned_entries, 3);
+        assert_eq!(batch.valid_glyphs, single1.valid_glyphs);
+        assert_eq!(batch.results.len(), 2);
+        assert_eq!(batch.results[0].query_name, "q_arch");
+        assert_eq!(batch.results[1].query_name, "q_cross");
+        assert_eq!(batch.results[0].matches[0].char, "富");
+        assert_eq!(batch.results[1].matches[0].char, "德");
+        assert_eq!(batch.results[0].matches[0].score, single1.matches[0].score);
+        assert_eq!(batch.results[1].matches[0].score, single2.matches[0].score);
+        assert_eq!(batch.results[0].expected_rank.as_ref().unwrap().rank, 1);
+        assert_eq!(batch.results[1].expected_rank.as_ref().unwrap().rank, 1);
+
+        let sheet_base = dir.path().join("batch_sheet.png");
+        let written = render_codh_contact_sheets(&batch, &sheet_base, 4, 12).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0], dir.path().join("batch_sheet_q_arch.png"));
+        assert_eq!(written[1], dir.path().join("batch_sheet_q_cross.png"));
+        assert!(written[0].exists());
+        assert!(written[1].exists());
     }
 }

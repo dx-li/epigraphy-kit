@@ -102,8 +102,28 @@ def _format_angles_spec(angles: str | Sequence[float] | None) -> str:
     return ",".join(vals) if vals else "0"
 
 
+def _normalize_query_paths(
+    query_path: PathLike[str] | str | Sequence[PathLike[str] | str],
+) -> list[str]:
+    if isinstance(query_path, (str, PathLike)):
+        return [str(query_path)]
+    queries = [str(q) for q in query_path]
+    if not queries:
+        raise ValueError("query_path must contain at least one image path")
+    return queries
+
+
+def _format_expected_spec(expected: str | Sequence[str] | None) -> str | None:
+    if expected is None:
+        return None
+    if isinstance(expected, str):
+        return expected if expected else None
+    joined = "".join(str(c) for c in expected if c)
+    return joined if joined else None
+
+
 def run_rust_match_codh(
-    query_path: PathLike[str] | str,
+    query_path: PathLike[str] | str | Sequence[PathLike[str] | str],
     zip_paths: Sequence[PathLike[str] | str],
     *,
     mode: str = "balanced",
@@ -111,7 +131,7 @@ def run_rust_match_codh(
     max_per_char: int = 2,
     chars: str | None = None,
     chars_file: PathLike[str] | str | None = None,
-    expected: str | None = None,
+    expected: str | Sequence[str] | None = None,
     color_query: bool = False,
     mirror: bool = False,
     preserve_aspect: bool = True,
@@ -131,43 +151,52 @@ def run_rust_match_codh(
     sheet_limit: int = 48,
     rust_bin: PathLike[str] | str | None = None,
 ) -> dict[str, Any]:
-    """Run parallel Rust CODH Tensho ZIP matching via `epigraphy-rs match-codh`."""
+    """Run parallel Rust CODH Tensho ZIP matching via `epigraphy-rs match-codh`.
+
+    Accepts either a single query path (returning the single-query JSON report with ``matches``)
+    or a sequence of 2+ query paths (decoding each ZIP entry once in a single parallel pass and
+    returning a batch JSON report with ``results: [{query, query_name, matches, ...}, ...]``).
+    """
     bin_path = _require_rust_binary(rust_bin)
+    queries = _normalize_query_paths(query_path)
+    expected_spec = _format_expected_spec(expected)
     angles_spec = _format_angles_spec(angles)
     with tempfile.TemporaryDirectory(prefix="epigraphy_rs_codh_") as tmpdir:
         out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "codh.json")
-        cmd: list[str] = [
-            "match-codh",
-            "--query",
-            str(query_path),
-            "--zips",
-            *[str(z) for z in zip_paths],
-            "--mode",
-            mode,
-            "--top",
-            str(int(top_k)),
-            "--max-per-char",
-            str(int(max_per_char)),
-            f"--angles={angles_spec}",
-            "--chamfer-weight",
-            str(float(chamfer_weight)),
-            "--top-weight",
-            str(float(top_weight)),
-            "--bot-weight",
-            str(float(bot_weight)),
-            "--thinning",
-            thinning,
-            "--threads",
-            str(int(threads)),
-            "--json-out",
-            str(out_json),
-        ]
+        cmd: list[str] = ["match-codh"]
+        for q in queries:
+            cmd.extend(["--query", q])
+        cmd.extend(
+            [
+                "--zips",
+                *[str(z) for z in zip_paths],
+                "--mode",
+                mode,
+                "--top",
+                str(int(top_k)),
+                "--max-per-char",
+                str(int(max_per_char)),
+                f"--angles={angles_spec}",
+                "--chamfer-weight",
+                str(float(chamfer_weight)),
+                "--top-weight",
+                str(float(top_weight)),
+                "--bot-weight",
+                str(float(bot_weight)),
+                "--thinning",
+                thinning,
+                "--threads",
+                str(int(threads)),
+                "--json-out",
+                str(out_json),
+            ]
+        )
         if chars:
             cmd.extend(["--chars", chars])
         if chars_file:
             cmd.extend(["--chars-file", str(chars_file)])
-        if expected:
-            cmd.extend(["--expected", expected])
+        if expected_spec:
+            cmd.extend(["--expected", expected_spec])
         if color_query:
             cmd.append("--color-query")
         if mirror:
@@ -204,7 +233,7 @@ match_codh = run_rust_match_codh
 
 
 def match_parts_codh(
-    query_path: PathLike[str] | str,
+    query_path: PathLike[str] | str | Sequence[PathLike[str] | str],
     zip_paths: Sequence[PathLike[str] | str],
     *,
     parts: str = "0.0:0.38,0.26:0.64,0.54:1.0",
@@ -220,7 +249,7 @@ def match_parts_codh(
     per_part_top: int = 15,
     chars: str | None = None,
     chars_file: PathLike[str] | str | None = None,
-    expected: str | None = None,
+    expected: str | Sequence[str] | None = None,
     color_query: bool = False,
     mirror: bool = False,
     part_aspect: str | None = None,
@@ -236,43 +265,52 @@ def match_parts_codh(
     sheet_limit: int = 48,
     rust_bin: PathLike[str] | str | None = None,
 ) -> dict[str, Any]:
-    """Run multi-part / sub-component CODH matching via `epigraphy-rs match-parts`."""
+    """Run multi-part / sub-component CODH matching via `epigraphy-rs match-parts`.
+
+    Accepts either a single query path (returning the single-query JSON report with ``matches``
+    and ``per_part_top``) or a sequence of 2+ query paths (decoding and describing each candidate
+    glyph and its sub-parts once and returning a batch JSON report with ``results``).
+    """
     bin_path = _require_rust_binary(rust_bin)
+    queries = _normalize_query_paths(query_path)
+    expected_spec = _format_expected_spec(expected)
     angles_spec = _format_angles_spec(angles)
     with tempfile.TemporaryDirectory(prefix="epigraphy_rs_parts_") as tmpdir:
         out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "parts.json")
-        cmd: list[str] = [
-            "match-parts",
-            "--query",
-            str(query_path),
-            "--zips",
-            *[str(z) for z in zip_paths],
-            "--parts",
-            parts,
-            "--agg",
-            agg,
-            "--drop-worst",
-            str(int(drop_worst)),
-            "--slide-tol",
-            str(float(slide_tol)),
-            "--whole-weight",
-            str(float(whole_weight)),
-            "--chamfer-weight",
-            str(float(chamfer_weight)),
-            f"--angles={angles_spec}",
-            "--top",
-            str(int(top_k)),
-            "--max-per-char",
-            str(int(max_per_char)),
-            "--per-part-top",
-            str(int(per_part_top)),
-            "--thinning",
-            thinning,
-            "--threads",
-            str(int(threads)),
-            "--json-out",
-            str(out_json),
-        ]
+        cmd: list[str] = ["match-parts"]
+        for q in queries:
+            cmd.extend(["--query", q])
+        cmd.extend(
+            [
+                "--zips",
+                *[str(z) for z in zip_paths],
+                "--parts",
+                parts,
+                "--agg",
+                agg,
+                "--drop-worst",
+                str(int(drop_worst)),
+                "--slide-tol",
+                str(float(slide_tol)),
+                "--whole-weight",
+                str(float(whole_weight)),
+                "--chamfer-weight",
+                str(float(chamfer_weight)),
+                f"--angles={angles_spec}",
+                "--top",
+                str(int(top_k)),
+                "--max-per-char",
+                str(int(max_per_char)),
+                "--per-part-top",
+                str(int(per_part_top)),
+                "--thinning",
+                thinning,
+                "--threads",
+                str(int(threads)),
+                "--json-out",
+                str(out_json),
+            ]
+        )
         if part_weights is not None:
             w_spec = (
                 part_weights
@@ -284,8 +322,8 @@ def match_parts_codh(
             cmd.extend(["--chars", chars])
         if chars_file:
             cmd.extend(["--chars-file", str(chars_file)])
-        if expected:
-            cmd.extend(["--expected", expected])
+        if expected_spec:
+            cmd.extend(["--expected", expected_spec])
         if color_query:
             cmd.append("--color-query")
         if mirror:
@@ -645,6 +683,7 @@ def extract_components(
     image_path: PathLike[str] | str,
     *,
     threshold: int | None = None,
+    local_bg: bool = True,
     color_ink: bool = False,
     min_area: int = 20,
     cut_lines: Sequence[str] | None = None,
@@ -654,7 +693,11 @@ def extract_components(
 ) -> dict[str, Any]:
     """Inspect 8-connected ink components via `epigraphy-rs components`.
 
-    Returns the parsed JSON report containing image dimensions, threshold, border-median
+    Uses local Gaussian/box background subtraction by default (``local_bg=True``) so curved-vessel
+    shadow gradients never merge into foreground ink components. Pass ``local_bg=False`` for legacy
+    global auto-Otsu or an explicit ``threshold`` (0–255) to override.
+
+    Returns the parsed JSON report containing image dimensions, threshold, ``local_bg``, border-median
     ``background_rgb``, and the area-sorted list of components (``{id, area, bbox, centroid}``).
     """
     bin_path = _require_rust_binary(rust_bin)
@@ -671,6 +714,10 @@ def extract_components(
         ]
         if threshold is not None:
             cmd.extend(["--threshold", str(int(threshold))])
+        elif not local_bg:
+            cmd.append("--global-threshold")
+        else:
+            cmd.append("--local-bg")
         if color_ink:
             cmd.append("--color-ink")
         if cut_lines:
@@ -690,6 +737,7 @@ def isolate_components(
     keep: Sequence[int] | str | None = None,
     erase: Sequence[int] | str | None = None,
     threshold: int | None = None,
+    local_bg: bool = True,
     color_ink: bool = False,
     min_area: int = 20,
     cut_lines: Sequence[str] | None = None,
@@ -702,8 +750,11 @@ def isolate_components(
     """Surgically isolate or erase ink components with Voronoi halo-preserving background fill.
 
     Exactly one of ``keep`` (1-based IDs to preserve) or ``erase`` (1-based IDs to wipe) must be
-    specified. Writes the tightly padded isolated PNG to ``iso_out`` and returns the JSON report
-    including the ``isolation`` summary block.
+    specified. When ``local_bg=True`` (default) and ``threshold is None``, uses local Gaussian/box
+    background subtraction for component detection and erases unwanted components to the smooth
+    local RGB background surface while preserving original pixels of kept components. Writes the
+    tightly padded isolated PNG to ``iso_out`` and returns the JSON report including the
+    ``isolation`` summary block.
     """
     if (keep is None) == (erase is None):
         raise ValueError("specify exactly one of `keep` or `erase`")
@@ -732,6 +783,10 @@ def isolate_components(
             cmd.extend(["--erase", _format_id_list(erase)])
         if threshold is not None:
             cmd.extend(["--threshold", str(int(threshold))])
+        elif not local_bg:
+            cmd.append("--global-threshold")
+        else:
+            cmd.append("--local-bg")
         if color_ink:
             cmd.append("--color-ink")
         if cut_lines:

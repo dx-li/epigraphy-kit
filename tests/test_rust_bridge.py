@@ -1414,6 +1414,84 @@ def test_v011_multi_aspect_part_warp_and_merge_vgap_rust_bridge(tmp_path: Path) 
     assert not any(h["x"] > 155 and h["y"] < 140 and (h["y"] + h["h"]) > 155 for h in hits)
 
 
+@pytest.mark.skipif(not rust_bridge.has_rust_engine(), reason="epigraphy-rs binary not built")
+def test_v012_multi_query_match_codh_and_match_parts_bridge(tmp_path: Path) -> None:
+    """Verify v0.12.0 multi-query batching in match_codh & match_parts_codh plus per_part_top score field."""
+    import io
+    import zipfile
+
+    def _make_arch_png() -> bytes:
+        arr = np.full((64, 64), 242, dtype=np.uint8)
+        arr[8:13, 10:54] = 20
+        arr[13:56, 10:15] = 20
+        arr[13:56, 49:54] = 20
+        arr[13:56, 30:34] = 20
+        arr[30:34, 16:48] = 20
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="L").save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _make_cross_png() -> bytes:
+        arr = np.full((64, 64), 242, dtype=np.uint8)
+        for i in range(10, 54):
+            arr[i, i : min(i + 5, 64)] = 20
+            arr[i, max(58 - i, 0) : max(63 - i, 0)] = 20
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="L").save(buf, format="PNG")
+        return buf.getvalue()
+
+    q1 = tmp_path / "q_arch_v012.png"
+    q2 = tmp_path / "q_cross_v012.png"
+    q1.write_bytes(_make_arch_png())
+    q2.write_bytes(_make_cross_png())
+
+    zpath = tmp_path / "TE00001_v012.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("TE00001/characters/U+5BCC/001.png", _make_arch_png())
+        zf.writestr("TE00001/characters/U+5FB7/002.png", _make_cross_png())
+
+    # 1. Multi-query match_codh
+    codh_sheet = tmp_path / "codh_multi.png"
+    codh_batch = rust_bridge.match_codh(
+        [q1, q2],
+        [zpath],
+        multi_aspect=True,
+        expected=["富", "德"],
+        sheet_out=codh_sheet,
+    )
+    assert codh_batch["engine"] == "rust"
+    assert len(codh_batch["results"]) == 2
+    assert codh_batch["results"][0]["matches"][0]["char"] == "富"
+    assert codh_batch["results"][1]["matches"][0]["char"] == "德"
+    assert codh_batch["results"][0]["expected_rank"]["rank"] == 1
+    assert codh_batch["results"][1]["expected_rank"]["rank"] == 1
+    assert (tmp_path / "codh_multi_q_arch_v012.png").is_file()
+    assert (tmp_path / "codh_multi_q_cross_v012.png").is_file()
+
+    # 2. Multi-query match_parts_codh + uniform `score` field on per_part_top[*].hits[*]
+    parts_sheet = tmp_path / "parts_multi.png"
+    parts_batch = rust_bridge.match_parts_codh(
+        [q1, q2],
+        [zpath],
+        angles="0",
+        agg="robust",
+        drop_worst=1,
+        sheet_out=parts_sheet,
+    )
+    assert parts_batch["engine"] == "rust"
+    assert len(parts_batch["results"]) == 2
+    assert parts_batch["results"][0]["matches"][0]["char"] == "富"
+    assert parts_batch["results"][1]["matches"][0]["char"] == "德"
+    for qr in parts_batch["results"]:
+        for grp in qr["per_part_top"]:
+            assert grp["hits"]
+            for h in grp["hits"]:
+                assert h["score"] == h["part_score"]
+    assert (tmp_path / "parts_multi_q_arch_v012.png").is_file()
+    assert (tmp_path / "parts_multi_q_cross_v012.png").is_file()
+
+
+
 
 
 

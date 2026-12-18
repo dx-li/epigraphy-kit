@@ -2,6 +2,24 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.12.0] - 2026-12-18
+
+### Added
+- **Single-Pass Multi-Query Batching in `match-codh` & `match-parts`** (`rust/src/codh.rs`, `rust/src/parts.rs`, `rust/src/main.rs`, `rust_bridge.py`):
+  - Upgraded `epigraphy-rs match-codh` and `epigraphy-rs match-parts` to accept repeatable `--query <PATH>` flags (matching `segment-scan` and `window-scan`).
+  - **100% backward-compatible single-query mode:** Passing a single `--query` preserves the exact v0.11.0 JSON schema (`CodhScanReport` / `PartsScanReport`), stdout format, and `--sheet-out` / `--json-out` paths.
+  - **Multi-query batch mode (2+ `--query` flags):** Decodes, binarizes, and extracts candidate descriptors (and per-part sliding-alignment descriptors + 4-orientation Chamfer grids in `match-parts`) **once** per CODH ZIP entry and scores all queries simultaneously in parallel—eliminating redundant ZIP I/O and preprocessing for 6×–12× wall-time speedups on multi-character inscriptions.
+  - Writes per-query contact sheets (`<stem>_<query_stem>.png`, matching `segment-scan`'s convention) and structured batch JSON reports (`CodhBatchScanReport` / `PartsBatchScanReport` with `results: [{query, query_name, matches, ...}, ...]`).
+  - Updated Python bridge `rust_bridge.run_rust_match_codh` (`match_codh`) and `rust_bridge.match_parts_codh` to accept either a single path or a sequence of query paths (`str | PathLike | Sequence[...]`).
+- **Local Background Subtraction (`--local-bg`, enabled by default) in `components`** (`rust/src/components.rs`, `rust/src/main.rs`, `rust_bridge.py`):
+  - Added two-pass substrate-masked local Gaussian/box background subtraction (`background - gray`) with illumination-balanced auto-Otsu thresholding so curved ceramic/metal vessel shadow gradients never merge into foreground ink components.
+  - Added `--global-threshold` (or explicit `--threshold <0-255>`) to opt back into legacy global thresholding; emits `"local_bg": true/false` in `ComponentsReport` JSON and exposes `local_bg: bool = True` in `extract_components` / `isolate_components`.
+  - Upgraded Voronoi halo-preserving isolation (`--keep` / `--erase`) to fill erased strokes and their halos with a smooth substrate-masked local RGB background surface when `--local-bg` is active while leaving 100% of kept components' original grayscale/RGB ink pixels and soft stroke edges untouched.
+- **Uniform `"score"` Field in `match-parts` `per_part_top`** (`rust/src/parts.rs`):
+  - Emits `"score"` alongside `"part_score"` (identical value) on every entry in `per_part_top[*].hits[*]` so downstream scripts inspecting `hits[*]["score"]` work uniformly across all subcommands.
+- **Recommended 5-Stage Epigraphic Identification Workflow in `README.md`**:
+  - Documented the end-to-end 5-stage paleographic workflow covering batch global sweep, proportion-warp rescue, topological radical isolation, mandatory deep multi-variant gallery verification (`--chars "<SHORTLIST>" --max-per-char 24 --no-dedup --multi-aspect`), and bronze-catalogue / cross-column contextual cross-checking.
+
 ## [0.11.0] - 2026-12-18
 
 ### Added

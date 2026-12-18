@@ -1954,3 +1954,196 @@ fn test_cli_v011_multi_aspect_part_aspect_and_merge_vgap() {
     assert!(top_hit["h"].as_u64().unwrap() >= 46);
     assert!(top_hit["score"].as_f64().unwrap() > 0.78);
 }
+
+#[test]
+fn test_cli_v012_multi_query_codh_parts_local_bg_and_per_part_score() {
+    let dir = tempdir().unwrap();
+
+    // 1. Multi-query match-codh (repeatable --query) + backward-compatible single-query check
+    let q_arch = dir.path().join("q_arch.png");
+    let q_cross = dir.path().join("q_cross.png");
+    std::fs::write(&q_arch, make_glyph_png(true, false)).unwrap();
+    std::fs::write(&q_cross, make_glyph_png(false, false)).unwrap();
+
+    let zpath = dir.path().join("TE00001_v012.zip");
+    {
+        let f = File::create(&zpath).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        zw.start_file("TE00001/characters/U+5BCC/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(true, true)).unwrap();
+        zw.start_file("TE00001/characters/U+5FB7/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(false, false)).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let codh_batch_json = dir.path().join("codh_batch.json");
+    let codh_batch_sheet = dir.path().join("codh_batch.png");
+    let out_codh = Command::new(epigraphy_bin())
+        .args([
+            "match-codh",
+            "--query",
+            q_arch.to_str().unwrap(),
+            "--query",
+            q_cross.to_str().unwrap(),
+            "--zips",
+            zpath.to_str().unwrap(),
+            "--multi-aspect",
+            "--expected",
+            "富德",
+            "--top",
+            "10",
+            "--json-out",
+            codh_batch_json.to_str().unwrap(),
+            "--sheet-out",
+            codh_batch_sheet.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_codh.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_codh.stderr)
+    );
+    let cdata: Value =
+        serde_json::from_str(&std::fs::read_to_string(&codh_batch_json).unwrap()).unwrap();
+    assert_eq!(cdata["engine"], "rust");
+    assert_eq!(cdata["multi_aspect"], true);
+    let cresults = cdata["results"].as_array().unwrap();
+    assert_eq!(cresults.len(), 2);
+    assert_eq!(cresults[0]["query_name"], "q_arch");
+    assert_eq!(cresults[1]["query_name"], "q_cross");
+    assert_eq!(cresults[0]["matches"][0]["char"], "富");
+    assert_eq!(cresults[1]["matches"][0]["char"], "德");
+    assert_eq!(cresults[0]["expected_rank"]["rank"], 1);
+    assert_eq!(cresults[1]["expected_rank"]["rank"], 1);
+    assert!(dir.path().join("codh_batch_q_arch.png").exists());
+    assert!(dir.path().join("codh_batch_q_cross.png").exists());
+
+    // 2. Multi-query match-parts + per_part_top[*].hits[*]["score"] consistency
+    let parts_batch_json = dir.path().join("parts_batch.json");
+    let parts_batch_sheet = dir.path().join("parts_batch.png");
+    let out_parts = Command::new(epigraphy_bin())
+        .args([
+            "match-parts",
+            "--query",
+            q_arch.to_str().unwrap(),
+            "--query",
+            q_cross.to_str().unwrap(),
+            "--zips",
+            zpath.to_str().unwrap(),
+            "--angles",
+            "0",
+            "--agg",
+            "robust",
+            "--drop-worst",
+            "1",
+            "--top",
+            "10",
+            "--json-out",
+            parts_batch_json.to_str().unwrap(),
+            "--sheet-out",
+            parts_batch_sheet.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_parts.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_parts.stderr)
+    );
+    let pdata: Value =
+        serde_json::from_str(&std::fs::read_to_string(&parts_batch_json).unwrap()).unwrap();
+    let presults = pdata["results"].as_array().unwrap();
+    assert_eq!(presults.len(), 2);
+    assert_eq!(presults[0]["matches"][0]["char"], "富");
+    assert_eq!(presults[1]["matches"][0]["char"], "德");
+    for qr in presults {
+        for grp in qr["per_part_top"].as_array().unwrap() {
+            for hit in grp["hits"].as_array().unwrap() {
+                assert_eq!(hit["score"], hit["part_score"]);
+            }
+        }
+    }
+    assert!(dir.path().join("parts_batch_q_arch.png").exists());
+    assert!(dir.path().join("parts_batch_q_cross.png").exists());
+
+    // 3. components --local-bg (default) vs --global-threshold on shadowed curved-vessel gradient
+    let w = 220u32;
+    let h = 180u32;
+    let mut curved = RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let t = (x as f32) / ((w - 1) as f32);
+            let r = (236.0 * (1.0 - t) + 88.0 * t).round() as u8;
+            let g = (232.0 * (1.0 - t) + 86.0 * t).round() as u8;
+            let b = (224.0 * (1.0 - t) + 82.0 * t).round() as u8;
+            curved.put_pixel(x, y, Rgb([r, g, b]));
+        }
+    }
+    for y in 40..135 {
+        for x in 42..62 {
+            curved.put_pixel(x, y, Rgb([28, 26, 24]));
+        }
+    }
+    for y in 48..132 {
+        for x in 152..168 {
+            curved.put_pixel(x, y, Rgb([14, 14, 14]));
+        }
+    }
+    let curved_path = dir.path().join("curved_vessel.png");
+    curved.save(&curved_path).unwrap();
+
+    let comp_local_json = dir.path().join("comp_local.json");
+    let comp_iso_png = dir.path().join("comp_local_iso.png");
+    let out_local = Command::new(epigraphy_bin())
+        .args([
+            "components",
+            "--image",
+            curved_path.to_str().unwrap(),
+            "--keep",
+            "2",
+            "--pad",
+            "20",
+            "--iso-out",
+            comp_iso_png.to_str().unwrap(),
+            "--json-out",
+            comp_local_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_local.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_local.stderr)
+    );
+    let clocal: Value =
+        serde_json::from_str(&std::fs::read_to_string(&comp_local_json).unwrap()).unwrap();
+    assert_eq!(clocal["local_bg"], true);
+    assert_eq!(clocal["component_count"], 2);
+    assert!(comp_iso_png.exists());
+
+    let comp_global_json = dir.path().join("comp_global.json");
+    let out_global = Command::new(epigraphy_bin())
+        .args([
+            "components",
+            "--image",
+            curved_path.to_str().unwrap(),
+            "--global-threshold",
+            "--json-out",
+            comp_global_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_global.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_global.stderr)
+    );
+    let cglobal: Value =
+        serde_json::from_str(&std::fs::read_to_string(&comp_global_json).unwrap()).unwrap();
+    assert_eq!(cglobal["local_bg"], false);
+    assert!(cglobal["components"][0]["area"].as_u64().unwrap() > 5000);
+}

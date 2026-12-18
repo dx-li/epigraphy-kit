@@ -2,7 +2,10 @@
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use epigraphy_core::codh::{render_codh_contact_sheet, scan_codh_zips, CodhScanConfig};
+use epigraphy_core::codh::{
+    render_codh_contact_sheet, render_codh_contact_sheets, scan_codh_zips, scan_codh_zips_batch,
+    CodhScanConfig,
+};
 use epigraphy_core::components::{
     parse_id_list, run_components_pipeline, ComponentConfig, CutLine,
 };
@@ -17,7 +20,8 @@ use epigraphy_core::ink_trace::{
 };
 use epigraphy_core::parts::{
     format_part_scores_compact, parse_part_boxes, parse_part_weights, render_parts_contact_sheet,
-    scan_codh_parts, PartAggMode, PartAspectMode, PartsScanConfig, DEFAULT_PARTS_SPEC,
+    render_parts_contact_sheets, scan_codh_parts, scan_codh_parts_batch, PartAggMode,
+    PartAspectMode, PartsScanConfig, DEFAULT_PARTS_SPEC,
 };
 use epigraphy_core::preprocess::{
     binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, ThinningMethod,
@@ -134,9 +138,9 @@ impl From<PartAspectArg> for PartAspectMode {
 enum Commands {
     /// Parallel rayon CODH Tensho ZIP scanner with 245-d Sobel HOG + thinned density matching.
     MatchCodh {
-        /// Path to the query glyph image.
-        #[arg(long)]
-        query: PathBuf,
+        /// One or more query glyph image paths (repeatable: `--query Q1 --query Q2` or `--query Q1 Q2`).
+        #[arg(long, num_args = 1.., required = true)]
+        query: Vec<PathBuf>,
         /// One or more CODH Tensho ZIP archives.
         #[arg(long, num_args = 1.., required = true)]
         zips: Vec<PathBuf>,
@@ -206,7 +210,7 @@ enum Commands {
         /// Optional path to write JSON match report.
         #[arg(long)]
         json_out: Option<PathBuf>,
-        /// Optional path to write visual contact-sheet PNG.
+        /// Optional path to write visual contact-sheet PNG (exact path for 1 query; `<stem>_<query_name>.<ext>` for 2+ queries).
         #[arg(long)]
         sheet_out: Option<PathBuf>,
         /// Number of columns in `--sheet-out` contact sheet (default: 6).
@@ -219,9 +223,9 @@ enum Commands {
 
     /// Multi-part / sub-component CODH Tensho ZIP matcher with sliding alignment and robust (N-1)-of-N aggregation.
     MatchParts {
-        /// Path to the query glyph image.
-        #[arg(long)]
-        query: PathBuf,
+        /// One or more query glyph image paths (repeatable: `--query Q1 --query Q2` or `--query Q1 Q2`).
+        #[arg(long, num_args = 1.., required = true)]
+        query: Vec<PathBuf>,
         /// One or more CODH Tensho ZIP archives.
         #[arg(long, num_args = 1.., required = true)]
         zips: Vec<PathBuf>,
@@ -303,7 +307,7 @@ enum Commands {
         /// Optional path to write JSON match report.
         #[arg(long)]
         json_out: Option<PathBuf>,
-        /// Optional path to write visual contact-sheet PNG.
+        /// Optional path to write visual contact-sheet PNG (exact path for 1 query; `<stem>_<query_name>.<ext>` for 2+ queries).
         #[arg(long)]
         sheet_out: Option<PathBuf>,
         /// Number of columns in `--sheet-out` contact sheet (default: 6).
@@ -562,9 +566,15 @@ enum Commands {
         /// Path to the input glyph image.
         #[arg(long)]
         image: PathBuf,
-        /// Optional dark-ink threshold in `0..=255` (`px < threshold` is ink; default: auto-Otsu).
+        /// Optional dark-ink threshold in `0..=255` (`px < threshold` is ink; overrides `--local-bg` and auto-Otsu).
         #[arg(long)]
         threshold: Option<u8>,
+        /// Use local Gaussian/box background subtraction (`background - gray`) before thresholding (default since v0.12.0; immune to curved-vessel shadow gradients).
+        #[arg(long, conflicts_with_all = ["global_threshold", "threshold"])]
+        local_bg: bool,
+        /// Disable local background subtraction and use legacy global Otsu thresholding.
+        #[arg(long)]
+        global_threshold: bool,
         /// Use vermilion-aware `min(R,G,B)` intensity instead of grayscale luma.
         #[arg(long)]
         color_ink: bool,
@@ -671,6 +681,21 @@ fn load_char_pool(chars: Option<&str>, chars_file: Option<&Path>) -> Result<Opti
     } else {
         Ok(Some(set))
     }
+}
+
+fn parse_expected_chars(expected: Option<&str>, num_queries: usize) -> Vec<Option<char>> {
+    let chars: Vec<char> = expected
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect();
+    if chars.is_empty() {
+        return vec![None; num_queries];
+    }
+    if chars.len() == 1 {
+        return vec![Some(chars[0]); num_queries];
+    }
+    (0..num_queries).map(|i| chars.get(i).copied()).collect()
 }
 
 fn write_json<T: Serialize>(path: &Path, payload: &T) -> Result<()> {
@@ -872,7 +897,6 @@ fn main() -> Result<()> {
             let effective_preserve_aspect = if multi_aspect { true } else { !stretch };
             let effective_dedup = !no_dedup;
             let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
-            let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
             let parsed_angles = parse_angles(&angles)?;
             let mut cfg = CodhScanConfig {
                 mode: mode.into(),
@@ -893,90 +917,194 @@ fn main() -> Result<()> {
             cfg.descriptor.preserve_aspect = effective_preserve_aspect;
             cfg.descriptor.chamfer_weight = chamfer_weight;
 
-            let report = scan_codh_zips(&query, &zips, pool.as_ref(), expected_ch, &cfg)?;
-            let aspect_label = if report.multi_aspect {
-                "multi"
-            } else if report.preserve_aspect {
-                "letterbox"
+            if query.len() == 1 {
+                let single_query = &query[0];
+                let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
+                let report =
+                    scan_codh_zips(single_query, &zips, pool.as_ref(), expected_ch, &cfg)?;
+                let aspect_label = if report.multi_aspect {
+                    "multi"
+                } else if report.preserve_aspect {
+                    "letterbox"
+                } else {
+                    "stretch"
+                };
+                println!(
+                    "Scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, chamfer={:.2}, zscore={}, w={:.2}/{:.2}]",
+                    report.scanned_entries,
+                    report.valid_glyphs,
+                    report.filtered_out,
+                    report.duplicates_collapsed,
+                    report.elapsed_ms,
+                    report.glyphs_per_sec,
+                    report.mode,
+                    report.mirror,
+                    aspect_label,
+                    report.chamfer_weight,
+                    report.zscore_books,
+                    report.top_weight,
+                    report.bot_weight
+                );
+                for (rank, h) in report.matches.iter().take(12).enumerate() {
+                    let mir_tag = if h.mirrored { " [M]" } else { "" };
+                    let ang_tag = format_angle_tag(h.angle);
+                    let z_tag = h
+                        .z_score
+                        .map(|z| format!(" z={:+.2}", z))
+                        .unwrap_or_default();
+                    let alias_tag = if h.aliases.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" aliases=[{}]", h.aliases.join(","))
+                    };
+                    println!(
+                        "  #{:2} {} ({}) [{}] score={:.4}{}{}{} (full={:.3} top={:.3} bot={:.3}){}",
+                        rank + 1,
+                        h.char,
+                        h.codepoint,
+                        h.book_name,
+                        h.score,
+                        z_tag,
+                        mir_tag,
+                        ang_tag,
+                        h.full_score,
+                        h.top_score,
+                        h.bot_score,
+                        alias_tag
+                    );
+                }
+                if let Some(exp) = &report.expected_rank {
+                    let mir_tag = if exp.mirrored { " [M]" } else { "" };
+                    let ang_tag = format_angle_tag(exp.angle);
+                    let z_tag = exp
+                        .z_score
+                        .map(|z| format!(" z={:+.2}", z))
+                        .unwrap_or_default();
+                    println!(
+                        "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4}{}{}{} [{}]",
+                        exp.char,
+                        exp.codepoint,
+                        exp.distinct_char_rank,
+                        exp.raw_rank,
+                        exp.score,
+                        z_tag,
+                        mir_tag,
+                        ang_tag,
+                        exp.book_name
+                    );
+                }
+                if let Some(jp) = &json_out {
+                    write_json(jp, &report)?;
+                    println!("Saved JSON report -> {}", jp.display());
+                }
+                if let Some(sp) = &sheet_out {
+                    let slice = if sheet_limit > 0 {
+                        &report.matches[..report.matches.len().min(sheet_limit)]
+                    } else {
+                        &report.matches[..]
+                    };
+                    render_codh_contact_sheet(single_query, slice, sp, sheet_cols)?;
+                    println!("Saved contact sheet -> {}", sp.display());
+                }
             } else {
-                "stretch"
-            };
-            println!(
-                "Scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, chamfer={:.2}, zscore={}, w={:.2}/{:.2}]",
-                report.scanned_entries,
-                report.valid_glyphs,
-                report.filtered_out,
-                report.duplicates_collapsed,
-                report.elapsed_ms,
-                report.glyphs_per_sec,
-                report.mode,
-                report.mirror,
-                aspect_label,
-                report.chamfer_weight,
-                report.zscore_books,
-                report.top_weight,
-                report.bot_weight
-            );
-            for (rank, h) in report.matches.iter().take(12).enumerate() {
-                let mir_tag = if h.mirrored { " [M]" } else { "" };
-                let ang_tag = format_angle_tag(h.angle);
-                let z_tag = h
-                    .z_score
-                    .map(|z| format!(" z={:+.2}", z))
-                    .unwrap_or_default();
-                let alias_tag = if h.aliases.is_empty() {
-                    String::new()
+                let expected_chars = parse_expected_chars(expected.as_deref(), query.len());
+                let report = scan_codh_zips_batch(
+                    &query,
+                    &zips,
+                    pool.as_ref(),
+                    &expected_chars,
+                    &cfg,
+                )?;
+                let aspect_label = if report.multi_aspect {
+                    "multi"
+                } else if report.preserve_aspect {
+                    "letterbox"
                 } else {
-                    format!(" aliases=[{}]", h.aliases.join(","))
+                    "stretch"
                 };
                 println!(
-                    "  #{:2} {} ({}) [{}] score={:.4}{}{}{} (full={:.3} top={:.3} bot={:.3}){}",
-                    rank + 1,
-                    h.char,
-                    h.codepoint,
-                    h.book_name,
-                    h.score,
-                    z_tag,
-                    mir_tag,
-                    ang_tag,
-                    h.full_score,
-                    h.top_score,
-                    h.bot_score,
-                    alias_tag
+                    "Batch-scanned {} CODH entries across {} queries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, chamfer={:.2}, zscore={}, w={:.2}/{:.2}]",
+                    report.scanned_entries,
+                    report.results.len(),
+                    report.valid_glyphs,
+                    report.filtered_out,
+                    report.elapsed_ms,
+                    report.glyphs_per_sec,
+                    report.mode,
+                    report.mirror,
+                    aspect_label,
+                    report.chamfer_weight,
+                    report.zscore_books,
+                    report.top_weight,
+                    report.bot_weight
                 );
-            }
-            if let Some(exp) = &report.expected_rank {
-                let mir_tag = if exp.mirrored { " [M]" } else { "" };
-                let ang_tag = format_angle_tag(exp.angle);
-                let z_tag = exp
-                    .z_score
-                    .map(|z| format!(" z={:+.2}", z))
-                    .unwrap_or_default();
-                println!(
-                    "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4}{}{}{} [{}]",
-                    exp.char,
-                    exp.codepoint,
-                    exp.distinct_char_rank,
-                    exp.raw_rank,
-                    exp.score,
-                    z_tag,
-                    mir_tag,
-                    ang_tag,
-                    exp.book_name
-                );
-            }
-            if let Some(jp) = &json_out {
-                write_json(jp, &report)?;
-                println!("Saved JSON report -> {}", jp.display());
-            }
-            if let Some(sp) = &sheet_out {
-                let slice = if sheet_limit > 0 {
-                    &report.matches[..report.matches.len().min(sheet_limit)]
-                } else {
-                    &report.matches[..]
-                };
-                render_codh_contact_sheet(&query, slice, sp, sheet_cols)?;
-                println!("Saved contact sheet -> {}", sp.display());
+                for qr in &report.results {
+                    println!(
+                        "=== {} (top {}, {} deduped) ===",
+                        qr.query_name,
+                        qr.matches.len().min(10),
+                        qr.duplicates_collapsed
+                    );
+                    for (rank, h) in qr.matches.iter().take(10).enumerate() {
+                        let mir_tag = if h.mirrored { " [M]" } else { "" };
+                        let ang_tag = format_angle_tag(h.angle);
+                        let z_tag = h
+                            .z_score
+                            .map(|z| format!(" z={:+.2}", z))
+                            .unwrap_or_default();
+                        let alias_tag = if h.aliases.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" aliases=[{}]", h.aliases.join(","))
+                        };
+                        println!(
+                            "  #{:2} {} ({}) [{}] score={:.4}{}{}{} (full={:.3} top={:.3} bot={:.3}){}",
+                            rank + 1,
+                            h.char,
+                            h.codepoint,
+                            h.book_name,
+                            h.score,
+                            z_tag,
+                            mir_tag,
+                            ang_tag,
+                            h.full_score,
+                            h.top_score,
+                            h.bot_score,
+                            alias_tag
+                        );
+                    }
+                    if let Some(exp) = &qr.expected_rank {
+                        let mir_tag = if exp.mirrored { " [M]" } else { "" };
+                        let ang_tag = format_angle_tag(exp.angle);
+                        let z_tag = exp
+                            .z_score
+                            .map(|z| format!(" z={:+.2}", z))
+                            .unwrap_or_default();
+                        println!(
+                            "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4}{}{}{} [{}]",
+                            exp.char,
+                            exp.codepoint,
+                            exp.distinct_char_rank,
+                            exp.raw_rank,
+                            exp.score,
+                            z_tag,
+                            mir_tag,
+                            ang_tag,
+                            exp.book_name
+                        );
+                    }
+                }
+                if let Some(jp) = &json_out {
+                    write_json(jp, &report)?;
+                    println!("Saved batch JSON report -> {}", jp.display());
+                }
+                if let Some(sp) = &sheet_out {
+                    let written =
+                        render_codh_contact_sheets(&report, sp, sheet_cols, sheet_limit)?;
+                    for wp in written {
+                        println!("Saved contact sheet -> {}", wp.display());
+                    }
+                }
             }
         }
 
@@ -1024,7 +1152,6 @@ fn main() -> Result<()> {
             let effective_preserve_aspect = effective_part_aspect != PartAspectMode::Stretch;
             let effective_dedup = !no_dedup;
             let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
-            let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
             let parsed_parts = parse_part_boxes(&parts)?;
             let parsed_weights = match part_weights.as_deref() {
                 Some(spec) => parse_part_weights(spec, parsed_parts.len())?,
@@ -1055,94 +1182,205 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
 
-            let report = scan_codh_parts(&query, &zips, pool.as_ref(), expected_ch, &cfg)?;
-            println!(
-                "Part-scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, aspect={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
-                report.scanned_entries,
-                report.valid_glyphs,
-                report.filtered_out,
-                report.duplicates_collapsed,
-                report.elapsed_ms,
-                report.glyphs_per_sec,
-                report.parts.len(),
-                report.agg,
-                report.part_aspect,
-                report.drop_worst,
-                report.slide_tol,
-                report.chamfer_weight,
-                report.whole_weight,
-                report.zscore_books
-            );
-            for (rank, h) in report.matches.iter().take(15).enumerate() {
-                let mir_tag = if h.mirrored { " [M]" } else { "" };
-                let z_tag = h
-                    .z_score
-                    .map(|z| format!(" z={:+.2}", z))
-                    .unwrap_or_default();
-                let parts_str = format_part_scores_compact(&h.part_scores);
-                let alias_tag = if h.aliases.is_empty() {
-                    String::new()
-                } else {
-                    format!(" aliases=[{}]", h.aliases.join(","))
-                };
+            if query.len() == 1 {
+                let single_query = &query[0];
+                let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
+                let report =
+                    scan_codh_parts(single_query, &zips, pool.as_ref(), expected_ch, &cfg)?;
                 println!(
-                    "  #{:2} {} ({}) [{}] score={:.4}{}{} ({}; mean={:.3} rob={:.3} min={:.3} whole={:.3}){}",
-                    rank + 1,
-                    h.char,
-                    h.codepoint,
-                    h.book_name,
-                    h.score,
-                    z_tag,
-                    mir_tag,
-                    parts_str,
-                    h.mean_score,
-                    h.robust_score,
-                    h.min_score,
-                    h.whole_score,
-                    alias_tag
+                    "Part-scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, aspect={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
+                    report.scanned_entries,
+                    report.valid_glyphs,
+                    report.filtered_out,
+                    report.duplicates_collapsed,
+                    report.elapsed_ms,
+                    report.glyphs_per_sec,
+                    report.parts.len(),
+                    report.agg,
+                    report.part_aspect,
+                    report.drop_worst,
+                    report.slide_tol,
+                    report.chamfer_weight,
+                    report.whole_weight,
+                    report.zscore_books
                 );
-            }
-            if let Some(exp) = &report.expected_rank {
-                let z_tag = exp
-                    .z_score
-                    .map(|z| format!(" z={:+.2}", z))
-                    .unwrap_or_default();
-                let parts_str = format_part_scores_compact(&exp.part_scores);
-                println!(
-                    "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4}{} ({}) [{}]",
-                    exp.char,
-                    exp.codepoint,
-                    exp.distinct_char_rank,
-                    exp.raw_rank,
-                    exp.score,
-                    z_tag,
-                    parts_str,
-                    exp.book_name
-                );
-            }
-            for grp in &report.per_part_top {
-                let preview: Vec<String> = grp
-                    .hits
-                    .iter()
-                    .take(8)
-                    .map(|h| format!("{}({:.2})", h.char, h.part_score))
-                    .collect();
-                println!("  Top {}: {}", grp.part_label, preview.join(" "));
-            }
-            if let Some(jp) = &json_out {
-                write_json(jp, &report)?;
-                println!("Saved JSON report -> {}", jp.display());
-            }
-            if let Some(sp) = &sheet_out {
-                render_parts_contact_sheet(
+                for (rank, h) in report.matches.iter().take(15).enumerate() {
+                    let mir_tag = if h.mirrored { " [M]" } else { "" };
+                    let z_tag = h
+                        .z_score
+                        .map(|z| format!(" z={:+.2}", z))
+                        .unwrap_or_default();
+                    let parts_str = format_part_scores_compact(&h.part_scores);
+                    let alias_tag = if h.aliases.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" aliases=[{}]", h.aliases.join(","))
+                    };
+                    println!(
+                        "  #{:2} {} ({}) [{}] score={:.4}{}{} ({}; mean={:.3} rob={:.3} min={:.3} whole={:.3}){}",
+                        rank + 1,
+                        h.char,
+                        h.codepoint,
+                        h.book_name,
+                        h.score,
+                        z_tag,
+                        mir_tag,
+                        parts_str,
+                        h.mean_score,
+                        h.robust_score,
+                        h.min_score,
+                        h.whole_score,
+                        alias_tag
+                    );
+                }
+                if let Some(exp) = &report.expected_rank {
+                    let z_tag = exp
+                        .z_score
+                        .map(|z| format!(" z={:+.2}", z))
+                        .unwrap_or_default();
+                    let parts_str = format_part_scores_compact(&exp.part_scores);
+                    println!(
+                        "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4}{} ({}) [{}]",
+                        exp.char,
+                        exp.codepoint,
+                        exp.distinct_char_rank,
+                        exp.raw_rank,
+                        exp.score,
+                        z_tag,
+                        parts_str,
+                        exp.book_name
+                    );
+                }
+                for grp in &report.per_part_top {
+                    let preview: Vec<String> = grp
+                        .hits
+                        .iter()
+                        .take(8)
+                        .map(|h| format!("{}({:.2})", h.char, h.part_score))
+                        .collect();
+                    println!("  Top {}: {}", grp.part_label, preview.join(" "));
+                }
+                if let Some(jp) = &json_out {
+                    write_json(jp, &report)?;
+                    println!("Saved JSON report -> {}", jp.display());
+                }
+                if let Some(sp) = &sheet_out {
+                    render_parts_contact_sheet(
+                        single_query,
+                        &report,
+                        sp,
+                        sheet_cols,
+                        sheet_limit,
+                        color_query,
+                    )?;
+                    println!("Saved parts contact sheet -> {}", sp.display());
+                }
+            } else {
+                let expected_chars = parse_expected_chars(expected.as_deref(), query.len());
+                let report = scan_codh_parts_batch(
                     &query,
-                    &report,
-                    sp,
-                    sheet_cols,
-                    sheet_limit,
-                    color_query,
+                    &zips,
+                    pool.as_ref(),
+                    &expected_chars,
+                    &cfg,
                 )?;
-                println!("Saved parts contact sheet -> {}", sp.display());
+                println!(
+                    "Batch part-scanned {} CODH entries across {} queries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, aspect={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
+                    report.scanned_entries,
+                    report.results.len(),
+                    report.valid_glyphs,
+                    report.filtered_out,
+                    report.elapsed_ms,
+                    report.glyphs_per_sec,
+                    report.parts.len(),
+                    report.agg,
+                    report.part_aspect,
+                    report.drop_worst,
+                    report.slide_tol,
+                    report.chamfer_weight,
+                    report.whole_weight,
+                    report.zscore_books
+                );
+                for qr in &report.results {
+                    println!(
+                        "=== {} (top {}, {} deduped) ===",
+                        qr.query_name,
+                        qr.matches.len().min(10),
+                        qr.duplicates_collapsed
+                    );
+                    for (rank, h) in qr.matches.iter().take(10).enumerate() {
+                        let mir_tag = if h.mirrored { " [M]" } else { "" };
+                        let z_tag = h
+                            .z_score
+                            .map(|z| format!(" z={:+.2}", z))
+                            .unwrap_or_default();
+                        let parts_str = format_part_scores_compact(&h.part_scores);
+                        let alias_tag = if h.aliases.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" aliases=[{}]", h.aliases.join(","))
+                        };
+                        println!(
+                            "  #{:2} {} ({}) [{}] score={:.4}{}{} ({}; mean={:.3} rob={:.3} min={:.3} whole={:.3}){}",
+                            rank + 1,
+                            h.char,
+                            h.codepoint,
+                            h.book_name,
+                            h.score,
+                            z_tag,
+                            mir_tag,
+                            parts_str,
+                            h.mean_score,
+                            h.robust_score,
+                            h.min_score,
+                            h.whole_score,
+                            alias_tag
+                        );
+                    }
+                    if let Some(exp) = &qr.expected_rank {
+                        let z_tag = exp
+                            .z_score
+                            .map(|z| format!(" z={:+.2}", z))
+                            .unwrap_or_default();
+                        let parts_str = format_part_scores_compact(&exp.part_scores);
+                        println!(
+                            "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4}{} ({}) [{}]",
+                            exp.char,
+                            exp.codepoint,
+                            exp.distinct_char_rank,
+                            exp.raw_rank,
+                            exp.score,
+                            z_tag,
+                            parts_str,
+                            exp.book_name
+                        );
+                    }
+                    for grp in &qr.per_part_top {
+                        let preview: Vec<String> = grp
+                            .hits
+                            .iter()
+                            .take(6)
+                            .map(|h| format!("{}({:.2})", h.char, h.part_score))
+                            .collect();
+                        println!("  Top {}: {}", grp.part_label, preview.join(" "));
+                    }
+                }
+                if let Some(jp) = &json_out {
+                    write_json(jp, &report)?;
+                    println!("Saved batch parts JSON report -> {}", jp.display());
+                }
+                if let Some(sp) = &sheet_out {
+                    let written = render_parts_contact_sheets(
+                        &report,
+                        sp,
+                        sheet_cols,
+                        sheet_limit,
+                        color_query,
+                    )?;
+                    for wp in written {
+                        println!("Saved parts contact sheet -> {}", wp.display());
+                    }
+                }
             }
         }
 
@@ -1543,6 +1781,8 @@ fn main() -> Result<()> {
         Commands::Components {
             image,
             threshold,
+            local_bg,
+            global_threshold,
             color_ink,
             min_area,
             cut_lines,
@@ -1554,6 +1794,8 @@ fn main() -> Result<()> {
             pad,
             iso_out,
         } => {
+            let _ = local_bg;
+            let effective_local_bg = !global_threshold && threshold.is_none();
             let parsed_cuts: Vec<CutLine> = cut_lines
                 .iter()
                 .map(|s| CutLine::parse(s))
@@ -1568,6 +1810,7 @@ fn main() -> Result<()> {
             };
             let cfg = ComponentConfig {
                 threshold,
+                local_bg: effective_local_bg,
                 color_ink,
                 min_area,
                 cut_lines: parsed_cuts,
@@ -1584,13 +1827,20 @@ fn main() -> Result<()> {
                 iso_out.as_deref(),
             )?;
 
+            let thr_mode = if report.local_bg {
+                "local-bg"
+            } else if report.threshold_auto {
+                "auto-otsu"
+            } else {
+                "manual"
+            };
             println!(
                 "Image {} ({}x{}): threshold={} ({}), bg_rgb={:?}, {} component(s) (min_area={})",
                 report.image,
                 report.width,
                 report.height,
                 report.threshold,
-                if report.threshold_auto { "auto-otsu" } else { "manual" },
+                thr_mode,
                 report.background_rgb,
                 report.component_count,
                 report.min_area,

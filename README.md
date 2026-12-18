@@ -326,9 +326,9 @@ epigraphy-rs segment-scan \
   --json-out segment_vgap.json \
   --sheet-out segment_vgap.png
 
-# Standalone Rust binary examples for CODH (--multi-aspect rescues narrow woodblock cuts),
-# ink tracing, and offline benchmark:
-epigraphy-rs match-codh --query crops/glyph_1.png --zips ./codh/TE*.zip --mode balanced --multi-aspect --zscore-books --mirror --angles -8,0,8 --chamfer-weight 0.35 --top 50 --json-out codh.json --sheet-out codh.png
+# Standalone Rust binary examples for CODH (v0.12.0+: repeatable --query decodes each ZIP entry once
+# for 6x-12x batch speedup; --multi-aspect rescues narrow woodblock cuts), ink tracing, and benchmark:
+epigraphy-rs match-codh --query crops/glyph_1.png --query crops/glyph_2.png --zips ./codh/TE*.zip --mode balanced --multi-aspect --zscore-books --angles -8,0,8 --chamfer-weight 0.35 --top 50 --json-out codh_batch.json --sheet-out codh_batch.png
 epigraphy-rs trace-ink --image crops/glyph_1.png --loop-roi 24,18,36,30 --continuity 20,22,48,22 --stem-roi 16,8,64,76 --json-out trace.json --contour-out contours.png
 epigraphy-rs bench --n 5000
 ```
@@ -337,7 +337,8 @@ epigraphy-rs bench --n 5000
 
 Multi-part archaic Chinese glyphs often have detached radicals (e.g., upper roof + middle arch + lower base) that connected-component labeling splits unless dilated—yet aggressive dilation merges glyphs into adjacent two-line *kaishu* glosses. `window-scan` bypasses connected-component fragility completely using a **2D integral image (summed-area table)** for O(1) ink-fill & outer-border rejection, multi-scale sliding windows scored against all queries in a single pass via 245-d Sobel HOG + thinned density, and per-page IoU NMS (~24–60 pages/sec on Apple Silicon).
 
-In **v0.6.0–v0.11.0**, `match-codh`, `segment-scan`, and `window-scan` support:
+In **v0.6.0–v0.12.0**, `match-codh`, `segment-scan`, and `window-scan` support:
+- **Single-pass multi-query batching (`--query Q1 --query Q2 ...`)** *(v0.12.0+ on `match-codh` & `match-parts`, matching `segment-scan` & `window-scan`)*: decodes and describes every CODH ZIP entry **once** and scores all queries simultaneously in parallel (delivering 6×–12× wall-time speedup on multi-character inscriptions). Passing a single `--query` preserves the exact single-query JSON schema and `--sheet-out` path; passing 2+ `--query` flags emits a batch JSON report (`results: [{query, query_name, matches, ...}, ...]`) and per-query contact sheets (`<stem>_<query_stem>.png`).
 - **Aspect-preserving letterbox normalization (default since v0.8.0; `--preserve-aspect` / `--stretch`) & `--multi-aspect` *(v0.11.0+, `match-codh` & `segment-scan`)***: uniform letterbox normalization on a `64×64` canvas (`pad = 4`, `resize_threshold = 135/255`) with dust-speck connected-component filtering (`remove_dust_specks`) so thick strokes do not collapse narrow counters prior to skeletonization. Pass `--multi-aspect` to evaluate **both** letterbox and stretched normalization per candidate via `max(letterbox, 0.96 * stretch)`—slightly preferring natural aspect ratios while rescuing tall-narrow woodblock entries matched against wider hand-painted queries. Pass `--stretch` for legacy square stretching.
 - **Column-safe vertical radical merging (`--merge-vgap <PX>`, default `0`)** *(v0.11.0+, `segment-scan`)*: keeps all original tight connected components at `--dilate-radius 2` while also emitting deduplicated 2-stack (`A + B`) and transitive 3-stack (`A + B + C`) union boxes whenever vertically aligned radicals are separated by a `0..merge_vgap` white gap (e.g. `--merge-vgap 10`) without crossing any horizontal or vertical column divider line.
 - **`--angles <LIST>`** *(v0.7.0+, default `"0"`, e.g. `--angles -8,0,8`)*: multi-angle rotation invariance precomputing rotated (and mirrored when combined with `--mirror`) query variants once before scanning, reporting `"angle": <f32>` in JSON and `[+8°]`/`[-8°]` tags in stdout and contact sheets.
@@ -395,21 +396,23 @@ epigraphy-rs window-scan \
   --sheet-out window_hits.png
 ```
 
-### 14. Multi-part / sub-component CODH segment matching (`match-parts`, v0.9.0+; `--part-aspect multi` in v0.11.0+)
+### 14. Multi-part / sub-component CODH segment matching (`match-parts`, v0.9.0+; `--part-aspect multi` in v0.11.0+; multi-query batching in v0.12.0+)
 
-Whole-glyph similarity drops sharply when a scribe or painter heavily stylizes **one** register of a compound archaic character (e.g., simplifying a top crown or altering a middle radical) OR warps top-vs-bottom widths non-uniformly (e.g., a narrower top crown and wider flared base than a woodblock dictionary cut). `epigraphy-rs match-parts` (and Python `epigraphy_kit.match_parts_codh`) decomposes a query glyph into 2–6 configurable fractional sub-parts (`--parts "0.0:0.38,0.26:0.64,0.54:1.0"` by default, accepting `y0:y1` or `x0:y0:x1:y1`), independently tight-crops each band's ink to its own bounding box, normalizes per-part aspect via **`--part-aspect multi`** *(default since v0.11.0: `max(letterbox, 0.97 * stretch)` per part; also supports `letterbox` and `stretch`)*, evaluates sliding vertical alignment offsets (`--slide-tol 0.08`) per part using blended `245-d` Sobel HOG + 4-orientation Chamfer (`--chamfer-weight 0.45`, `--angles -8,0,8`), and aggregates scores via:
+Whole-glyph similarity drops sharply when a scribe or painter heavily stylizes **one** register of a compound archaic character (e.g., simplifying a top crown or altering a middle radical) OR warps top-vs-bottom widths non-uniformly (e.g., a narrower top crown and wider flared base than a woodblock dictionary cut). `epigraphy-rs match-parts` (and Python `epigraphy_kit.match_parts_codh`) decomposes one or more query glyphs (`--query Q1 --query Q2 ...`) into 2–6 configurable fractional sub-parts (`--parts "0.0:0.38,0.26:0.64,0.54:1.0"` by default, accepting `y0:y1` or `x0:y0:x1:y1`), independently tight-crops each band's ink to its own bounding box, normalizes per-part aspect via **`--part-aspect multi`** *(default since v0.11.0: `max(letterbox, 0.97 * stretch)` per part; also supports `letterbox` and `stretch`)*, evaluates sliding vertical alignment offsets (`--slide-tol 0.08`) per part using blended `245-d` Sobel HOG + 4-orientation Chamfer (`--chamfer-weight 0.45`, `--angles -8,0,8`), and aggregates scores via:
 
 - **`--agg mean`** (default): weighted arithmetic mean across all parts (optionally blended with whole-glyph score via `--whole-weight`).
 - **`--agg robust`** *(alias `top-k`, `--drop-worst 1`)*: drops the lowest-scoring part(s) and ranks by the best `N - 1` parts—recovering compound characters with one stylized or damaged register.
 - **`--agg min`**: strict bottleneck score (`min_p part_score[p]`) requiring every sub-component to match simultaneously.
 
-JSON output includes both overall `matches` (with `part_scores`, `part_shifts`, `mean_score`, `robust_score`, `min_score`, `whole_score`, `z_score`, `aliases`) and independent **`per_part_top`** top-15 donor lists per part for compositional/hybrid component discovery, plus `--dedup-identical` (default `true`; `--no-dedup` to disable), `--zscore-books`, variant-alias-aware `--expected` rank reporting, and native contact sheets (`--sheet-out`) showing colored part dividers on the query and compact `P1:.72 P2:.65 P3:.78` per-part readouts on every card:
+JSON output includes both overall `matches` (with `part_scores`, `part_shifts`, `mean_score`, `robust_score`, `min_score`, `whole_score`, `z_score`, `aliases`) and independent **`per_part_top`** top-15 donor lists per part (emitting both `"score"` and `"part_score"` uniformly across subcommands) for compositional/hybrid component discovery, plus `--dedup-identical` (default `true`; `--no-dedup` to disable), `--zscore-books`, variant-alias-aware `--expected` rank reporting, and native contact sheets (`--sheet-out`) showing colored part dividers on the query and compact `P1:.72 P2:.65 P3:.78` per-part readouts on every card:
 
 ```bash
 # Robust (best 2-of-3) multi-part CODH scan handling top-vs-bottom proportion warp
 # with per-part multi-aspect normalization, per-book z-scores, and visual contact sheet
+# (pass repeatable --query flags to batch multiple glyphs in a single ZIP pass!)
 epigraphy-rs match-parts \
   --query crops/glyph_1.png \
+  --query crops/glyph_2.png \
   --zips ./codh/TE*.zip \
   --parts "0.0:0.38,0.26:0.64,0.54:1.0" \
   --part-aspect multi \
@@ -424,18 +427,40 @@ epigraphy-rs match-parts \
   --sheet-out parts_robust.png
 ```
 
-### Recommended Epigraphic Matching Workflow (v0.11.0+)
+### Recommended Epigraphic Identification Workflow
 
-When identifying hand-painted, ceramic, bronze, or stylized archaic glyphs against woodblock seal dictionaries:
+When deciphering multi-character archaic inscriptions on ceramic, bronze, stone, woodblock, or seal artifacts against historical paleographic corpora, follow this 5-stage workflow:
 
-1. **Whole-glyph CODH sweep (`match-codh --multi-aspect --zscore-books`)** — Run first to retrieve direct matches even when narrow woodblock dictionary cuts differ in overall aspect ratio from wider brush-copied glyphs (`--angles -8,0,8 --chamfer-weight 0.35 --mirror`).
-2. **Warp-tolerant sub-component sweep (`match-parts --part-aspect multi --zscore-books`)** — When top-vs-bottom proportions differ non-uniformly or one radical is altered, use `--agg mean` (all registers warped) or `--agg robust --drop-worst 1` (one register corrupted/stylized), and inspect `per_part_top` for radical donors.
-3. **Surgical radical isolation (`components`)** — For nested or interlocking compounds where Y-band slicing cuts strokes in half, inspect with `epigraphy-rs components --map-out`, isolate the inner/outer radical with `--keep` / `--erase` (plus optional `--cut-line`), and re-query the isolated radical.
-4. **Multi-column woodblock page scanning (`segment-scan --merge-vgap 10 --multi-aspect`)** — When scanning unsegmented dictionary page scans with stacked radicals split by 5–10 px horizontal white gaps and separated by column lines, keep `--dilate-radius 2` and add `--merge-vgap 10 --multi-aspect` to recover complete stacked glyphs without bleeding across column dividers.
+1. **Stage 1 — Batch Global Sweep (`segment-scan` & `match-codh`):**
+   - On unsegmented woodblock dictionary corpora, run a single-pass multi-query `segment-scan --merge-vgap 10 --multi-aspect` with size and fill filters (`--min-width 24 --min-height 28 --max-fill 0.35`) to reject small printed *kaishu* commentary and solid headword circles while merging vertically stacked radicals cleanly within columns.
+   - On ROIS-DS CODH *Tensho* ZIP archives, run a single-pass multi-query `match-codh --query g1.png --query g2.png ... --multi-aspect --zscore-books` so every ZIP entry is decoded once across all inscription glyphs. **Avoid `--mirror` on the first pass** unless mirror-reversal (`反書`) is suspected, as enabling `--mirror` doubles the number of false-positive slots.
+2. **Stage 2 — Proportion-Warp Rescue (`match-parts`):**
+   - For glyphs with stylistic flourishes, damaged registers, or non-uniform top-vs-bottom proportion distortion, run:
+     ```bash
+     epigraphy-rs match-parts --zips ./codh/TE*.zip --query glyph.png \
+       --part-aspect multi --agg robust --drop-worst 1 --zscore-books \
+       --json-out parts.json --sheet-out parts.png
+     ```
+   - Inspect both overall `matches` and per-register `per_part_top` donor lists to pinpoint matching upper, middle, or lower components even when another register is altered.
+3. **Stage 3 — Topological Radical Isolation (`components`):**
+   - For nested, interlocking, or pooled-ink glyphs where horizontal Y-band slicing cuts strokes in half, run `epigraphy-rs components` (local background subtraction `--local-bg` is enabled by default so curved-vessel shadow gradients never merge into foreground ink) to map connected components (`--map-out`).
+   - Sever accidental brush bridges with `--cut-line`, isolate each radical cleanly with `--keep` / `--erase` (preserving original grayscale/RGB ink pixels while filling erased regions with the smooth local background), and search isolated radicals independently.
+4. **Stage 4 — Deep Multi-Variant Candidate Verification (DO NOT SKIP!):**
+   - **Never accept or reject a candidate character from a single `--max-per-char 1` thumbnail!** Historical seal and archaic dictionaries preserve dozens of structurally divergent allographs per headword.
+   - For every shortlisted character (whether from Stage 1 top hits, Stage 2 `match-parts`, Stage 3 isolated-radical combinations, or phonetic/tonal patterns), **always** generate a dedicated multi-variant visual gallery:
+     ```bash
+     epigraphy-rs match-codh --zips ./codh/TE*.zip --query glyph.png \
+       --chars "<SHORTLIST>" --max-per-char 24 --no-dedup --multi-aspect \
+       --sheet-out verify_variants.png
+     ```
+     so **all** historical forms (`古文`, `古老子`, `金文`, `籀文`, `小篆`) are inspected visually side-by-side against the query glyph.
+5. **Stage 5 — Bronze-Catalogue & Cross-Column Context:**
+   - For short bronze-style dedicatory inscriptions (e.g., `某某作寶鼎` / `某某作寶彝` formulae), cross-check classical bronze catalogues (*Xue Shanggong*, *Yin Zhou Jinwen Jicheng*, *Jinwen Bian*) to verify donor names, vessel types, and attested graphic variants.
+   - For paired vertical columns or poetic/couplet inscriptions, cross-check tonal polarity (`平`/`仄`), shared radical or semantic themes across positions, and recurring source dictionary editions across multiple characters of the same inscription.
 
-### 15. Topological ink-component inspection & Voronoi isolation (`components`, v0.10.0+)
+### 15. Topological ink-component inspection & Voronoi isolation (`components`, v0.10.0+; `--local-bg` default in v0.12.0+)
 
-When archaic seal or bronze characters contain **nested or interlocking radicals** (e.g., an inner radical tucked inside an outer arch or surround), simple horizontal Y-band slicing chops connected strokes in half. `epigraphy-rs components` (and Python `epigraphy_kit.extract_components` / `epigraphy_kit.isolate_components`) extracts 8-connected ink components (auto-Otsu or `--threshold`, optional vermilion `--color-ink`, optional repeatable `--cut-line` bridge cuts such as `h:475:0:760` or `v:600:0:400`), renders a color-coded component map PNG with `C1`, `C2`, ... badges (`--map-out`), and performs **Voronoi halo-preserving surgical isolation** (`--keep` or `--erase`) using exact linear-time 2D Euclidean distance transforms—replacing only pixels closer to erased components within `--halo-radius` with the border-median background RGB while leaving 100% of the kept component's natural grayscale/color ink and soft stroke edges untouched:
+When archaic seal or bronze characters contain **nested or interlocking radicals** (e.g., an inner radical tucked inside an outer arch or surround), simple horizontal Y-band slicing chops connected strokes in half. `epigraphy-rs components` (and Python `epigraphy_kit.extract_components` / `epigraphy_kit.isolate_components`) uses **two-pass local Gaussian/box background subtraction (`--local-bg`, enabled by default since v0.12.0)** so illumination and shadow gradients on curved ceramic or metal vessels never merge into foreground ink components (pass `--global-threshold` for legacy global auto-Otsu or `--threshold <0-255>` for a manual cutoff). It supports optional vermilion `--color-ink`, repeatable `--cut-line` bridge cuts (`h:475:0:760` or `v:600:0:400`), color-coded component maps with `C1`, `C2`, ... badges (`--map-out`), and **Voronoi halo-preserving surgical isolation** (`--keep` or `--erase`) using exact linear-time 2D Euclidean distance transforms—replacing only pixels closer to erased components within `--halo-radius` with the smooth local RGB background surface (or border-median RGB in global mode) while leaving 100% of the kept component's natural grayscale/color ink and soft stroke edges untouched:
 
 ```bash
 # 1. Inspect connected components, render C1/C2/... color map + JSON metadata
@@ -577,10 +602,10 @@ src/epigraphy_kit/
 All tests run 100% offline using purely synthetic generated artifact images, synthetic vermilion red & black seal glyphs inside in-memory ZIP archives, synthetic multi-glyph woodblock pages, synthetic `ids.txt` decompositions, mock HTTP openers, and a dynamically constructed minimal TrueType font via `fontTools`:
 
 ```bash
-# Python test suite (61 tests, 100% offline)
+# Python test suite (63 tests, 100% offline)
 uv run --extra dev pytest -v
 
-# Rust unit & CLI integration test suite (58 tests, 100% offline)
+# Rust unit & CLI integration test suite (62 tests, 100% offline)
 cd rust && cargo test --release
 ```
 
