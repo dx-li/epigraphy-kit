@@ -122,6 +122,105 @@ impl PartBox {
     }
 }
 
+/// Multi-layout sub-part preset (`--parts-preset <strips3|quad|cols2|rows2>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartPreset {
+    /// 3 overlapping horizontal bands: top / middle / bottom (default).
+    Strips3,
+    /// 2x2 overlapping quadrants: TL / TR / BL / BR (for complex multi-column / 2-tier archaic characters).
+    Quad,
+    /// 2 overlapping vertical halves: left / right (for semantic-phonetic compounds).
+    Cols2,
+    /// 2 overlapping horizontal halves: top / bottom.
+    Rows2,
+}
+
+impl PartPreset {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PartPreset::Strips3 => "strips3",
+            PartPreset::Quad => "quad",
+            PartPreset::Cols2 => "cols2",
+            PartPreset::Rows2 => "rows2",
+        }
+    }
+
+    /// Parse a preset name (`strips3`, `quad`, `cols2`, `rows2`).
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "strips3" => Ok(PartPreset::Strips3),
+            "quad" => Ok(PartPreset::Quad),
+            "cols2" => Ok(PartPreset::Cols2),
+            "rows2" => Ok(PartPreset::Rows2),
+            other => Err(anyhow!(
+                "invalid --parts-preset `{other}`: expected `strips3`, `quad`, `cols2`, or `rows2`"
+            )),
+        }
+    }
+
+    /// Return the canonical fractional [`PartBox`] layout for this preset.
+    pub fn part_boxes(&self) -> Vec<PartBox> {
+        match self {
+            PartPreset::Strips3 => default_part_boxes(),
+            PartPreset::Quad => vec![
+                PartBox {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 0.55,
+                    y1: 0.55,
+                },
+                PartBox {
+                    x0: 0.45,
+                    y0: 0.0,
+                    x1: 1.0,
+                    y1: 0.55,
+                },
+                PartBox {
+                    x0: 0.0,
+                    y0: 0.45,
+                    x1: 0.55,
+                    y1: 1.0,
+                },
+                PartBox {
+                    x0: 0.45,
+                    y0: 0.45,
+                    x1: 1.0,
+                    y1: 1.0,
+                },
+            ],
+            PartPreset::Cols2 => vec![
+                PartBox {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 0.56,
+                    y1: 1.0,
+                },
+                PartBox {
+                    x0: 0.44,
+                    y0: 0.0,
+                    x1: 1.0,
+                    y1: 1.0,
+                },
+            ],
+            PartPreset::Rows2 => vec![
+                PartBox {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 1.0,
+                    y1: 0.56,
+                },
+                PartBox {
+                    x0: 0.0,
+                    y0: 0.44,
+                    x1: 1.0,
+                    y1: 1.0,
+                },
+            ],
+        }
+    }
+}
+
 /// Default 3 overlapping vertical part registers (`0.0:0.38,0.26:0.64,0.54:1.0`).
 pub fn default_part_boxes() -> Vec<PartBox> {
     vec![
@@ -338,6 +437,7 @@ pub fn aggregate_part_scores(
 /// Configuration for multi-part CODH ZIP scanning (`match-parts`).
 #[derive(Clone, Debug)]
 pub struct PartsScanConfig {
+    pub parts_preset: Option<PartPreset>,
     pub parts: Vec<PartBox>,
     pub part_weights: Vec<f32>,
     pub agg: PartAggMode,
@@ -374,6 +474,7 @@ impl Default for PartsScanConfig {
         let parts = default_part_boxes();
         let n = parts.len();
         Self {
+            parts_preset: Some(PartPreset::Strips3),
             parts,
             part_weights: vec![1.0; n],
             agg: PartAggMode::Mean,
@@ -407,6 +508,20 @@ impl Default for PartsScanConfig {
 }
 
 impl PartsScanConfig {
+    /// Return `drop_worst` safely clamped to `< self.parts.len()`.
+    #[inline]
+    pub fn effective_drop_worst(&self) -> usize {
+        self.drop_worst.min(self.parts.len().saturating_sub(1))
+    }
+
+    /// Return the human-readable preset name (`strips3`, `quad`, `cols2`, `rows2`, or `custom`).
+    pub fn parts_preset_label(&self) -> &'static str {
+        match self.parts_preset {
+            Some(p) => p.as_str(),
+            None => "custom",
+        }
+    }
+
     /// Validate all numerical parameters and bounds before scanning.
     pub fn validate(&self) -> Result<()> {
         if self.parts.len() < MIN_PARTS || self.parts.len() > MAX_PARTS {
@@ -428,13 +543,6 @@ impl PartsScanConfig {
         if self.part_weights.iter().any(|&w| !w.is_finite() || w < 0.0) || wsum <= 1e-6 {
             return Err(anyhow!(
                 "part_weights must be finite, non-negative, and sum > 0.0"
-            ));
-        }
-        if self.drop_worst >= self.parts.len() {
-            return Err(anyhow!(
-                "--drop-worst ({}) must be strictly less than the number of parts ({})",
-                self.drop_worst,
-                self.parts.len()
             ));
         }
         if !self.slide_tol.is_finite() || !(0.0..=0.45).contains(&self.slide_tol) {
@@ -608,6 +716,8 @@ pub struct PartsScanReport {
     pub engine: String,
     pub query: String,
     pub agg: String,
+    #[serde(default)]
+    pub parts_preset: String,
     pub parts: Vec<PartBox>,
     pub part_weights: Vec<f32>,
     pub drop_worst: usize,
@@ -621,6 +731,8 @@ pub struct PartsScanReport {
     pub part_aspect: String,
     #[serde(default)]
     pub dog: bool,
+    #[serde(default)]
+    pub drop_border_components: bool,
     pub dedup_identical: bool,
     pub zscore_books: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -657,6 +769,8 @@ pub struct QueryPartsResult {
 pub struct PartsBatchScanReport {
     pub engine: String,
     pub agg: String,
+    #[serde(default)]
+    pub parts_preset: String,
     pub parts: Vec<PartBox>,
     pub part_weights: Vec<f32>,
     pub drop_worst: usize,
@@ -670,6 +784,8 @@ pub struct PartsBatchScanReport {
     pub part_aspect: String,
     #[serde(default)]
     pub dog: bool,
+    #[serde(default)]
+    pub drop_border_components: bool,
     pub dedup_identical: bool,
     pub zscore_books: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -1026,14 +1142,30 @@ pub fn score_candidate_parts(
             &shift_offsets[1..2]
         };
 
-        for &dy in iter_shifts {
-            let sy0 = (pbox.y0 + dy).clamp(0.0, 1.0);
-            let sy1 = (pbox.y1 + dy).clamp(0.0, 1.0);
-            if sy1 - sy0 < 0.05 {
-                continue;
-            }
-            let sub_px = fractional_sub_bbox(cand_bbox, pbox.x0, sy0, pbox.x1, sy1);
-            let row_key = (sub_px.y0, sub_px.y1);
+        let slide_horizontal =
+            pbox.y0 <= 1e-4 && pbox.y1 >= 1.0 - 1e-4 && (pbox.x1 - pbox.x0) < 0.99;
+
+        for &delta in iter_shifts {
+            let sub_px = if slide_horizontal {
+                let sx0 = (pbox.x0 + delta).clamp(0.0, 1.0);
+                let sx1 = (pbox.x1 + delta).clamp(0.0, 1.0);
+                if sx1 - sx0 < 0.05 {
+                    continue;
+                }
+                fractional_sub_bbox(cand_bbox, sx0, pbox.y0, sx1, pbox.y1)
+            } else {
+                let sy0 = (pbox.y0 + delta).clamp(0.0, 1.0);
+                let sy1 = (pbox.y1 + delta).clamp(0.0, 1.0);
+                if sy1 - sy0 < 0.05 {
+                    continue;
+                }
+                fractional_sub_bbox(cand_bbox, pbox.x0, sy0, pbox.x1, sy1)
+            };
+            let row_key = if slide_horizontal {
+                (sub_px.x0, sub_px.x1)
+            } else {
+                (sub_px.y0, sub_px.y1)
+            };
             if seen_px_rows[..seen_len].contains(&row_key) {
                 continue;
             }
@@ -1080,7 +1212,7 @@ pub fn score_candidate_parts(
 
             if s > best_p {
                 best_p = s;
-                best_dy = dy;
+                best_dy = delta;
                 best_ang = ang;
                 best_mir = mir;
             }
@@ -1098,7 +1230,7 @@ pub fn score_candidate_parts(
     }
 
     let (mean_score, robust_score, min_score) =
-        aggregate_part_scores(&part_scores, &cfg.part_weights, cfg.drop_worst);
+        aggregate_part_scores(&part_scores, &cfg.part_weights, cfg.effective_drop_worst());
 
     let base_agg = match cfg.agg {
         PartAggMode::Mean => mean_score,
@@ -1263,14 +1395,30 @@ pub fn score_candidate_parts_batch(
             &shift_offsets[1..2]
         };
 
-        for &dy in iter_shifts {
-            let sy0 = (pbox.y0 + dy).clamp(0.0, 1.0);
-            let sy1 = (pbox.y1 + dy).clamp(0.0, 1.0);
-            if sy1 - sy0 < 0.05 {
-                continue;
-            }
-            let sub_px = fractional_sub_bbox(cand_bbox, pbox.x0, sy0, pbox.x1, sy1);
-            let row_key = (sub_px.y0, sub_px.y1);
+        let slide_horizontal =
+            pbox.y0 <= 1e-4 && pbox.y1 >= 1.0 - 1e-4 && (pbox.x1 - pbox.x0) < 0.99;
+
+        for &delta in iter_shifts {
+            let sub_px = if slide_horizontal {
+                let sx0 = (pbox.x0 + delta).clamp(0.0, 1.0);
+                let sx1 = (pbox.x1 + delta).clamp(0.0, 1.0);
+                if sx1 - sx0 < 0.05 {
+                    continue;
+                }
+                fractional_sub_bbox(cand_bbox, sx0, pbox.y0, sx1, pbox.y1)
+            } else {
+                let sy0 = (pbox.y0 + delta).clamp(0.0, 1.0);
+                let sy1 = (pbox.y1 + delta).clamp(0.0, 1.0);
+                if sy1 - sy0 < 0.05 {
+                    continue;
+                }
+                fractional_sub_bbox(cand_bbox, pbox.x0, sy0, pbox.x1, sy1)
+            };
+            let row_key = if slide_horizontal {
+                (sub_px.x0, sub_px.x1)
+            } else {
+                (sub_px.y0, sub_px.y1)
+            };
             if seen_px_rows[..seen_len].contains(&row_key) {
                 continue;
             }
@@ -1344,7 +1492,7 @@ pub fn score_candidate_parts_batch(
                 let (s, ang, mir) = shift_res[q];
                 if s > best_p[q] {
                     best_p[q] = s;
-                    best_dy[q] = dy;
+                    best_dy[q] = delta;
                     best_ang[q] = ang;
                     best_mir[q] = mir;
                 }
@@ -1372,7 +1520,7 @@ pub fn score_candidate_parts_batch(
         let p_shifts = std::mem::take(&mut all_part_shifts[q]);
         let p_angles = std::mem::take(&mut all_part_angles[q]);
         let (mean_score, robust_score, min_score) =
-            aggregate_part_scores(&p_scores, &cfg.part_weights, cfg.drop_worst);
+            aggregate_part_scores(&p_scores, &cfg.part_weights, cfg.effective_drop_worst());
 
         let base_agg = match cfg.agg {
             PartAggMode::Mean => mean_score,
@@ -1601,6 +1749,7 @@ pub fn scan_codh_parts(
         engine: batch.engine,
         query: single.query,
         agg: batch.agg,
+        parts_preset: batch.parts_preset,
         parts: batch.parts,
         part_weights: batch.part_weights,
         drop_worst: batch.drop_worst,
@@ -1612,6 +1761,7 @@ pub fn scan_codh_parts(
         preserve_aspect: batch.preserve_aspect,
         part_aspect: batch.part_aspect,
         dog: batch.dog,
+        drop_border_components: batch.drop_border_components,
         dedup_identical: batch.dedup_identical,
         zscore_books: batch.zscore_books,
         min_book_freq: batch.min_book_freq,
@@ -2046,9 +2196,10 @@ pub fn scan_codh_parts_batch(
     Ok(PartsBatchScanReport {
         engine: "rust".to_string(),
         agg: cfg.agg.as_str().to_string(),
+        parts_preset: cfg.parts_preset_label().to_string(),
         parts: cfg.parts.clone(),
         part_weights: cfg.part_weights.clone(),
-        drop_worst: cfg.drop_worst,
+        drop_worst: cfg.effective_drop_worst(),
         slide_tol: cfg.slide_tol,
         whole_weight: cfg.whole_weight,
         chamfer_weight: cfg.chamfer_weight,
@@ -2057,6 +2208,7 @@ pub fn scan_codh_parts_batch(
         preserve_aspect: cfg.preserve_aspect && cfg.part_aspect != PartAspectMode::Stretch,
         part_aspect: cfg.part_aspect.as_str().to_string(),
         dog: cfg.preprocess.dog,
+        drop_border_components: cfg.preprocess.drop_border_components,
         dedup_identical: cfg.dedup_identical,
         zscore_books: cfg.zscore_books,
         min_book_freq: if cfg.min_book_freq > 1 {
@@ -3022,5 +3174,132 @@ mod tests {
         assert_eq!(written[1], dir.path().join("parts_batch_glyph_b.png"));
         assert!(written[0].exists());
         assert!(written[1].exists());
+    }
+
+    /// Build a 2x2 quadrant glyph (`96x96`) placing distinct geometric motifs in TL, TR, BL, BR.
+    fn make_quad_mask(tl: &str, tr: &str, bl: &str, br: &str) -> BinaryMask {
+        let mut m = BinaryMask::zeros(96, 96);
+        let draw_cell = |m: &mut BinaryMask, kind: &str, x0: usize, y0: usize, x1: usize, y1: usize| {
+            let cx = (x0 + x1) / 2;
+            let cy = (y0 + y1) / 2;
+            let w = x1 - x0;
+            let h = y1 - y0;
+            match kind {
+                "box" => {
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            if y < y0 + 4 || y + 4 >= y1 || x < x0 + 4 || x + 4 >= x1 {
+                                m.set(x, y, true);
+                            }
+                        }
+                    }
+                }
+                "cross" => {
+                    for y in y0..y1 {
+                        for x in (cx - 2)..=(cx + 2) {
+                            m.set(x, y, true);
+                        }
+                    }
+                    for y in (cy - 2)..=(cy + 2) {
+                        for x in x0..x1 {
+                            m.set(x, y, true);
+                        }
+                    }
+                }
+                "diag" => {
+                    for i in 0..w.min(h) {
+                        for t in 0..4 {
+                            let x = (x0 + i + t).min(x1 - 1);
+                            let y = (y0 + i).min(y1 - 1);
+                            m.set(x, y, true);
+                        }
+                    }
+                }
+                "bars" => {
+                    for k in 0..3 {
+                        let by = y0 + 4 + k * (h / 3);
+                        for y in by..(by + 3).min(y1) {
+                            for x in x0..x1 {
+                                m.set(x, y, true);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+        draw_cell(&mut m, tl, 8, 8, 42, 42);
+        draw_cell(&mut m, tr, 54, 8, 88, 42);
+        draw_cell(&mut m, bl, 8, 54, 42, 88);
+        draw_cell(&mut m, br, 54, 54, 88, 88);
+        m
+    }
+
+    #[test]
+    fn test_parts_presets_all_four_layouts_and_safe_drop_worst_clamping() {
+        assert_eq!(PartPreset::Strips3.part_boxes(), default_part_boxes());
+        assert_eq!(PartPreset::Quad.part_boxes().len(), 4);
+        assert_eq!(PartPreset::Cols2.part_boxes().len(), 2);
+        assert_eq!(PartPreset::Rows2.part_boxes().len(), 2);
+        assert_eq!(PartPreset::parse("QUAD").unwrap(), PartPreset::Quad);
+        assert!(PartPreset::parse("unknown").is_err());
+
+        let dir = tempdir().unwrap();
+        let q_quad = make_quad_mask("box", "cross", "diag", "bars");
+        // Candidate 1 matches 3 of 4 quadrants (TL, TR, BR identical; BL altered)
+        let cand_quad_match = make_quad_mask("box", "cross", "box", "bars");
+        // Candidate 2 is completely different
+        let cand_other = make_quad_mask("diag", "bars", "cross", "box");
+
+        let q_path = dir.path().join("q_quad.png");
+        std::fs::write(&q_path, mask_to_png_bytes(&q_quad)).unwrap();
+
+        let zip_path = dir.path().join("TE00001_presets.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file("TE00001/characters/U+5BCC/001.png", opts)
+                .unwrap();
+            zw.write_all(&mask_to_png_bytes(&cand_quad_match)).unwrap();
+            zw.start_file("TE00001/characters/U+5FB7/002.png", opts)
+                .unwrap();
+            zw.write_all(&mask_to_png_bytes(&cand_other)).unwrap();
+            zw.finish().unwrap();
+        }
+
+        for &(preset, expected_parts, req_drop, expected_drop) in &[
+            (PartPreset::Strips3, 3usize, 1usize, 1usize),
+            (PartPreset::Quad, 4usize, 1usize, 1usize),
+            (PartPreset::Cols2, 2usize, 5usize, 1usize), // safely clamped to < 2
+            (PartPreset::Rows2, 2usize, 2usize, 1usize), // safely clamped to < 2
+        ] {
+            let boxes = preset.part_boxes();
+            let n = boxes.len();
+            let cfg = PartsScanConfig {
+                parts_preset: Some(preset),
+                parts: boxes,
+                part_weights: vec![1.0; n],
+                agg: PartAggMode::Robust,
+                drop_worst: req_drop,
+                slide_tol: 0.08,
+                angles: vec![0.0],
+                part_aspect: PartAspectMode::Multi,
+                top_k: 10,
+                ..Default::default()
+            };
+            let rep = scan_codh_parts(&q_path, &[zip_path.clone()], None, Some('富'), &cfg)
+                .unwrap();
+            assert_eq!(rep.parts_preset, preset.as_str());
+            assert_eq!(rep.parts.len(), expected_parts);
+            assert_eq!(rep.drop_worst, expected_drop);
+            assert_eq!(rep.per_part_top.len(), expected_parts);
+            assert_eq!(
+                rep.matches[0].char, "富",
+                "preset {} should rank the matching compound #1",
+                preset.as_str()
+            );
+            assert_eq!(rep.matches[0].part_scores.len(), expected_parts);
+        }
     }
 }

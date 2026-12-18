@@ -7,7 +7,7 @@ use epigraphy_core::codh::{
     CodhScanConfig,
 };
 use epigraphy_core::components::{
-    parse_id_list, run_components_pipeline, ComponentConfig, CutLine,
+    parse_id_list, run_components_pipeline, ComponentConfig, CutLine, KeepBox,
 };
 use epigraphy_core::descriptor::{
     build_query_descriptors, compute_glyph_descriptor, score_candidate, DescriptorConfig,
@@ -21,7 +21,7 @@ use epigraphy_core::ink_trace::{
 use epigraphy_core::parts::{
     format_part_scores_compact, parse_part_boxes, parse_part_weights, render_parts_contact_sheet,
     render_parts_contact_sheets, scan_codh_parts, scan_codh_parts_batch, PartAggMode,
-    PartAspectMode, PartsScanConfig, DEFAULT_PARTS_SPEC,
+    PartAspectMode, PartPreset, PartsScanConfig,
 };
 use epigraphy_core::preprocess::{
     binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, PreprocessConfig, ThinningMethod,
@@ -135,9 +135,31 @@ impl From<PartAspectArg> for PartAspectMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PartPresetArg {
+    Strips3,
+    Quad,
+    Cols2,
+    Rows2,
+}
+
+impl From<PartPresetArg> for PartPreset {
+    fn from(p: PartPresetArg) -> Self {
+        match p {
+            PartPresetArg::Strips3 => PartPreset::Strips3,
+            PartPresetArg::Quad => PartPreset::Quad,
+            PartPresetArg::Cols2 => PartPreset::Cols2,
+            PartPresetArg::Rows2 => PartPreset::Rows2,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Parallel rayon CODH Tensho ZIP scanner with 245-d Sobel HOG + thinned density matching.
+    #[command(
+        after_help = "JSON output schema (--json-out):\n  Single --query: { matches: [{ char, codepoint, book_id, book_name, score, ... }], expected_rank, ... }\n  Multi  --query: { results: [{ query, query_name, matches: [...], expected_rank, ... }], ... }"
+    )]
     MatchCodh {
         /// One or more query glyph image paths (repeatable: `--query Q1 --query Q2` or `--query Q1 Q2`).
         #[arg(long, num_args = 1.., required = true)]
@@ -184,6 +206,9 @@ enum Commands {
         /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
         #[arg(long, default_value_t = 12.0)]
         dog_sigma_large: f32,
+        /// Drop 8-connected components touching the query image boundary (guarded: only when interior ink >= 15%).
+        #[arg(long)]
+        drop_border_components: bool,
         /// Score every candidate against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
@@ -241,6 +266,9 @@ enum Commands {
     },
 
     /// Multi-part / sub-component CODH Tensho ZIP matcher with sliding alignment and robust (N-1)-of-N aggregation.
+    #[command(
+        after_help = "JSON output schema (--json-out):\n  Single --query: { parts_preset, parts, matches: [{ char, score, part_scores, ... }], per_part_top: [{ part_label, hits: [...] }], ... }\n  Multi  --query: { parts_preset, parts, results: [{ query, query_name, matches: [...], per_part_top: [...] }], ... }"
+    )]
     MatchParts {
         /// One or more query glyph image paths (repeatable: `--query Q1 --query Q2` or `--query Q1 Q2`).
         #[arg(long, num_args = 1.., required = true)]
@@ -248,9 +276,12 @@ enum Commands {
         /// One or more CODH Tensho ZIP archives.
         #[arg(long, num_args = 1.., required = true)]
         zips: Vec<PathBuf>,
-        /// Comma-separated fractional part boxes (`y0:y1` or `x0:y0:x1:y1`, 2–6 parts).
-        #[arg(long, default_value = DEFAULT_PARTS_SPEC)]
-        parts: String,
+        /// Multi-layout part preset: `strips3` (3 horizontal bands, default), `quad` (2x2 quadrants), `cols2` (left/right halves), or `rows2` (top/bottom halves).
+        #[arg(long, value_enum, conflicts_with = "parts")]
+        parts_preset: Option<PartPresetArg>,
+        /// Custom comma-separated fractional part boxes (`y0:y1` or `x0:y0:x1:y1`, 2–6 parts; overrides `--parts-preset`).
+        #[arg(long)]
+        parts: Option<String>,
         /// Optional comma-separated per-part weights matching `--parts` count (default: all 1.0).
         #[arg(long)]
         part_weights: Option<String>,
@@ -308,6 +339,9 @@ enum Commands {
         /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
         #[arg(long, default_value_t = 12.0)]
         dog_sigma_large: f32,
+        /// Drop 8-connected components touching the query image boundary (guarded: only when interior ink >= 15%).
+        #[arg(long)]
+        drop_border_components: bool,
         /// Score every candidate against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
@@ -395,7 +429,10 @@ enum Commands {
         contour_out: Option<PathBuf>,
     },
 
-    /// Fast connected-component woodblock page segmenter and batch 4-orientation descriptor matcher.
+        /// Fast connected-component woodblock page segmenter and batch 4-orientation descriptor matcher.
+    #[command(
+        after_help = "JSON output schema (--json-out):\n  { results: [{ query, query_name, hits: [{ page, headword?, x, y, w, h, score, ... }] }], ... }"
+    )]
     SegmentScan {
         /// Directory containing woodblock page images.
         #[arg(long)]
@@ -421,6 +458,9 @@ enum Commands {
         /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
         #[arg(long, default_value_t = 12.0)]
         dog_sigma_large: f32,
+        /// Drop 8-connected components touching the query image boundary (guarded: only when interior ink >= 15%).
+        #[arg(long)]
+        drop_border_components: bool,
         /// Score every component against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
@@ -513,7 +553,10 @@ enum Commands {
         sheet_limit: usize,
     },
 
-    /// Connectedness-independent multi-scale sliding-window woodblock & rubbing matcher.
+        /// Connectedness-independent multi-scale sliding-window woodblock & rubbing matcher.
+    #[command(
+        after_help = "JSON output schema (--json-out):\n  { results: [{ query, query_name, hits: [{ page, x, y, w, h, scale_w, scale_h, score, ... }] }], ... }"
+    )]
     WindowScan {
         /// Directory containing woodblock or rubbing page images.
         #[arg(long)]
@@ -572,6 +615,9 @@ enum Commands {
         /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
         #[arg(long, default_value_t = 12.0)]
         dog_sigma_large: f32,
+        /// Drop 8-connected components touching the query image boundary (guarded: only when interior ink >= 15%).
+        #[arg(long)]
+        drop_border_components: bool,
         /// Score every window against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
@@ -614,6 +660,9 @@ enum Commands {
     },
 
     /// Topological ink-component inspection and Voronoi halo-preserving surgical isolation.
+    #[command(
+        after_help = "JSON output schema (--json-out):\n  { width, height, component_count, components: [{ id, area, bbox: [x0,y0,x1,y1], centroid: [cx,cy] }], isolation?: { kept_ids, erased_ids, keep_box_selected_ids?, crop_bbox, ... } }"
+    )]
     Components {
         /// Path to the input glyph image.
         #[arg(long)]
@@ -636,6 +685,12 @@ enum Commands {
         /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
         #[arg(long, default_value_t = 12.0)]
         dog_sigma_large: f32,
+        /// Drop 8-connected components touching the image boundary (guarded: only when interior ink >= 15%).
+        #[arg(long)]
+        drop_border_components: bool,
+        /// Morphological closing radius in pixels applied before labeling to heal tiny 1–2px brushstroke grain gaps (default: 0).
+        #[arg(long, default_value_t = 0)]
+        close_radius: u32,
         /// Use vermilion-aware `min(R,G,B)` intensity instead of grayscale luma.
         #[arg(long)]
         color_ink: bool,
@@ -652,10 +707,13 @@ enum Commands {
         #[arg(long)]
         json_out: Option<PathBuf>,
         /// Comma-separated 1-based component IDs to keep (e.g. `2,5`); erases all others via Voronoi halo fill.
-        #[arg(long, conflicts_with = "erase")]
+        #[arg(long)]
         keep: Option<String>,
-        /// Comma-separated 1-based component IDs to erase (e.g. `3`); keeps all others untouched.
-        #[arg(long, conflicts_with = "keep")]
+        /// Region box `x0,y0,x1,y1` (normalized `[0..1]` or pixel coords; repeatable) selecting all components with centroid inside or >=50% bbox overlap; unions with `--keep` and subtracts `--erase`/`--drop`.
+        #[arg(long = "keep-box")]
+        keep_boxes: Vec<String>,
+        /// Comma-separated 1-based component IDs to erase/drop (alias `--drop`; when combined with `--keep-box`, subtracted from selected components).
+        #[arg(long, alias = "drop")]
         erase: Option<String>,
         /// Maximum Euclidean distance in pixels around erased strokes for Voronoi halo fill (default: 45).
         #[arg(long, default_value_t = 45.0)]
@@ -663,7 +721,7 @@ enum Commands {
         /// Tight-crop padding in pixels around kept components (default: 40).
         #[arg(long, default_value_t = 40)]
         pad: usize,
-        /// Output path for the tightly cropped Voronoi-isolated PNG (requires `--keep` or `--erase`).
+        /// Output path for the tightly cropped Voronoi-isolated PNG (requires `--keep`, `--keep-box`, or `--erase`).
         #[arg(long)]
         iso_out: Option<PathBuf>,
     },
@@ -963,6 +1021,7 @@ fn main() -> Result<()> {
             dog,
             dog_sigma_small,
             dog_sigma_large,
+            drop_border_components,
             mirror,
             preserve_aspect,
             stretch,
@@ -1015,6 +1074,7 @@ fn main() -> Result<()> {
                     dog,
                     dog_sigma_small,
                     dog_sigma_large,
+                    drop_border_components,
                 },
                 ..Default::default()
             };
@@ -1244,6 +1304,7 @@ fn main() -> Result<()> {
         Commands::MatchParts {
             query,
             zips,
+            parts_preset,
             parts,
             part_weights,
             agg,
@@ -1264,6 +1325,7 @@ fn main() -> Result<()> {
             dog,
             dog_sigma_small,
             dog_sigma_large,
+            drop_border_components,
             mirror,
             part_aspect,
             preserve_aspect,
@@ -1290,7 +1352,15 @@ fn main() -> Result<()> {
             let effective_preserve_aspect = effective_part_aspect != PartAspectMode::Stretch;
             let effective_dedup = !no_dedup;
             let pool = load_char_pool(chars.as_deref(), chars_file.as_deref(), expand_variants)?;
-            let parsed_parts = parse_part_boxes(&parts)?;
+            let (resolved_preset, parsed_parts) = match parts.as_deref() {
+                Some(spec) => (None, parse_part_boxes(spec)?),
+                None => {
+                    let preset: PartPreset = parts_preset
+                        .map(Into::into)
+                        .unwrap_or(PartPreset::Strips3);
+                    (Some(preset), preset.part_boxes())
+                }
+            };
             let parsed_weights = match part_weights.as_deref() {
                 Some(spec) => parse_part_weights(spec, parsed_parts.len())?,
                 None => vec![1.0; parsed_parts.len()],
@@ -1298,6 +1368,7 @@ fn main() -> Result<()> {
             let parsed_angles = parse_angles(&angles)?;
 
             let cfg = PartsScanConfig {
+                parts_preset: resolved_preset,
                 parts: parsed_parts,
                 part_weights: parsed_weights,
                 agg: agg.into(),
@@ -1322,6 +1393,7 @@ fn main() -> Result<()> {
                     dog,
                     dog_sigma_small,
                     dog_sigma_large,
+                    drop_border_components,
                 },
                 ..Default::default()
             };
@@ -1679,6 +1751,7 @@ fn main() -> Result<()> {
             dog,
             dog_sigma_small,
             dog_sigma_large,
+            drop_border_components,
             mirror,
             preserve_aspect,
             stretch,
@@ -1737,6 +1810,7 @@ fn main() -> Result<()> {
                     dog,
                     dog_sigma_small,
                     dog_sigma_large,
+                    drop_border_components,
                 },
                 ..Default::default()
             };
@@ -1853,6 +1927,7 @@ fn main() -> Result<()> {
             dog,
             dog_sigma_small,
             dog_sigma_large,
+            drop_border_components,
             mirror,
             preserve_aspect,
             stretch,
@@ -1898,6 +1973,7 @@ fn main() -> Result<()> {
                     dog,
                     dog_sigma_small,
                     dog_sigma_large,
+                    drop_border_components,
                 },
                 ..Default::default()
             };
@@ -1966,12 +2042,15 @@ fn main() -> Result<()> {
             dog,
             dog_sigma_small,
             dog_sigma_large,
+            drop_border_components,
+            close_radius,
             color_ink,
             min_area,
             cut_lines,
             map_out,
             json_out,
             keep,
+            keep_boxes,
             erase,
             halo_radius,
             pad,
@@ -1982,6 +2061,10 @@ fn main() -> Result<()> {
             let parsed_cuts: Vec<CutLine> = cut_lines
                 .iter()
                 .map(|s| CutLine::parse(s))
+                .collect::<Result<Vec<_>>>()?;
+            let parsed_keep_boxes: Vec<KeepBox> = keep_boxes
+                .iter()
+                .map(|s| KeepBox::parse(s))
                 .collect::<Result<Vec<_>>>()?;
             let keep_ids = match keep.as_deref() {
                 Some(spec) => Some(parse_id_list(spec)?),
@@ -1997,10 +2080,13 @@ fn main() -> Result<()> {
                 dog,
                 dog_sigma_small,
                 dog_sigma_large,
+                drop_border_components,
+                close_radius,
                 color_ink,
                 min_area,
                 cut_lines: parsed_cuts,
                 keep_ids,
+                keep_boxes: parsed_keep_boxes,
                 erase_ids,
                 halo_radius,
                 pad,
@@ -2047,6 +2133,9 @@ fn main() -> Result<()> {
                 );
             }
             if let Some(iso) = &report.isolation {
+                if !iso.keep_box_selected_ids.is_empty() {
+                    println!("keep-box selected IDs: {:?}", iso.keep_box_selected_ids);
+                }
                 println!(
                     "Isolated keep={:?} erase={:?} -> {}x{} crop={:?} (erased_px={}, halo_r={:.1}, pad={})",
                     iso.kept_ids,

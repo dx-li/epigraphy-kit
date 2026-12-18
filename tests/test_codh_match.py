@@ -70,9 +70,16 @@ def test_parse_codh_member_and_book_labels() -> None:
     assert parse_codh_member("TE00001/metadata.csv") is None
 
     assert resolve_codh_book_label("TE00001") == "金石韻府"
+    assert resolve_codh_book_label("TE00008") == "偏類六書通1"
+    assert resolve_codh_book_label("TE00014") == "偏類六書通7"
+    assert resolve_codh_book_label("TE00015") == "偏類六書通(二)1"
     assert resolve_codh_book_label("TE00024") == "新撰篆書字典上"
+    assert resolve_codh_book_label("TE00027") == "印篆貫珠1"
+    assert resolve_codh_book_label("TE00038") == "印篆貫珠12"
+    assert resolve_codh_book_label("TE00039") == "説文解字"
     assert resolve_codh_book_label("TE00040") == "漢印分韻1"
     assert resolve_codh_book_label("TE00052") == "朝陽閣字鑑(52)"
+    assert resolve_codh_book_label("TE00058") == "朝陽閣字鑑(58)"
     assert resolve_codh_book_label("CUSTOM99") == "CUSTOM99"
 
 

@@ -20,8 +20,8 @@
 //!    crop (`--pad`) to `--iso-out`.
 
 use crate::preprocess::{
-    apply_dog_depool, gaussian_blur_f32, load_image_path, median_f32, percentile_f32,
-    GrayImageF32, PreprocessConfig,
+    apply_dog_depool, close_binary_box, drop_border_touching_components, gaussian_blur_f32,
+    load_image_path, median_f32, percentile_f32, BinaryMask, GrayImageF32, PreprocessConfig,
 };
 pub use crate::preprocess::otsu_threshold_u8;
 use crate::sheet::draw_ascii_text;
@@ -138,6 +138,111 @@ impl CutLine {
     }
 }
 
+/// Region-of-interest selector (`--keep-box x0,y0,x1,y1`) for automatic sub-glyph component selection.
+///
+/// Automatically interprets coordinates in `[0.0, 1.0]` as normalized fractions of `(width, height)`
+/// and coordinates with `x1 > 1.0 || y1 > 1.0` as absolute pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeepBox {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub normalized: bool,
+}
+
+impl KeepBox {
+    /// Parse `x0,y0,x1,y1` (comma-, colon-, or whitespace-separated) into a [`KeepBox`].
+    ///
+    /// If all four coordinates lie in `[0.0, 1.0]` (and `x1 <= 1.0 && y1 <= 1.0`), interprets them
+    /// as normalized fractions of `(width, height)`; otherwise interprets them as pixel coordinates.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let parts: Vec<&str> = spec
+            .split(|c: char| c == ',' || c == ':' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() != 4 {
+            bail!(
+                "invalid --keep-box `{spec}`: expected 4 numbers `x0,y0,x1,y1` (normalized 0..1 or pixels)"
+            );
+        }
+        let x0: f64 = parts[0]
+            .parse()
+            .with_context(|| format!("invalid x0 in --keep-box `{spec}`"))?;
+        let y0: f64 = parts[1]
+            .parse()
+            .with_context(|| format!("invalid y0 in --keep-box `{spec}`"))?;
+        let x1: f64 = parts[2]
+            .parse()
+            .with_context(|| format!("invalid x1 in --keep-box `{spec}`"))?;
+        let y1: f64 = parts[3]
+            .parse()
+            .with_context(|| format!("invalid y1 in --keep-box `{spec}`"))?;
+
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            bail!("invalid --keep-box `{spec}`: coordinates must be finite");
+        }
+        if x0 < 0.0 || y0 < 0.0 || x1 <= x0 || y1 <= y0 {
+            bail!(
+                "invalid --keep-box `{spec}`: requires 0 <= x0 < x1 and 0 <= y0 < y1"
+            );
+        }
+
+        let normalized = x0 <= 1.0 && y0 <= 1.0 && x1 <= 1.0 && y1 <= 1.0;
+        Ok(Self {
+            x0,
+            y0,
+            x1,
+            y1,
+            normalized,
+        })
+    }
+
+    /// Resolve this box to pixel coordinates `[x0, y0, x1, y1]` for an image of size `(width, height)`.
+    pub fn to_pixel_rect(&self, width: usize, height: usize) -> [f64; 4] {
+        if self.normalized {
+            let wf = width as f64;
+            let hf = height as f64;
+            [self.x0 * wf, self.y0 * hf, self.x1 * wf, self.y1 * hf]
+        } else {
+            [self.x0, self.y0, self.x1, self.y1]
+        }
+    }
+
+    /// Return true if `comp` matches this box: either its centroid lies inside `[x0, x1] x [y0, y1]`
+    /// OR its bounding box overlaps this box by at least `50%` of the component's bounding-box area.
+    pub fn matches_component(&self, comp: &ComponentInfo, width: usize, height: usize) -> bool {
+        let [bx0, by0, bx1, by1] = self.to_pixel_rect(width, height);
+        let [cx, cy] = comp.centroid;
+        if cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1 {
+            return true;
+        }
+        let cx0 = comp.bbox[0] as f64;
+        let cy0 = comp.bbox[1] as f64;
+        let cx1 = comp.bbox[2] as f64;
+        let cy1 = comp.bbox[3] as f64;
+        let comp_area = (cx1 - cx0).max(0.0) * (cy1 - cy0).max(0.0);
+        if comp_area <= 0.0 {
+            return false;
+        }
+        let ox0 = cx0.max(bx0);
+        let oy0 = cy0.max(by0);
+        let ox1 = cx1.min(bx1);
+        let oy1 = cy1.min(by1);
+        let overlap = (ox1 - ox0).max(0.0) * (oy1 - oy0).max(0.0);
+        overlap >= 0.5 * comp_area
+    }
+
+    /// Canonical string representation for JSON reports.
+    pub fn format_spec(&self) -> String {
+        if self.normalized {
+            format!("{:.4},{:.4},{:.4},{:.4}", self.x0, self.y0, self.x1, self.y1)
+        } else {
+            format!("{},{},{},{}", self.x0, self.y0, self.x1, self.y1)
+        }
+    }
+}
+
 /// Configuration for connected-component extraction and optional Voronoi isolation.
 #[derive(Clone, Debug)]
 pub struct ComponentConfig {
@@ -152,15 +257,22 @@ pub struct ComponentConfig {
     pub dog_sigma_small: f32,
     /// Large Gaussian sigma for DoG de-pooling (default: `12.0`).
     pub dog_sigma_large: f32,
+    /// Drop 8-connected components touching the image boundary when interior ink remains `>= 15%`.
+    pub drop_border_components: bool,
+    /// Optional morphological closing radius (`u32`, default `0`) applied to the binary mask before
+    /// connected-component labeling to heal tiny `1..2*R` px brushstroke grain gaps.
+    pub close_radius: u32,
     /// Use vermilion-aware `min(R, G, B)` intensity instead of Rec. 601 grayscale luma.
     pub color_ink: bool,
     /// Minimum pixel area to keep a connected component (default: `20`).
     pub min_area: usize,
     /// Optional bridge cut lines applied to the binary mask before connected-component labeling.
     pub cut_lines: Vec<CutLine>,
-    /// Optional 1-based component IDs to keep (all other components are erased).
+    /// Optional 1-based component IDs to keep (all other components are erased unless combined with `--keep-box`).
     pub keep_ids: Option<Vec<usize>>,
-    /// Optional 1-based component IDs to erase (all other components are kept).
+    /// Optional region box(es) selecting components automatically by centroid or `>= 50%` bbox overlap.
+    pub keep_boxes: Vec<KeepBox>,
+    /// Optional 1-based component IDs to erase/drop (when combined with `--keep-box`, subtracted from kept set).
     pub erase_ids: Option<Vec<usize>>,
     /// Maximum Euclidean distance (in pixels) around erased strokes for Voronoi halo fill (default: `45.0`).
     pub halo_radius: f32,
@@ -176,10 +288,13 @@ impl Default for ComponentConfig {
             dog: false,
             dog_sigma_small: 1.2,
             dog_sigma_large: 12.0,
+            drop_border_components: false,
+            close_radius: 0,
             color_ink: false,
             min_area: 20,
             cut_lines: Vec::new(),
             keep_ids: None,
+            keep_boxes: Vec::new(),
             erase_ids: None,
             halo_radius: 45.0,
             pad: 40,
@@ -205,6 +320,8 @@ pub struct ComponentInfo {
 pub struct IsolationSummary {
     pub kept_ids: Vec<usize>,
     pub erased_ids: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_box_selected_ids: Vec<usize>,
     pub halo_radius: f32,
     pub pad: usize,
     /// Half-open crop box `[x0, y0, x1, y1]` in original image coordinates.
@@ -229,10 +346,16 @@ pub struct ComponentsReport {
     pub local_bg: bool,
     #[serde(default)]
     pub dog: bool,
+    #[serde(default)]
+    pub drop_border_components: bool,
+    #[serde(default)]
+    pub close_radius: u32,
     pub color_ink: bool,
     pub min_area: usize,
     pub background_rgb: [u8; 3],
     pub cut_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_boxes: Vec<String>,
     pub component_count: usize,
     pub components: Vec<ComponentInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -962,17 +1085,49 @@ pub fn render_component_map(
     canvas
 }
 
-/// Resolve `--keep` / `--erase` into disjoint sorted `(kept_ids, erased_ids)` lists.
+/// Select 1-based component IDs matching any [`KeepBox`] (centroid inside box OR bbox overlap >= 50%).
+pub fn select_components_by_boxes(
+    components: &[ComponentInfo],
+    keep_boxes: &[KeepBox],
+    width: usize,
+    height: usize,
+) -> Vec<usize> {
+    if keep_boxes.is_empty() {
+        return Vec::new();
+    }
+    let mut selected = BTreeSet::new();
+    for comp in components {
+        if keep_boxes
+            .iter()
+            .any(|kb| kb.matches_component(comp, width, height))
+        {
+            selected.insert(comp.id);
+        }
+    }
+    selected.into_iter().collect()
+}
+
+struct ResolvedIsolationSets {
+    kept_ids: Vec<usize>,
+    erased_ids: Vec<usize>,
+    box_selected_ids: Vec<usize>,
+}
+
+/// Resolve `--keep`, `--keep-box`, and `--erase`/`--drop` into disjoint sorted kept/erased IDs.
 fn resolve_isolation_sets(
     components: &[ComponentInfo],
     keep_ids: Option<&[usize]>,
+    keep_boxes: &[KeepBox],
     erase_ids: Option<&[usize]>,
-) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
-    if keep_ids.is_some() && erase_ids.is_some() {
-        bail!("--keep and --erase are mutually exclusive; specify only one");
+    width: usize,
+    height: usize,
+) -> Result<Option<ResolvedIsolationSets>> {
+    let has_boxes = !keep_boxes.is_empty();
+    if !has_boxes && keep_ids.is_some() && erase_ids.is_some() {
+        bail!("--keep and --erase are mutually exclusive unless combined with --keep-box");
     }
     let total = components.len();
-    if keep_ids.is_none() && erase_ids.is_none() {
+    if keep_ids.is_none() && erase_ids.is_none() && !has_boxes {
         return Ok(None);
     }
     if total == 0 {
@@ -995,6 +1150,32 @@ fn resolve_isolation_sets(
         Ok(set)
     };
 
+    if has_boxes {
+        let box_selected = select_components_by_boxes(components, keep_boxes, width, height);
+        let mut kept_set: BTreeSet<usize> = box_selected.iter().copied().collect();
+        if let Some(k) = keep_ids {
+            kept_set.extend(validate(k, "--keep")?);
+        }
+        if let Some(e) = erase_ids {
+            let drop_set = validate(e, "--erase/--drop")?;
+            for id in drop_set {
+                kept_set.remove(&id);
+            }
+        }
+        if kept_set.is_empty() {
+            bail!(
+                "--keep-box selected {:?} (after combining with --keep/--drop, no components remained)",
+                box_selected
+            );
+        }
+        let erased_set: BTreeSet<usize> = (1..=total).filter(|id| !kept_set.contains(id)).collect();
+        return Ok(Some(ResolvedIsolationSets {
+            kept_ids: kept_set.into_iter().collect(),
+            erased_ids: erased_set.into_iter().collect(),
+            box_selected_ids: box_selected,
+        }));
+    }
+
     let (kept_set, erased_set) = if let Some(k) = keep_ids {
         let ks = validate(k, "--keep")?;
         let es: BTreeSet<usize> = (1..=total).filter(|id| !ks.contains(id)).collect();
@@ -1010,10 +1191,11 @@ fn resolve_isolation_sets(
         unreachable!()
     };
 
-    Ok(Some((
-        kept_set.into_iter().collect(),
-        erased_set.into_iter().collect(),
-    )))
+    Ok(Some(ResolvedIsolationSets {
+        kept_ids: kept_set.into_iter().collect(),
+        erased_ids: erased_set.into_iter().collect(),
+        box_selected_ids: Vec::new(),
+    }))
 }
 
 /// Run Voronoi halo-preserving surgical isolation on `src_rgb`.
@@ -1156,6 +1338,7 @@ pub fn voronoi_isolate_with_local_bg(
     let summary = IsolationSummary {
         kept_ids: kept_ids.to_vec(),
         erased_ids: erased_ids.to_vec(),
+        keep_box_selected_ids: Vec::new(),
         halo_radius,
         pad,
         crop_bbox: [cx0, cy0, cx1, cy1],
@@ -1187,6 +1370,7 @@ pub fn analyze_components_rgb(
         dog: cfg.dog,
         dog_sigma_small: cfg.dog_sigma_small,
         dog_sigma_large: cfg.dog_sigma_large,
+        drop_border_components: cfg.drop_border_components,
     };
     pre_cfg.validate()?;
 
@@ -1243,12 +1427,22 @@ pub fn analyze_components_rgb(
     };
 
     let raw_mask_for_bg = if local_bg_meta.is_some()
-        && (cfg.keep_ids.is_some() || cfg.erase_ids.is_some())
+        && (cfg.keep_ids.is_some() || cfg.erase_ids.is_some() || !cfg.keep_boxes.is_empty())
     {
         Some(mask.clone())
     } else {
         None
     };
+
+    if cfg.drop_border_components {
+        let bm = BinaryMask::from_vec(w, h, mask);
+        mask = drop_border_touching_components(&bm).data;
+    }
+
+    if cfg.close_radius > 0 {
+        let bm = BinaryMask::from_vec(w, h, mask);
+        mask = close_binary_box(&bm, cfg.close_radius as usize).data;
+    }
 
     apply_cut_lines(&mut mask, w, h, &cfg.cut_lines);
 
@@ -1268,9 +1462,16 @@ pub fn analyze_components_rgb(
     let (isolated_image, isolation) = match resolve_isolation_sets(
         &components,
         cfg.keep_ids.as_deref(),
+        &cfg.keep_boxes,
         cfg.erase_ids.as_deref(),
+        w,
+        h,
     )? {
-        Some((kept_ids, erased_ids)) => {
+        Some(ResolvedIsolationSets {
+            kept_ids,
+            erased_ids,
+            box_selected_ids,
+        }) => {
             let local_bg_surface = match (&local_bg_meta, &raw_mask_for_bg) {
                 (Some((diff, sigma)), Some(rmask)) => Some(compute_local_bg_rgb(
                     src_rgb,
@@ -1281,7 +1482,7 @@ pub fn analyze_components_rgb(
                 )),
                 _ => None,
             };
-            let (iso_img, summary) = voronoi_isolate_with_local_bg(
+            let (iso_img, mut summary) = voronoi_isolate_with_local_bg(
                 src_rgb,
                 &labels,
                 &components,
@@ -1292,6 +1493,7 @@ pub fn analyze_components_rgb(
                 cfg.halo_radius,
                 cfg.pad,
             )?;
+            summary.keep_box_selected_ids = box_selected_ids;
             (Some(iso_img), Some(summary))
         }
         None => (None, None),
@@ -1306,10 +1508,13 @@ pub fn analyze_components_rgb(
         threshold_auto,
         local_bg: use_local_bg,
         dog: cfg.dog,
+        drop_border_components: cfg.drop_border_components,
+        close_radius: cfg.close_radius,
         color_ink: cfg.color_ink,
         min_area: cfg.min_area,
         background_rgb,
         cut_lines: cfg.cut_lines.iter().map(CutLine::format_spec).collect(),
+        keep_boxes: cfg.keep_boxes.iter().map(KeepBox::format_spec).collect(),
         component_count: components.len(),
         components,
         isolation,
@@ -1330,8 +1535,12 @@ pub fn run_components_pipeline(
     map_out: Option<&Path>,
     iso_out: Option<&Path>,
 ) -> Result<ComponentsReport> {
-    if iso_out.is_some() && cfg.keep_ids.is_none() && cfg.erase_ids.is_none() {
-        bail!("--iso-out requires --keep <IDS> or --erase <IDS>");
+    if iso_out.is_some()
+        && cfg.keep_ids.is_none()
+        && cfg.erase_ids.is_none()
+        && cfg.keep_boxes.is_empty()
+    {
+        bail!("--iso-out requires --keep <IDS>, --keep-box <x0,y0,x1,y1>, or --erase <IDS>");
     }
 
     let dyn_img = load_image_path(image_path)?;
@@ -1763,5 +1972,122 @@ mod tests {
             "expected --dog to separate pooled bars into 4 components, got {:?}",
             with_dog.report.components
         );
+    }
+
+    #[test]
+    fn test_components_close_radius_fuses_2px_grain_gaps() {
+        // Two ink bar fragments separated by a 2px vertical grain gap (y in 40..48 and y in 50..58)
+        // on clean substrate: without closing -> 2 components; with --close-radius 1 -> 1 component.
+        let mut img = RgbImage::from_pixel(100, 100, Rgb([240, 238, 232]));
+        for y in 30..48 {
+            for x in 35..65 {
+                img.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        for y in 50..68 {
+            for x in 35..65 {
+                img.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+
+        let raw = analyze_components_rgb(&img, "gapped.png", &ComponentConfig::default(), false)
+            .unwrap();
+        assert_eq!(raw.report.close_radius, 0);
+        assert_eq!(raw.report.component_count, 2);
+
+        let closed_cfg = ComponentConfig {
+            close_radius: 1,
+            ..Default::default()
+        };
+        let closed = analyze_components_rgb(&img, "gapped.png", &closed_cfg, false).unwrap();
+        assert_eq!(closed.report.close_radius, 1);
+        assert_eq!(
+            closed.report.component_count, 1,
+            "close_radius=1 should heal the 2px gap into 1 component"
+        );
+    }
+
+    #[test]
+    fn test_components_keep_box_normalized_pixel_and_combined_with_keep_drop() {
+        // Nested arch glyph (180x200):
+        // C1 = outer arch [30, 65, 150, 175], centroid ~(90, 118)
+        // C2 = top bar 1 [45, 22, 135, 32], centroid ~(90, 27)
+        // C3 = inner cross [72, 95, 108, 155], centroid ~(90, 125)
+        // C4 = top bar 2 [55, 42, 125, 50], centroid ~(90, 46)
+        let img = make_nested_arch_glyph(false, false, false);
+
+        // 1. Normalized keep-box covering the top half (y in 0.0..0.30) -> selects C2 and C4!
+        let kb_norm = KeepBox::parse("0.15,0.05,0.85,0.30").unwrap();
+        assert!(kb_norm.normalized);
+        let cfg_norm = ComponentConfig {
+            keep_boxes: vec![kb_norm],
+            pad: 10,
+            ..Default::default()
+        };
+        let res_norm = analyze_components_rgb(&img, "nested.png", &cfg_norm, false).unwrap();
+        let iso_norm = res_norm.report.isolation.as_ref().unwrap();
+        assert_eq!(iso_norm.keep_box_selected_ids, vec![2, 4]);
+        assert_eq!(iso_norm.kept_ids, vec![2, 4]);
+        assert_eq!(iso_norm.erased_ids, vec![1, 3]);
+
+        // 2. Pixel keep-box covering only the inner cross region [68, 90, 112, 160]
+        // Note: C1's centroid is at (90, ~112) which is inside [68, 112]x[90, 160], so let's
+        // test a tight pixel box around top bar 2: [50, 38, 130, 54] -> selects ONLY C4!
+        let kb_px = KeepBox::parse("50,38,130,54").unwrap();
+        assert!(!kb_px.normalized);
+        let cfg_px = ComponentConfig {
+            keep_boxes: vec![kb_px],
+            pad: 10,
+            ..Default::default()
+        };
+        let res_px = analyze_components_rgb(&img, "nested.png", &cfg_px, false).unwrap();
+        let iso_px = res_px.report.isolation.as_ref().unwrap();
+        assert_eq!(iso_px.keep_box_selected_ids, vec![4]);
+        assert_eq!(iso_px.kept_ids, vec![4]);
+
+        // 3. Combine --keep-box (selects C2, C4) + --keep 3 (adds C3) + --drop/--erase 4 (drops C4)
+        // -> final kept_ids = [2, 3]!
+        let cfg_combo = ComponentConfig {
+            keep_boxes: vec![kb_norm],
+            keep_ids: Some(vec![3]),
+            erase_ids: Some(vec![4]),
+            pad: 10,
+            ..Default::default()
+        };
+        let res_combo = analyze_components_rgb(&img, "nested.png", &cfg_combo, false).unwrap();
+        let iso_combo = res_combo.report.isolation.as_ref().unwrap();
+        assert_eq!(iso_combo.keep_box_selected_ids, vec![2, 4]);
+        assert_eq!(iso_combo.kept_ids, vec![2, 3]);
+        assert_eq!(iso_combo.erased_ids, vec![1, 4]);
+
+        // 4. --drop-border-components in components drops a dark border shadow while keeping interior glyph
+        let mut bordered = RgbImage::from_pixel(120, 120, Rgb([238, 236, 230]));
+        for y in 0..100 {
+            for x in 0..10 {
+                bordered.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        for y in 35..85 {
+            for x in 45..85 {
+                bordered.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        let no_drop = analyze_components_rgb(&bordered, "b.png", &ComponentConfig::default(), false)
+            .unwrap();
+        assert_eq!(no_drop.report.component_count, 2);
+
+        let with_drop = analyze_components_rgb(
+            &bordered,
+            "b.png",
+            &ComponentConfig {
+                drop_border_components: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(with_drop.report.drop_border_components);
+        assert_eq!(with_drop.report.component_count, 1);
+        assert!(with_drop.report.components[0].bbox[0] >= 40);
     }
 }

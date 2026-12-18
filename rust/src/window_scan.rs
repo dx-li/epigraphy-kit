@@ -261,6 +261,8 @@ pub struct WindowScanReport {
     #[serde(default)]
     pub dog: bool,
     #[serde(default)]
+    pub drop_border_components: bool,
+    #[serde(default)]
     pub angles: Vec<f32>,
     #[serde(default)]
     pub chamfer_weight: f32,
@@ -913,6 +915,7 @@ pub fn scan_woodblock_windows(
         mirror: cfg.mirror,
         preserve_aspect: cfg.descriptor.preserve_aspect,
         dog: cfg.preprocess.dog,
+        drop_border_components: cfg.preprocess.drop_border_components,
         angles: effective_angles,
         chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,

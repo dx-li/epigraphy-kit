@@ -337,7 +337,10 @@ epigraphy-rs bench --n 5000
 
 Multi-part archaic Chinese glyphs often have detached radicals (e.g., upper roof + middle arch + lower base) that connected-component labeling splits unless dilated—yet aggressive dilation merges glyphs into adjacent two-line *kaishu* glosses. `window-scan` bypasses connected-component fragility completely using a **2D integral image (summed-area table)** for O(1) ink-fill & outer-border rejection, multi-scale sliding windows scored against all queries in a single pass via 245-d Sobel HOG + thinned density, and per-page IoU NMS (~24–60 pages/sec on Apple Silicon).
 
-In **v0.6.0–v0.13.0**, `match-codh`, `match-parts`, `segment-scan`, `window-scan`, and `components` support:
+In **v0.6.0–v0.14.0**, `match-codh`, `match-parts`, `segment-scan`, `window-scan`, and `components` support:
+- **Opt-in border-touching shadow rejection (`--drop-border-components`)** *(v0.14.0+ on `match-codh`, `match-parts`, `segment-scan`, `window-scan`, and `components`)*: after binarization (raw or `--dog`), discards 8-connected components touching the image boundary (`x == 0 || y == 0 || x == w-1 || y == h-1`) whenever surviving interior ink remains `>= 15%` of pre-drop total ink—removing dark rim/frame shadows without ever wiping out a full-bleed glyph.
+- **Multi-layout part presets (`--parts-preset <strips3|quad|cols2|rows2>`)** *(v0.14.0+ on `match-parts`)*: switches cleanly between 3 horizontal bands (`strips3`, default), 2×2 quadrants (`quad`, ideal for complex multi-column / 2-tier archaic characters), 2 vertical halves (`cols2`, ideal for left-right semantic-phonetic compounds with horizontal sliding alignment), and 2 horizontal halves (`rows2`), with `--drop-worst` safely clamped to `< num_parts`.
+- **Ergonomic Stage 3B sub-glyph selection (`--close-radius <R>`, `--keep-box x0,y0,x1,y1`, `--drop`)** *(v0.14.0+ on `components`)*: `--close-radius <R>` heals tiny 1–2px brushstroke grain gaps caused by `--dog` on textured porcelain/stone rubbings before labeling; `--keep-box` (normalized `[0..1]` or pixel coordinates, repeatable) automatically selects all components whose centroid lies inside the box or whose bbox overlaps by `>= 50%`, and can be combined with `--keep` (union) and `--erase`/`--drop` (subtract).
 - **Difference-of-Gaussians (DoG) stroke ridge de-pooling (`--dog` / `--ridge`, `--dog-sigma-small 1.2`, `--dog-sigma-large 12.0`)** *(v0.13.0+ on `match-codh`, `match-parts`, `segment-scan`, `window-scan`, and `components`)*: inverts grayscale luminance, computes fast separable Gaussian blurs at `sigma_small` and `sigma_large`, takes the positive ridge response `(blur_small - blur_large).max(0.0)`, and normalizes back to dark-ink-on-white grayscale before thresholding—cleanly separating closely spaced parallel strokes that otherwise fuse into blobs in underglaze porcelain, wet brush, or heavy stone rubbings.
 - **Corpus book-frequency filter (`--min-book-freq <N>`)** *(v0.13.0+ on `match-codh` & `match-parts`)*: counts distinct source books/ZIPs per Unicode headword before scoring and drops obscure single-book outliers appearing in fewer than `N` books (e.g., `--min-book-freq 6`).
 - **Balanced per-character galleries (`--per-char <K>`) & CJK variant expansion (`--expand-variants`)** *(v0.13.0+ on `match-codh`; `--expand-variants` also on `match-parts`)*: `--per-char <K>` collects up to `K` top-scoring entries per distinct headword ordered by each character's best hit so noisy characters with many variants never monopolize contact-sheet slots; `--expand-variants` expands `--chars` / `--chars-file` across standard orthographic/Kangxi/traditional/simplified Unicode variant groups (`為↔爲↔为`, `雞↔鷄↔鶏↔鸡`, `寶↔寳↔宝`, `德↔悳↔惪`, `鼎↔鼑`, `彝↔彞↔彜`, `作↔乍`, `冉↔冄`, etc.).
@@ -399,9 +402,9 @@ epigraphy-rs window-scan \
   --sheet-out window_hits.png
 ```
 
-### 14. Multi-part / sub-component CODH segment matching (`match-parts`, v0.9.0+; `--part-aspect multi` in v0.11.0+; multi-query batching in v0.12.0+)
+### 14. Multi-part / sub-component CODH segment matching (`match-parts`, v0.9.0+; `--part-aspect multi` in v0.11.0+; multi-query batching in v0.12.0+; `--parts-preset` in v0.14.0+)
 
-Whole-glyph similarity drops sharply when a scribe or painter heavily stylizes **one** register of a compound archaic character (e.g., simplifying a top crown or altering a middle radical) OR warps top-vs-bottom widths non-uniformly (e.g., a narrower top crown and wider flared base than a woodblock dictionary cut). `epigraphy-rs match-parts` (and Python `epigraphy_kit.match_parts_codh`) decomposes one or more query glyphs (`--query Q1 --query Q2 ...`) into 2–6 configurable fractional sub-parts (`--parts "0.0:0.38,0.26:0.64,0.54:1.0"` by default, accepting `y0:y1` or `x0:y0:x1:y1`), independently tight-crops each band's ink to its own bounding box, normalizes per-part aspect via **`--part-aspect multi`** *(default since v0.11.0: `max(letterbox, 0.97 * stretch)` per part; also supports `letterbox` and `stretch`)*, evaluates sliding vertical alignment offsets (`--slide-tol 0.08`) per part using blended `245-d` Sobel HOG + 4-orientation Chamfer (`--chamfer-weight 0.45`, `--angles -8,0,8`), and aggregates scores via:
+Whole-glyph similarity drops sharply when a scribe or painter heavily stylizes **one** register of a compound archaic character (e.g., simplifying a top crown or altering a middle radical) OR warps top-vs-bottom widths non-uniformly (e.g., a narrower top crown and wider flared base than a woodblock dictionary cut). `epigraphy-rs match-parts` (and Python `epigraphy_kit.match_parts_codh`) decomposes one or more query glyphs (`--query Q1 --query Q2 ...`) via **`--parts-preset <strips3|quad|cols2|rows2>`** (default `strips3` = 3 horizontal bands `"0.0:0.38,0.26:0.64,0.54:1.0"`; `quad` = 2×2 quadrants; `cols2` = left/right halves; `rows2` = top/bottom halves) or custom 2–6 fractional sub-parts (`--parts "y0:y1,..."` or `"x0:y0:x1:y1,..."`), independently tight-crops each part's ink to its own bounding box, normalizes per-part aspect via **`--part-aspect multi`** *(default since v0.11.0: `max(letterbox, 0.97 * stretch)` per part; also supports `letterbox` and `stretch`)*, evaluates sliding alignment offsets (`--slide-tol 0.08`) per part using blended `245-d` Sobel HOG + 4-orientation Chamfer (`--chamfer-weight 0.45`, `--angles -8,0,8`), and aggregates scores via:
 
 - **`--agg mean`** (default): weighted arithmetic mean across all parts (optionally blended with whole-glyph score via `--whole-weight`).
 - **`--agg robust`** *(alias `top-k`, `--drop-worst 1`)*: drops the lowest-scoring part(s) and ranks by the best `N - 1` parts—recovering compound characters with one stylized or damaged register.
@@ -410,14 +413,14 @@ Whole-glyph similarity drops sharply when a scribe or painter heavily stylizes *
 JSON output includes both overall `matches` (with `part_scores`, `part_shifts`, `mean_score`, `robust_score`, `min_score`, `whole_score`, `z_score`, `aliases`) and independent **`per_part_top`** top-15 donor lists per part (emitting both `"score"` and `"part_score"` uniformly across subcommands) for compositional/hybrid component discovery, plus `--dedup-identical` (default `true`; `--no-dedup` to disable), `--zscore-books`, variant-alias-aware `--expected` rank reporting, and native contact sheets (`--sheet-out`) showing colored part dividers on the query and compact `P1:.72 P2:.65 P3:.78` per-part readouts on every card:
 
 ```bash
-# Robust (best 2-of-3) multi-part CODH scan handling top-vs-bottom proportion warp
+# Robust (best 3-of-4 quadrants or 2-of-3 strips) multi-part CODH scan handling proportion warp
 # with per-part multi-aspect normalization, per-book z-scores, and visual contact sheet
 # (pass repeatable --query flags to batch multiple glyphs in a single ZIP pass!)
 epigraphy-rs match-parts \
   --query crops/glyph_1.png \
   --query crops/glyph_2.png \
   --zips ./codh/TE*.zip \
-  --parts "0.0:0.38,0.26:0.64,0.54:1.0" \
+  --parts-preset quad \
   --part-aspect multi \
   --agg robust \
   --drop-worst 1 \
@@ -430,6 +433,16 @@ epigraphy-rs match-parts \
   --sheet-out parts_robust.png
 ```
 
+#### Quick CLI JSON Output Schema Reference (`--json-out`)
+
+| Subcommand | Top-Level Hit / Entry Path | Key Fields |
+| --- | --- | --- |
+| `match-codh` | Single `--query`: `matches[]`<br>Multi `--query`: `results[i].matches[]` | `char`, `codepoint`, `book_id`, `book_name`, `score`, `z_score?`, `mirrored`, `angle` |
+| `match-parts` | Single `--query`: `matches[]`, `per_part_top[]`<br>Multi `--query`: `results[i].matches[]`, `results[i].per_part_top[]` | `parts_preset`, `parts`, `score`, `part_scores[]`, `mean_score`, `robust_score`, `min_score` |
+| `segment-scan` | `results[i].hits[]` | `page`, `headword?`, `x`, `y`, `w`, `h`, `score`, `fill_ratio`, `mirrored`, `angle` |
+| `window-scan` | `results[i].hits[]` | `page`, `x`, `y`, `w`, `h`, `scale_w`, `scale_h`, `score`, `fill_ratio`, `border_ink` |
+| `components` | `components[]` (+ optional `isolation`) | `components[].bbox` (`[x0,y0,x1,y1]`), `area`, `centroid`, `isolation.kept_ids`, `isolation.keep_box_selected_ids?` |
+
 ### Recommended Epigraphic Identification Workflow
 
 When deciphering multi-character archaic inscriptions on ceramic, bronze, stone, woodblock, or seal artifacts against historical paleographic corpora, follow this battle-tested 5-stage workflow:
@@ -437,18 +450,24 @@ When deciphering multi-character archaic inscriptions on ceramic, bronze, stone,
 1. **Stage 1 — Batch Global Sweep (`segment-scan` & `match-codh`):**
    - On unsegmented woodblock dictionary corpora, run a single-pass multi-query `segment-scan --merge-vgap 10 --multi-aspect` with size and fill filters (`--min-width 24 --min-height 28 --max-fill 0.60`) so thick-cut woodblock entries are never accidentally dropped while small printed *kaishu* commentary and solid headword circles are rejected and vertically stacked radicals merge cleanly within columns. **Use `segment-scan` for full-book sweeps**, and reserve `window-scan` for targeted single-page verification or broken-component fallback.
    - On ROIS-DS CODH *Tensho* ZIP archives, run a single-pass multi-query `match-codh --query g1.png --query g2.png ... --multi-aspect --zscore-books --save-mask mask.png` so every ZIP entry is decoded once across all inscription glyphs. **Avoid `--mirror` on the first pass** unless mirror-reversal (`反書`) is suspected, as enabling `--mirror` doubles the number of false-positive slots.
-   - **Stage 1B — Pooled-Ink / Glaze De-Pooling:** Always inspect `--save-mask`. If closely spaced parallel strokes fuse into solid blobs (common in underglaze porcelain, wet brush, or heavy stone rubbings), re-run with **`--dog`** (alias `--ridge`; tune `--dog-sigma-small` / `--dog-sigma-large` if needed), and pass **`--min-book-freq 6`** on `match-codh` / `match-parts` to suppress obscure single-book noise.
+   - **Stage 1B — Pooled-Ink / Glaze De-Pooling & Border-Shadow Cleanup:** Always inspect `--save-mask`. If closely spaced parallel strokes fuse into solid blobs (common in underglaze porcelain, wet brush, or heavy stone rubbings), re-run with **`--dog`** (alias `--ridge`; tune `--dog-sigma-small` / `--dog-sigma-large` if needed). If dark frame/rim shadows touch the crop edge, add **`--drop-border-components`** (guarded so full-bleed glyphs are never erased). Pass **`--min-book-freq 6`** on `match-codh` / `match-parts` to suppress obscure single-book noise.
 2. **Stage 2 — Proportion-Warp Rescue (`match-parts`):**
-   - For glyphs with stylistic flourishes, damaged registers, or non-uniform top-vs-bottom proportion distortion, run (adding `--dog` in Stage 2B whenever ink pools):
+   - For glyphs with stylistic flourishes, damaged registers, or non-uniform top-vs-bottom proportion distortion, run (adding `--dog` / `--drop-border-components` as needed; switch `--parts-preset` from `strips3` to `quad` for complex 2-tier multi-column characters, `cols2` for left-right compounds, or `rows2` for top-bottom compounds):
      ```bash
      epigraphy-rs match-parts --zips ./codh/TE*.zip --query glyph.png \
-       --dog --min-book-freq 6 --part-aspect multi --agg robust --drop-worst 1 \
+       --parts-preset quad --dog --drop-border-components --min-book-freq 6 \
+       --part-aspect multi --agg robust --drop-worst 1 \
        --zscore-books --json-out parts.json --sheet-out parts.png
      ```
    - Inspect both overall `matches` and per-register `per_part_top` donor lists to pinpoint matching upper, middle, or lower components even when another register is altered.
 3. **Stage 3 — Topological Radical Isolation & Sub-Glyph Matching (`components`):**
-   - **Stage 3A — Component Mapping:** For nested, interlocking, or pooled-ink glyphs where horizontal Y-band slicing cuts strokes in half, run `epigraphy-rs components` (`--local-bg` is enabled by default so curved-vessel shadow gradients never merge into foreground ink; add `--dog` when ink pools between tight parallel strokes) to map connected components (`--map-out`). Sever accidental brush bridges with `--cut-line` and isolate each radical cleanly with `--keep` / `--erase` (preserving original grayscale/RGB ink pixels while filling erased regions with the smooth local background).
-   - **Stage 3B — Topological Sub-Glyph Matching:** For complex multi-tier archaic forms (*guwen* 古文 / *qizi* 奇字) that still resist full-glyph matching after `--dog`, isolate a distinctive **interior or lower sub-glyph** with `components --dog --keep <ids> --iso-out sub.png` and query that isolated sub-glyph alone against CODH (`match-codh --query sub.png --min-book-freq 5`) to uncover its phonetic or radical family, then inspect full characters belonging to that family.
+   - **Stage 3A — Component Mapping:** For nested, interlocking, or pooled-ink glyphs where horizontal Y-band slicing cuts strokes in half, run `epigraphy-rs components` (`--local-bg` is enabled by default so curved-vessel shadow gradients never merge into foreground ink; add `--dog` when ink pools between tight parallel strokes, `--drop-border-components` to remove dark rim shadows, and `--close-radius 1` or `2` to heal tiny 1–2px brushstroke grain gaps) to map connected components (`--map-out`). Sever accidental brush bridges with `--cut-line` and isolate each radical cleanly with `--keep` / `--keep-box` / `--erase` (`--drop`)—preserving original grayscale/RGB ink pixels while filling erased regions with the smooth local background.
+   - **Stage 3B — Topological Sub-Glyph Matching:** For complex multi-tier archaic forms (*guwen* 古文 / *qizi* 奇字) that still resist full-glyph matching after `--dog`, isolate a distinctive **interior or lower sub-glyph** in one command using `--keep-box` (normalized `0..1` or pixel coordinates, optionally combined with `--keep` / `--drop`), e.g.:
+     ```bash
+     epigraphy-rs components --image glyph.png --dog --drop-border-components \
+       --close-radius 1 --keep-box 0.15,0.50,0.85,1.00 --iso-out sub.png
+     ```
+     and query that isolated sub-glyph alone against CODH (`match-codh --query sub.png --min-book-freq 5`) to uncover its phonetic or radical family, then inspect full characters belonging to that family.
 
    #### Quick Paleographic Radical Confusion Guide (Archaic & Seal Scripts)
 
@@ -471,9 +490,13 @@ When deciphering multi-character archaic inscriptions on ceramic, bronze, stone,
      ```
      so **all** historical forms (`古文`, `古老子`, `金文`, `籀文`, `小篆`) are inspected visually side-by-side against the query glyph.
 5. **Stage 5 — Phrase, Catalogue & Companion-Variant Cross-Check:**
-   - For formulaic multi-character bronze or classical inscriptions (e.g., `[X]作寶鼎`, `[X]作寶彝`, `[X]作尊簋`), **never** lock an ambiguous personal or clan name solely on isolated single-glyph similarity. Always verify:
+   - For formulaic multi-character bronze or classical inscriptions (e.g., `[X]作寶鼎`, `[X]作寶彝`, `[X]作尊簋`, `[X]作旅簠`), **never** lock an ambiguous personal or clan name solely on isolated single-glyph similarity. Always verify:
      - **(a) Complete phrase attestation** in standard bronze catalogues (*Yin Zhou Jinwen Jicheng* 殷周金文集成, *Xuanhe Bogu Tu* 宣和博古圖, *Lidai Zhongding Yiqi Kuanshi Fatie* 歷代鐘鼎彝器款識法帖, *Jiguzhai* 積古齋); and
-     - **(b) Companion-glyph variant agreement**: check that distinctive graphic variants on accompanying characters (such as unusual ear, lid, or top-stroke forms on `鼎`, `彝`, or `寶`) agree stroke-for-stroke with the catalogued rubbing or woodblock of that exact vessel.
+     - **(b) Companion-glyph variant agreement**: check that distinctive graphic variants on accompanying characters (such as unusual ear, lid, finial, or top-stroke forms on `鼎`, `彝`, `簋`, or `寶`) agree stroke-for-stroke with the catalogued rubbing or woodblock of that exact vessel.
+   - **Zero-Hit Red Flag & Wildcard Catalogue Enumeration:** When a visually matched reading of a short formulaic bronze inscription (`[X]作寶鼎`, `[X]作寶彝`, `[X]作尊簋`, `[X]作旅簠`, etc.) returns **zero** attested vessels in standard bronze catalogues (*Xuanhe Bogu Tu*, *Lidai Zhongding Yiqi Kuanshi Fatie*, *Jiguzhai*, *Yin Zhou Jinwen Jicheng*), **treat zero hits as a red flag against locking `X`—do NOT assume the inscription was invented by a later copyist.** Archaic bronze clan and personal names frequently resemble unrelated standard seal headwords in isolation (a classic paleographic trap in Song–Qing woodblock catalogues). Instead:
+     1. Run a **wildcard phrase enumeration** on the attested formula tail (e.g., querying `"作寶鼎"` alongside `"宣和博古圖"`, `"歷代鐘鼎彝器款識"`, `"薛尚功"`, or `"殷周金文集成"`) to enumerate **all** catalogued 3–5 character `[?]作寶鼎` vessels;
+     2. Prioritize catalogued vessels whose **distinctive companion-glyph variants** (e.g., atypical finials, ear shapes, or stroke forms on accompanying characters like `鼎`, `寶`, or `彝`) match your query; and
+     3. Visually verify the catalogued woodblock or rubbing of the candidate vessel against **all** characters of your inscription before locking `[X]`.
    - When multiple characters in an inscription lock to the **same primary dictionary or rhyme section** (e.g., *Liushu Tong* 六書通 level-tone vs. oblique-tone volumes, or *Zhuanzihui* 篆字彙), run a targeted `segment-scan --dog --merge-vgap 10 --max-fill 0.60` sweep over that specific dictionary's relevant pages.
    - For paired vertical columns or poetic/couplet inscriptions, cross-check tonal polarity (`平`/`仄`), shared radical or semantic themes across positions, and recurring source dictionary editions.
 
@@ -505,6 +528,16 @@ epigraphy-rs components \
   --image crops/compound_glyph.png \
   --erase 3 \
   --iso-out without_c3.png
+
+# 3. Ergonomic Stage 3B isolation: drop border shadows, heal 1–2px grain gaps, and select by box
+epigraphy-rs components \
+  --image crops/compound_glyph.png \
+  --dog \
+  --drop-border-components \
+  --close-radius 1 \
+  --keep-box 0.15,0.50,0.85,1.00 \
+  --drop 4 \
+  --iso-out lower_subglyph.png
 ```
 
 ### 16. Offline Rust vs. Python synthetic benchmark (`rust-bench`)

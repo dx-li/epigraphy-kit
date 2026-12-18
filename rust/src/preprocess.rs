@@ -181,15 +181,19 @@ pub enum ThinningMethod {
     GuoHall,
 }
 
-/// Difference-of-Gaussians (DoG) stroke de-pooling configuration (`--dog` / `--ridge`).
+/// Preprocessing configuration for stroke de-pooling (`--dog` / `--ridge`) and optional
+/// border-touching shadow rejection (`--drop-border-components`).
 ///
-/// Suppresses broad pooled ink blobs and uneven background illumination while preserving
+/// DoG suppresses broad pooled ink blobs and uneven background illumination while preserving
 /// closely spaced dark stroke ridges (common in underglaze porcelain, wet brush, or heavy rubbings).
+/// `drop_border_components` discards 8-connected components touching the image boundary when
+/// interior ink remains `>= 15%` of pre-drop total ink.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreprocessConfig {
     pub dog: bool,
     pub dog_sigma_small: f32,
     pub dog_sigma_large: f32,
+    pub drop_border_components: bool,
 }
 
 impl Default for PreprocessConfig {
@@ -198,6 +202,7 @@ impl Default for PreprocessConfig {
             dog: false,
             dog_sigma_small: 1.2,
             dog_sigma_large: 12.0,
+            drop_border_components: false,
         }
     }
 }
@@ -239,6 +244,7 @@ pub struct BinarizeConfig {
     pub dog: bool,
     pub dog_sigma_small: f32,
     pub dog_sigma_large: f32,
+    pub drop_border_components: bool,
 }
 
 impl Default for BinarizeConfig {
@@ -255,6 +261,7 @@ impl Default for BinarizeConfig {
             dog: false,
             dog_sigma_small: 1.2,
             dog_sigma_large: 12.0,
+            drop_border_components: false,
         }
     }
 }
@@ -277,6 +284,7 @@ pub struct ArtifactExtractConfig {
     pub dog: bool,
     pub dog_sigma_small: f32,
     pub dog_sigma_large: f32,
+    pub drop_border_components: bool,
 }
 
 impl Default for ArtifactExtractConfig {
@@ -297,6 +305,7 @@ impl Default for ArtifactExtractConfig {
             dog: false,
             dog_sigma_small: 1.2,
             dog_sigma_large: 12.0,
+            drop_border_components: false,
         }
     }
 }
@@ -754,6 +763,15 @@ pub fn binarize_glyph(lum: &GrayImageF32, cfg: &BinarizeConfig) -> Option<Binary
         .map(|&v| if v > thr { 1u8 } else { 0u8 })
         .collect();
 
+    if cfg.drop_border_components {
+        let pre = BinaryMask {
+            width: w,
+            height: h,
+            data,
+        };
+        data = drop_border_touching_components(&pre).data;
+    }
+
     if cfg.border_trim > 0 && h > 16 && w > 16 {
         let bt = cfg.border_trim.min(h / 2).min(w / 2);
         for y in 0..bt {
@@ -858,6 +876,82 @@ pub fn remove_dust_specks(mask: &BinaryMask) -> BinaryMask {
     }
 }
 
+/// Minimum surviving interior ink fraction (`15%`) required to drop border-touching components.
+pub const BORDER_DROP_MIN_INTERIOR_FRAC: f64 = 0.15;
+
+/// Discard 8-connected foreground components touching the image boundary
+/// (`x == 0 || y == 0 || x == w - 1 || y == h - 1`), with a safety guard:
+/// border-touching components are dropped **only** if the remaining interior ink
+/// is at least `15%` (`BORDER_DROP_MIN_INTERIOR_FRAC`) of the pre-drop total ink.
+///
+/// This removes dark frame/rim/vessel-edge shadows while ensuring a legitimate
+/// full-bleed glyph whose strokes graze the crop boundary is never wiped out.
+pub fn drop_border_touching_components(mask: &BinaryMask) -> BinaryMask {
+    let w = mask.width;
+    let h = mask.height;
+    let total_ink = mask.count_ones();
+    if w == 0 || h == 0 || total_ink == 0 {
+        return mask.clone();
+    }
+
+    let mut visited = vec![0u8; w * h];
+    let mut out = BinaryMask::zeros(w, h);
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(64);
+    let mut coords: Vec<(usize, usize)> = Vec::with_capacity(64);
+    let mut interior_ink = 0usize;
+
+    for sy in 0..h {
+        let row_off = sy * w;
+        for sx in 0..w {
+            let sidx = row_off + sx;
+            if mask.data[sidx] == 0 || visited[sidx] != 0 {
+                continue;
+            }
+            visited[sidx] = 1;
+            queue.clear();
+            coords.clear();
+            queue.push_back((sx, sy));
+            let mut touches_border = false;
+
+            while let Some((x, y)) = queue.pop_front() {
+                if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                    touches_border = true;
+                }
+                coords.push((x, y));
+
+                let y_lo = y.saturating_sub(1);
+                let y_hi = (y + 1).min(h - 1);
+                let x_lo = x.saturating_sub(1);
+                let x_hi = (x + 1).min(w - 1);
+                for ny in y_lo..=y_hi {
+                    let nrow = ny * w;
+                    for nx in x_lo..=x_hi {
+                        let ni = nrow + nx;
+                        if mask.data[ni] != 0 && visited[ni] == 0 {
+                            visited[ni] = 1;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            if !touches_border {
+                interior_ink += coords.len();
+                for &(x, y) in &coords {
+                    out.data[y * w + x] = 1;
+                }
+            }
+        }
+    }
+
+    if interior_ink > 0 && (interior_ink as f64) >= (total_ink as f64) * BORDER_DROP_MIN_INTERIOR_FRAC
+    {
+        out
+    } else {
+        mask.clone()
+    }
+}
+
 /// Compute a deterministic 64-bit FNV-1a hash of a binary mask (dimensions + binary pixels).
 ///
 /// Used to detect identical normalized glyph masks across duplicate archives and multi-codepoint aliases.
@@ -943,10 +1037,34 @@ pub fn extract_artifact_mask(lum: &GrayImageF32, cfg: &ArtifactExtractConfig) ->
     };
 
     let mut raw_mask = BinaryMask::zeros(w, h);
-    for y in by..y_end {
-        for x in bx..x_end {
-            if diff[y * w + x] > thr {
-                raw_mask.set(x, y, true);
+    if cfg.drop_border_components {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if diff[row + x] > thr {
+                    raw_mask.data[row + x] = 1;
+                }
+            }
+        }
+        raw_mask = drop_border_touching_components(&raw_mask);
+        // Zero outer border margins to match standard artifact extraction domain
+        for y in 0..by {
+            raw_mask.data[y * w..(y + 1) * w].fill(0);
+        }
+        for y in y_end..h {
+            raw_mask.data[y * w..(y + 1) * w].fill(0);
+        }
+        for y in by..y_end {
+            let row = &mut raw_mask.data[y * w..(y + 1) * w];
+            row[..bx].fill(0);
+            row[x_end..].fill(0);
+        }
+    } else {
+        for y in by..y_end {
+            for x in bx..x_end {
+                if diff[y * w + x] > thr {
+                    raw_mask.set(x, y, true);
+                }
             }
         }
     }
@@ -1608,6 +1726,79 @@ pub fn dilate_binary_box(mask: &BinaryMask, radius: usize) -> BinaryMask {
     }
 }
 
+/// Square `(2*radius + 1) x (2*radius + 1)` binary erosion (separable horizontal + vertical)
+/// with clamped image-boundary support matching [`dilate_binary_box`].
+pub fn erode_binary_box(mask: &BinaryMask, radius: usize) -> BinaryMask {
+    if radius == 0 || mask.width == 0 || mask.height == 0 {
+        return mask.clone();
+    }
+    let w = mask.width;
+    let h = mask.height;
+    let mut horiz = vec![0u8; w * h];
+    for y in 0..h {
+        let row = &mask.data[y * w..(y + 1) * w];
+        let dst = &mut horiz[y * w..(y + 1) * w];
+        let mut zero_count = 0usize;
+        let init_end = radius.min(w - 1);
+        for &val in row.iter().take(init_end + 1) {
+            zero_count += usize::from(val == 0);
+        }
+        for x in 0..w {
+            if x > radius {
+                zero_count -= usize::from(row[x - radius - 1] == 0);
+            }
+            if x > 0 && x + radius < w {
+                zero_count += usize::from(row[x + radius] == 0);
+            }
+            dst[x] = u8::from(zero_count == 0);
+        }
+    }
+
+    let mut out = vec![0u8; w * h];
+    let mut col_zeros = vec![0usize; w];
+    let init_y_end = radius.min(h - 1);
+    for y in 0..=init_y_end {
+        let row = &horiz[y * w..(y + 1) * w];
+        for x in 0..w {
+            col_zeros[x] += usize::from(row[x] == 0);
+        }
+    }
+    for y in 0..h {
+        if y > radius {
+            let sub_row = &horiz[(y - radius - 1) * w..(y - radius) * w];
+            for x in 0..w {
+                col_zeros[x] -= usize::from(sub_row[x] == 0);
+            }
+        }
+        if y > 0 && y + radius < h {
+            let add_row = &horiz[(y + radius) * w..(y + radius + 1) * w];
+            for x in 0..w {
+                col_zeros[x] += usize::from(add_row[x] == 0);
+            }
+        }
+        let dst = &mut out[y * w..(y + 1) * w];
+        for x in 0..w {
+            dst[x] = u8::from(col_zeros[x] == 0);
+        }
+    }
+
+    BinaryMask {
+        width: w,
+        height: h,
+        data: out,
+    }
+}
+
+/// Square `(2*radius + 1) x (2*radius + 1)` morphological closing (`erode(dilate(mask, R), R)`),
+/// healing tiny `1..2*R` pixel grain gaps inside strokes without inflating outer stroke thickness.
+pub fn close_binary_box(mask: &BinaryMask, radius: usize) -> BinaryMask {
+    if radius == 0 || mask.width == 0 || mask.height == 0 {
+        return mask.clone();
+    }
+    let dilated = dilate_binary_box(mask, radius);
+    erode_binary_box(&dilated, radius)
+}
+
 /// Shift a `GrayImageF32` by `(dy, dx)` with zero-padding on vacated edges.
 pub fn shift_f32(img: &GrayImageF32, dy: isize, dx: isize) -> GrayImageF32 {
     if dy == 0 && dx == 0 {
@@ -1846,5 +2037,119 @@ mod tests {
         let flat = GrayImageF32::from_vec(32, 32, vec![180.0; 32 * 32]);
         let flat_dog = apply_dog_depool(&flat, 1.2, 12.0);
         assert!(flat_dog.data.iter().all(|&v| (v - 255.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn test_drop_border_components_rejects_shadow_and_guards_full_bleed_glyph() {
+        // Case A: Dark border shadow band touching left & top edges + interior glyph
+        // -> border shadow dropped cleanly, interior glyph preserved intact.
+        let mut mask = BinaryMask::zeros(64, 64);
+        // Dark border shadow along left edge (x in 0..8, y in 0..50 -> 400 px)
+        for y in 0..50 {
+            for x in 0..8 {
+                mask.set(x, y, true);
+            }
+        }
+        // Interior glyph (20x20 square at x in 24..44, y in 20..40 -> 400 px, 50% >= 15%)
+        for y in 20..40 {
+            for x in 24..44 {
+                mask.set(x, y, true);
+            }
+        }
+        let cleaned = drop_border_touching_components(&mask);
+        assert_eq!(cleaned.count_ones(), 400);
+        assert!(!cleaned.get(0, 10), "left border shadow must be dropped");
+        assert!(!cleaned.get(7, 25), "border shadow interior must be dropped");
+        assert!(cleaned.get(30, 30), "interior glyph must be preserved");
+        let bb = tight_bbox(&cleaned).unwrap();
+        assert_eq!((bb.x0, bb.y0, bb.x1, bb.y1), (24, 20, 44, 40));
+
+        // Case A2: End-to-end through binarize_glyph and extract_artifact_mask with dark border shadow
+        let mut lum = GrayImageF32::from_vec(80, 80, vec![235.0; 80 * 80]);
+        // Dark border shadow touching top edge (y in 0..10, x in 10..70)
+        for y in 0..10 {
+            for x in 10..70 {
+                lum.set(x, y, 25.0);
+            }
+        }
+        // Clean interior glyph cross (x in 30..50, y in 30..50)
+        for y in 28..56 {
+            for x in 37..43 {
+                lum.set(x, y, 20.0);
+            }
+        }
+        for y in 39..45 {
+            for x in 26..54 {
+                lum.set(x, y, 20.0);
+            }
+        }
+        let bcfg = BinarizeConfig {
+            drop_border_components: true,
+            ..Default::default()
+        };
+        let bmask = binarize_glyph(&lum, &bcfg).unwrap();
+        let bbb = tight_bbox(&bmask).unwrap();
+        assert!(
+            bbb.y0 >= 24,
+            "border shadow at top should be dropped in binarize_glyph, got y0={}",
+            bbb.y0
+        );
+        let acfg = ArtifactExtractConfig {
+            drop_border_components: true,
+            ..Default::default()
+        };
+        let amask = extract_artifact_mask(&lum, &acfg);
+        let abb = tight_bbox(&amask).unwrap();
+        assert!(
+            abb.y0 >= 24,
+            "border shadow at top should be dropped in extract_artifact_mask, got y0={}",
+            abb.y0
+        );
+
+        // Case B: Single full-bleed glyph touching border -> safety guard (<15% interior ink)
+        // keeps the full-bleed glyph intact!
+        let mut full_bleed = BinaryMask::zeros(64, 64);
+        // Main glyph spanning x in 0..50, y in 10..54 (touches x=0)
+        for y in 10..54 {
+            for x in 0..50 {
+                if !(16..48).contains(&y) || x < 6 || (22..28).contains(&x) {
+                    full_bleed.set(x, y, true);
+                }
+            }
+        }
+        // Plus a tiny 2x2 interior dot (< 15% of total ink)
+        full_bleed.set(55, 30, true);
+        full_bleed.set(56, 30, true);
+        full_bleed.set(55, 31, true);
+        full_bleed.set(56, 31, true);
+
+        let guarded = drop_border_touching_components(&full_bleed);
+        assert_eq!(
+            guarded, full_bleed,
+            "safety guard must keep full-bleed glyph intact when interior ink < 15%"
+        );
+    }
+
+    #[test]
+    fn test_close_binary_box_heals_small_gaps_without_inflating_outer_bbox() {
+        // Two 10x10 blocks separated by a 2px gap (x in 10..20 and x in 22..32)
+        let mut m = BinaryMask::zeros(48, 32);
+        for y in 10..20 {
+            for x in 10..20 {
+                m.set(x, y, true);
+            }
+            for x in 22..32 {
+                m.set(x, y, true);
+            }
+        }
+        assert!(!m.get(20, 15));
+        assert!(!m.get(21, 15));
+
+        let closed = close_binary_box(&m, 1);
+        assert!(closed.get(20, 15), "2px gap should heal with radius=1 closing");
+        assert!(closed.get(21, 15), "2px gap should heal with radius=1 closing");
+        // Outer bounding box stays exact [10, 10, 32, 20]
+        let bb = tight_bbox(&closed).unwrap();
+        assert_eq!((bb.x0, bb.y0, bb.x1, bb.y1), (10, 10, 32, 20));
     }
 }

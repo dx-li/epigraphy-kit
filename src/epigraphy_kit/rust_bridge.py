@@ -139,6 +139,7 @@ def run_rust_match_codh(
     dog: bool = False,
     dog_sigma_small: float = 1.2,
     dog_sigma_large: float = 12.0,
+    drop_border_components: bool = False,
     mirror: bool = False,
     preserve_aspect: bool = True,
     multi_aspect: bool = False,
@@ -223,6 +224,8 @@ def run_rust_match_codh(
                     str(float(dog_sigma_large)),
                 ]
             )
+        if drop_border_components:
+            cmd.append("--drop-border-components")
         if mirror:
             cmd.append("--mirror")
         if multi_aspect:
@@ -262,7 +265,8 @@ def match_parts_codh(
     query_path: PathLike[str] | str | Sequence[PathLike[str] | str],
     zip_paths: Sequence[PathLike[str] | str],
     *,
-    parts: str = "0.0:0.38,0.26:0.64,0.54:1.0",
+    parts_preset: str = "strips3",
+    parts: str | None = None,
     part_weights: str | Sequence[float] | None = None,
     agg: str = "mean",
     drop_worst: int = 1,
@@ -282,6 +286,7 @@ def match_parts_codh(
     dog: bool = False,
     dog_sigma_small: float = 1.2,
     dog_sigma_large: float = 12.0,
+    drop_border_components: bool = False,
     mirror: bool = False,
     part_aspect: str | None = None,
     preserve_aspect: bool | None = None,
@@ -315,8 +320,6 @@ def match_parts_codh(
             [
                 "--zips",
                 *[str(z) for z in zip_paths],
-                "--parts",
-                parts,
                 "--agg",
                 agg,
                 "--drop-worst",
@@ -342,6 +345,14 @@ def match_parts_codh(
                 str(out_json),
             ]
         )
+        if parts is not None:
+            cmd.extend(["--parts", parts])
+        else:
+            if parts_preset not in ("strips3", "quad", "cols2", "rows2"):
+                raise ValueError(
+                    f"parts_preset must be 'strips3', 'quad', 'cols2', or 'rows2', got {parts_preset!r}"
+                )
+            cmd.extend(["--parts-preset", parts_preset])
         if part_weights is not None:
             w_spec = (
                 part_weights
@@ -371,6 +382,8 @@ def match_parts_codh(
                     str(float(dog_sigma_large)),
                 ]
             )
+        if drop_border_components:
+            cmd.append("--drop-border-components")
         if mirror:
             cmd.append("--mirror")
         if part_aspect is not None:
@@ -473,6 +486,7 @@ def run_rust_segment_scan(
     dog: bool = False,
     dog_sigma_small: float = 1.2,
     dog_sigma_large: float = 12.0,
+    drop_border_components: bool = False,
     mirror: bool = False,
     preserve_aspect: bool = True,
     multi_aspect: bool = False,
@@ -547,6 +561,8 @@ def run_rust_segment_scan(
                     str(float(dog_sigma_large)),
                 ]
             )
+        if drop_border_components:
+            cmd.append("--drop-border-components")
         if mirror:
             cmd.append("--mirror")
         if multi_aspect:
@@ -629,6 +645,7 @@ def run_rust_window_scan(
     dog: bool = False,
     dog_sigma_small: float = 1.2,
     dog_sigma_large: float = 12.0,
+    drop_border_components: bool = False,
     mirror: bool = False,
     preserve_aspect: bool = True,
     angles: str | Sequence[float] = "0",
@@ -705,6 +722,8 @@ def run_rust_window_scan(
                     str(float(dog_sigma_large)),
                 ]
             )
+        if drop_border_components:
+            cmd.append("--drop-border-components")
         if mirror:
             cmd.append("--mirror")
         if preserve_aspect:
@@ -750,6 +769,22 @@ def _format_id_list(ids: Sequence[int] | str) -> str:
     return ",".join(vals)
 
 
+def _format_keep_boxes(
+    keep_box: str | Sequence[float] | Sequence[str] | None,
+) -> list[str]:
+    if keep_box is None:
+        return []
+    if isinstance(keep_box, str):
+        s = keep_box.strip()
+        return [s] if s else []
+    items = list(keep_box)
+    if not items:
+        return []
+    if all(isinstance(v, (int, float)) for v in items):
+        return [",".join(f"{float(v):g}" for v in items)]
+    return [str(v).strip() for v in items if str(v).strip()]
+
+
 def extract_components(
     image_path: PathLike[str] | str,
     *,
@@ -758,6 +793,8 @@ def extract_components(
     dog: bool = False,
     dog_sigma_small: float = 1.2,
     dog_sigma_large: float = 12.0,
+    drop_border_components: bool = False,
+    close_radius: int = 0,
     color_ink: bool = False,
     min_area: int = 20,
     cut_lines: Sequence[str] | None = None,
@@ -802,6 +839,10 @@ def extract_components(
                     str(float(dog_sigma_large)),
                 ]
             )
+        if drop_border_components:
+            cmd.append("--drop-border-components")
+        if close_radius and int(close_radius) > 0:
+            cmd.extend(["--close-radius", str(int(close_radius))])
         if color_ink:
             cmd.append("--color-ink")
         if cut_lines:
@@ -819,12 +860,15 @@ def isolate_components(
     iso_out: PathLike[str] | str,
     *,
     keep: Sequence[int] | str | None = None,
+    keep_box: str | Sequence[float] | Sequence[str] | None = None,
     erase: Sequence[int] | str | None = None,
     threshold: int | None = None,
     local_bg: bool = True,
     dog: bool = False,
     dog_sigma_small: float = 1.2,
     dog_sigma_large: float = 12.0,
+    drop_border_components: bool = False,
+    close_radius: int = 0,
     color_ink: bool = False,
     min_area: int = 20,
     cut_lines: Sequence[str] | None = None,
@@ -836,15 +880,15 @@ def isolate_components(
 ) -> dict[str, Any]:
     """Surgically isolate or erase ink components with Voronoi halo-preserving background fill.
 
-    Exactly one of ``keep`` (1-based IDs to preserve) or ``erase`` (1-based IDs to wipe) must be
-    specified. When ``local_bg=True`` (default) and ``threshold is None``, uses local Gaussian/box
-    background subtraction for component detection and erases unwanted components to the smooth
-    local RGB background surface while preserving original pixels of kept components. Writes the
-    tightly padded isolated PNG to ``iso_out`` and returns the JSON report including the
-    ``isolation`` summary block.
+    Specify ``keep`` (1-based IDs), ``keep_box`` (normalized ``0..1`` or pixel ``x0,y0,x1,y1`` box
+    or list of boxes), and/or ``erase`` (1-based IDs to drop). Without ``keep_box``, ``keep`` and
+    ``erase`` are mutually exclusive; with ``keep_box``, ``keep`` is unioned and ``erase`` is
+    subtracted. Writes the tightly padded isolated PNG to ``iso_out`` and returns the JSON report
+    including the ``isolation`` summary block.
     """
-    if (keep is None) == (erase is None):
-        raise ValueError("specify exactly one of `keep` or `erase`")
+    keep_boxes = _format_keep_boxes(keep_box)
+    if not keep_boxes and (keep is None) == (erase is None):
+        raise ValueError("specify `keep_box` or exactly one of `keep` / `erase`")
 
     bin_path = _require_rust_binary(rust_bin)
     with tempfile.TemporaryDirectory(prefix="epigraphy_rs_iso_") as tmpdir:
@@ -866,6 +910,8 @@ def isolate_components(
         ]
         if keep is not None:
             cmd.extend(["--keep", _format_id_list(keep)])
+        for kb in keep_boxes:
+            cmd.extend(["--keep-box", kb])
         if erase is not None:
             cmd.extend(["--erase", _format_id_list(erase)])
         if threshold is not None:
@@ -884,6 +930,10 @@ def isolate_components(
                     str(float(dog_sigma_large)),
                 ]
             )
+        if drop_border_components:
+            cmd.append("--drop-border-components")
+        if close_radius and int(close_radius) > 0:
+            cmd.extend(["--close-radius", str(int(close_radius))])
         if color_ink:
             cmd.append("--color-ink")
         if cut_lines:

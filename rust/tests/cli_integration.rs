@@ -2349,3 +2349,246 @@ fn test_cli_v0130_dog_book_freq_per_char_and_expand_variants() {
     assert!(!pchars.contains(&"德"));
     assert!(pchars.contains(&"爲"));
 }
+
+#[test]
+fn test_cli_v014_border_drop_close_keep_box_parts_preset_and_help_schema() {
+    let dir = tempdir().unwrap();
+
+    // 1. Verify --help JSON schema notes across key subcommands
+    for &(subcmd, needle) in &[
+        ("match-codh", "results: [{ query, query_name, matches:"),
+        ("match-parts", "per_part_top:"),
+        ("segment-scan", "hits: [{ page,"),
+        ("window-scan", "scale_w, scale_h"),
+        ("components", "components: [{ id, area, bbox:"),
+    ] {
+        let out = Command::new(epigraphy_bin())
+            .args([subcmd, "--help"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains(needle),
+            "{subcmd} --help missing JSON schema note `{needle}`:\n{txt}"
+        );
+    }
+
+    // 2. components --drop-border-components --close-radius 1 --keep-box (normalized) --drop
+    let comp_img_path = dir.path().join("gapped_border.png");
+    let mut img = RgbImage::from_pixel(120, 120, Rgb([238, 236, 230]));
+    // Dark border shadow along top edge (y in 0..8, x in 10..110)
+    for y in 0..8 {
+        for x in 10..110 {
+            img.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    // Upper interior bar (y in 26..38, x in 30..90)
+    for y in 26..38 {
+        for x in 30..90 {
+            img.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    // Lower interior glyph split by a 2px grain gap (y in 66..80 and 82..96, x in 36..84)
+    for y in 66..80 {
+        for x in 36..84 {
+            img.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    for y in 82..96 {
+        for x in 36..84 {
+            img.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    img.save(&comp_img_path).unwrap();
+
+    let comp_json = dir.path().join("comp_v014.json");
+    let iso_out = dir.path().join("iso_v014.png");
+    let out_comp = Command::new(epigraphy_bin())
+        .args([
+            "components",
+            "--image",
+            comp_img_path.to_str().unwrap(),
+            "--drop-border-components",
+            "--close-radius",
+            "1",
+            "--keep-box",
+            "0.20,0.50,0.80,0.95",
+            "--pad",
+            "8",
+            "--iso-out",
+            iso_out.to_str().unwrap(),
+            "--json-out",
+            comp_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_comp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_comp.stderr)
+    );
+    let comp_stdout = String::from_utf8_lossy(&out_comp.stdout);
+    assert!(
+        comp_stdout.contains("keep-box selected IDs:"),
+        "expected keep-box log in stdout:\n{comp_stdout}"
+    );
+    assert!(iso_out.exists());
+
+    let comp_data: Value =
+        serde_json::from_str(&std::fs::read_to_string(&comp_json).unwrap()).unwrap();
+    assert_eq!(comp_data["drop_border_components"], true);
+    assert_eq!(comp_data["close_radius"], 1);
+    // Border shadow dropped + lower 2px gap healed -> exactly 2 components (lower=C1, upper=C2)
+    assert_eq!(comp_data["component_count"], 2);
+    assert_eq!(
+        comp_data["isolation"]["keep_box_selected_ids"],
+        serde_json::json!([1])
+    );
+    assert_eq!(comp_data["isolation"]["kept_ids"], serde_json::json!([1]));
+
+    // 3. match-codh --drop-border-components & match-parts --parts-preset quad/cols2/rows2
+    //    with TE00008 and TE00039 ZIPs verifying resolved CJK book titles!
+    let make_quad_png = |flip_bl: bool| -> Vec<u8> {
+        let mut im = RgbImage::from_pixel(96, 96, Rgb([242, 238, 228]));
+        let ink = Rgb([20, 20, 20]);
+        // TL box
+        for y in 12..40 {
+            for x in 12..40 {
+                if !(16..36).contains(&y) || !(16..36).contains(&x) {
+                    im.put_pixel(x, y, ink);
+                }
+            }
+        }
+        // TR cross
+        for y in 12..40 {
+            for x in 68..72 {
+                im.put_pixel(x, y, ink);
+            }
+        }
+        for y in 24..28 {
+            for x in 56..84 {
+                im.put_pixel(x, y, ink);
+            }
+        }
+        // BL bars (or hollow box if flip_bl)
+        if flip_bl {
+            for y in 56..84 {
+                for x in 12..40 {
+                    if !(60..80).contains(&y) || !(16..36).contains(&x) {
+                        im.put_pixel(x, y, ink);
+                    }
+                }
+            }
+        } else {
+            for &by in &[58u32, 68, 78] {
+                for y in by..by + 4 {
+                    for x in 12..40 {
+                        im.put_pixel(x, y, ink);
+                    }
+                }
+            }
+        }
+        // BR vertical bars
+        for &bx in &[58u32, 68, 78] {
+            for y in 56..84 {
+                for x in bx..bx + 4 {
+                    im.put_pixel(x, y, ink);
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(im)
+            .write_to(&mut Cursor::new(&mut buf), ImageOutputFormat::Png)
+            .unwrap();
+        buf
+    };
+
+    let q_quad = dir.path().join("q_v014_quad.png");
+    std::fs::write(&q_quad, make_quad_png(false)).unwrap();
+
+    let z_codh = dir.path().join("TE00008_v014.zip");
+    {
+        let f = File::create(&z_codh).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        zw.start_file("TE00008/characters/U+5BCC/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_quad_png(true)).unwrap();
+        zw.start_file("TE00039/characters/U+5FB7/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_quad_png(false)).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let codh_json = dir.path().join("codh_v014.json");
+    let out_codh = Command::new(epigraphy_bin())
+        .args([
+            "match-codh",
+            "--query",
+            q_quad.to_str().unwrap(),
+            "--zips",
+            z_codh.to_str().unwrap(),
+            "--drop-border-components",
+            "--json-out",
+            codh_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_codh.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_codh.stderr)
+    );
+    let codh_data: Value =
+        serde_json::from_str(&std::fs::read_to_string(&codh_json).unwrap()).unwrap();
+    assert_eq!(codh_data["drop_border_components"], true);
+    let books: Vec<&str> = codh_data["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["book_name"].as_str().unwrap())
+        .collect();
+    assert!(books.contains(&"説文解字"));
+    assert!(books.contains(&"偏類六書通1"));
+
+    for &(preset, expected_len) in &[("quad", 4usize), ("cols2", 2usize), ("rows2", 2usize)] {
+        let pjson = dir.path().join(format!("parts_{preset}.json"));
+        let out_p = Command::new(epigraphy_bin())
+            .args([
+                "match-parts",
+                "--query",
+                q_quad.to_str().unwrap(),
+                "--zips",
+                z_codh.to_str().unwrap(),
+                "--parts-preset",
+                preset,
+                "--agg",
+                "robust",
+                "--drop-worst",
+                "3",
+                "--drop-border-components",
+                "--angles",
+                "0",
+                "--json-out",
+                pjson.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_p.status.success(),
+            "preset {preset} stderr: {}",
+            String::from_utf8_lossy(&out_p.stderr)
+        );
+        let pdata: Value =
+            serde_json::from_str(&std::fs::read_to_string(&pjson).unwrap()).unwrap();
+        assert_eq!(pdata["parts_preset"], preset);
+        assert_eq!(pdata["drop_border_components"], true);
+        assert_eq!(pdata["parts"].as_array().unwrap().len(), expected_len);
+        assert!(
+            pdata["drop_worst"].as_u64().unwrap() < expected_len as u64,
+            "drop_worst must be clamped < num_parts"
+        );
+        assert_eq!(pdata["matches"][0]["char"], "德");
+    }
+}

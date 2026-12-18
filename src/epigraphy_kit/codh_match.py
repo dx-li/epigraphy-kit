@@ -41,9 +41,36 @@ CODH_BOOK_NAMES: dict[str, str] = {
     "TE00005": "汗簡",
     "TE00006": "韻府古篆彙選1",
     "TE00007": "韻府古篆彙選2",
+    "TE00008": "偏類六書通1",
+    "TE00009": "偏類六書通2",
+    "TE00010": "偏類六書通3",
+    "TE00011": "偏類六書通4",
+    "TE00012": "偏類六書通5",
+    "TE00013": "偏類六書通6",
+    "TE00014": "偏類六書通7",
+    "TE00015": "偏類六書通(二)1",
+    "TE00016": "偏類六書通(二)2",
+    "TE00017": "偏類六書通(二)3",
+    "TE00018": "偏類六書通(二)4",
+    "TE00019": "偏類六書通(二)5",
+    "TE00020": "偏類六書通(二)6",
+    "TE00021": "偏類六書通(二)7",
     "TE00024": "新撰篆書字典上",
     "TE00025": "新撰篆書字典中",
     "TE00026": "新撰篆書字典下",
+    "TE00027": "印篆貫珠1",
+    "TE00028": "印篆貫珠2",
+    "TE00029": "印篆貫珠3",
+    "TE00030": "印篆貫珠4",
+    "TE00031": "印篆貫珠5",
+    "TE00032": "印篆貫珠6",
+    "TE00033": "印篆貫珠7",
+    "TE00034": "印篆貫珠8",
+    "TE00035": "印篆貫珠9",
+    "TE00036": "印篆貫珠10",
+    "TE00037": "印篆貫珠11",
+    "TE00038": "印篆貫珠12",
+    "TE00039": "説文解字",
     "TE00040": "漢印分韻1",
     "TE00041": "漢印分韻2",
     "TE00042": "漢印分韻3",
@@ -52,11 +79,13 @@ CODH_BOOK_NAMES: dict[str, str] = {
 
 
 def resolve_codh_book_label(book_id: str) -> str:
-    """Resolve a ROIS-DS CODH Tensho dataset identifier (e.g. ``TE00001``) to a readable title."""
+    """Resolve a ROIS-DS CODH Tensho dataset identifier (e.g. ``TE00001``–``TE00058``) to a readable title."""
     if book_id in CODH_BOOK_NAMES:
         return CODH_BOOK_NAMES[book_id]
-    if book_id.startswith(("TE0004", "TE0005")) and len(book_id) == 7:
-        return f"朝陽閣字鑑({book_id[-2:]})"
+    if book_id.startswith("TE") and len(book_id) == 7 and book_id[2:].isdigit():
+        num = int(book_id[2:])
+        if 44 <= num <= 58:
+            return f"朝陽閣字鑑({num:02d})"
     return book_id
 
 

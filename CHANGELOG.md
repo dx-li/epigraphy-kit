@@ -2,6 +2,23 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.14.0] - 2026-12-18
+
+### Added
+- **Opt-In Border-Touching Shadow Rejection (`--drop-border-components`)** (`rust/src/preprocess.rs`, `codh.rs`, `parts.rs`, `segment.rs`, `window_scan.rs`, `components.rs`, `main.rs`, `rust_bridge.py`):
+  - Added `drop_border_components: bool` (default `false`) to `PreprocessConfig`, `BinarizeConfig`, `ArtifactExtractConfig`, and `ComponentConfig`, backed by `drop_border_touching_components` (8-connected component labeling discarding any component touching the image boundary `x == 0 || y == 0 || x == w-1 || y == h-1` only when surviving interior ink remains `>= 15%` of pre-drop total ink so full-bleed glyphs are never wiped out).
+  - Wired `--drop-border-components` across `match-codh`, `match-parts`, `segment-scan`, `window-scan`, and `components`, plus `drop_border_components: bool = False` in `rust_bridge.py`.
+- **Ergonomic Stage 3B Sub-Glyph Selection (`--close-radius`, `--keep-box`, `--drop`) in `components`** (`rust/src/preprocess.rs`, `components.rs`, `main.rs`, `rust_bridge.py`):
+  - Added fast separable `erode_binary_box` / `close_binary_box` morphological closing and `--close-radius <R>` (`u32`, default `0`) to heal tiny 1–2px brushstroke grain gaps before connected-component labeling.
+  - Added repeatable `--keep-box <x0,y0,x1,y1>` with smart normalized (`[0..1]`) vs. pixel coordinate parsing, automatically selecting components whose centroid lies inside the box or whose bbox overlaps by `>= 50%`, composable with `--keep` (union) and `--erase`/`--drop` (subtract), logging selected IDs to stdout and JSON (`isolation.keep_box_selected_ids`).
+  - Wired `close_radius`, `drop_border_components`, and `keep_box` into `rust_bridge.extract_components` and `isolate_components`.
+- **Multi-Layout Part Presets (`--parts-preset <strips3|quad|cols2|rows2>`) in `match-parts`** (`rust/src/parts.rs`, `main.rs`, `rust_bridge.py`):
+  - Added `PartPreset` (`strips3`, `quad`, `cols2`, `rows2`) with horizontal sliding alignment for `cols2`, safe clamping of `--drop-worst` to `< num_parts`, `parts_preset` reporting in JSON, and `parts_preset: str = "strips3"` in `rust_bridge.match_parts_codh`.
+- **Complete ROIS-DS CODH `TE*` Book Title Table** (`rust/src/codh.rs`, `src/epigraphy_kit/codh_match.py`):
+  - Expanded `resolve_codh_book_label` (and alias `codh_book_title`) across `TE00001`–`TE00058` from official ROIS-DS CODH Tensho metadata, adding `TE00008`–`TE00014` (`偏類六書通1`–`7`), `TE00015`–`TE00021` (`偏類六書通(二)1`–`7`), `TE00027`–`TE00038` (`印篆貫珠1`–`12`), `TE00039` (`説文解字`), and `TE00044`–`TE00058` (`朝陽閣字鑑(44)`–`(58)`).
+- **CLI `--help` JSON Schema Notes & Stage 5 Wildcard Catalogue Enumeration Rule** (`rust/src/main.rs`, `README.md`):
+  - Added concise `--json-out` schema notes to `--help` for `match-codh`, `match-parts`, `segment-scan`, `window-scan`, and `components`, plus a quick schema summary table and the generic bronze-epigraphy Zero-Hit Red Flag & Wildcard Catalogue Enumeration verification rule in `README.md`.
+
 ## [0.13.0] - 2026-12-18
 
 ### Added

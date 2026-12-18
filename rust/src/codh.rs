@@ -31,7 +31,7 @@ use zip::ZipArchive;
 
 const IMAGE_EXTENSIONS: [&str; 7] = [".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"];
 
-/// Resolve a ROIS-DS CODH Tensho dataset identifier (e.g. `TE00001`) to its readable title.
+/// Resolve a ROIS-DS CODH Tensho dataset identifier (e.g. `TE00001`–`TE00058`) to its readable title.
 pub fn resolve_codh_book_label(book_id: &str) -> String {
     match book_id {
         "TE00001" => "金石韻府".to_string(),
@@ -41,22 +41,59 @@ pub fn resolve_codh_book_label(book_id: &str) -> String {
         "TE00005" => "汗簡".to_string(),
         "TE00006" => "韻府古篆彙選1".to_string(),
         "TE00007" => "韻府古篆彙選2".to_string(),
+        "TE00008" => "偏類六書通1".to_string(),
+        "TE00009" => "偏類六書通2".to_string(),
+        "TE00010" => "偏類六書通3".to_string(),
+        "TE00011" => "偏類六書通4".to_string(),
+        "TE00012" => "偏類六書通5".to_string(),
+        "TE00013" => "偏類六書通6".to_string(),
+        "TE00014" => "偏類六書通7".to_string(),
+        "TE00015" => "偏類六書通(二)1".to_string(),
+        "TE00016" => "偏類六書通(二)2".to_string(),
+        "TE00017" => "偏類六書通(二)3".to_string(),
+        "TE00018" => "偏類六書通(二)4".to_string(),
+        "TE00019" => "偏類六書通(二)5".to_string(),
+        "TE00020" => "偏類六書通(二)6".to_string(),
+        "TE00021" => "偏類六書通(二)7".to_string(),
         "TE00024" => "新撰篆書字典上".to_string(),
         "TE00025" => "新撰篆書字典中".to_string(),
         "TE00026" => "新撰篆書字典下".to_string(),
+        "TE00027" => "印篆貫珠1".to_string(),
+        "TE00028" => "印篆貫珠2".to_string(),
+        "TE00029" => "印篆貫珠3".to_string(),
+        "TE00030" => "印篆貫珠4".to_string(),
+        "TE00031" => "印篆貫珠5".to_string(),
+        "TE00032" => "印篆貫珠6".to_string(),
+        "TE00033" => "印篆貫珠7".to_string(),
+        "TE00034" => "印篆貫珠8".to_string(),
+        "TE00035" => "印篆貫珠9".to_string(),
+        "TE00036" => "印篆貫珠10".to_string(),
+        "TE00037" => "印篆貫珠11".to_string(),
+        "TE00038" => "印篆貫珠12".to_string(),
+        "TE00039" => "説文解字".to_string(),
         "TE00040" => "漢印分韻1".to_string(),
         "TE00041" => "漢印分韻2".to_string(),
         "TE00042" => "漢印分韻3".to_string(),
         "TE00043" => "漢印分韻4".to_string(),
         _ => {
-            if book_id.len() == 7 && (book_id.starts_with("TE0004") || book_id.starts_with("TE0005"))
-            {
-                format!("朝陽閣字鑑({})", &book_id[5..7])
-            } else {
-                book_id.to_string()
+            if let Some(num_str) = book_id.strip_prefix("TE") {
+                if num_str.len() == 5 {
+                    if let Ok(num) = num_str.parse::<u32>() {
+                        if (44..=58).contains(&num) {
+                            return format!("朝陽閣字鑑({:02})", num);
+                        }
+                    }
+                }
             }
+            book_id.to_string()
         }
     }
+}
+
+/// Alias for [`resolve_codh_book_label`]: resolve a ROIS-DS CODH Tensho ID to its CJK book title.
+#[inline]
+pub fn codh_book_title(book_id: &str) -> String {
+    resolve_codh_book_label(book_id)
 }
 
 /// Parsed metadata for a CODH ZIP member entry.
@@ -329,6 +366,8 @@ pub struct CodhScanReport {
     #[serde(default)]
     pub dog: bool,
     #[serde(default)]
+    pub drop_border_components: bool,
+    #[serde(default)]
     pub angles: Vec<f32>,
     #[serde(default)]
     pub chamfer_weight: f32,
@@ -381,6 +420,8 @@ pub struct CodhBatchScanReport {
     pub multi_aspect: bool,
     #[serde(default)]
     pub dog: bool,
+    #[serde(default)]
+    pub drop_border_components: bool,
     #[serde(default)]
     pub angles: Vec<f32>,
     #[serde(default)]
@@ -522,6 +563,9 @@ pub fn extract_query_mask_from_path_with_preprocess(
         bcfg.dog_sigma_small = preprocess.dog_sigma_small;
         bcfg.dog_sigma_large = preprocess.dog_sigma_large;
     }
+    if preprocess.drop_border_components {
+        bcfg.drop_border_components = true;
+    }
     if color_mode {
         let lum = extract_min_rgb(&img);
         binarize_glyph(&lum, &bcfg)
@@ -533,6 +577,9 @@ pub fn extract_query_mask_from_path_with_preprocess(
             acfg.dog = true;
             acfg.dog_sigma_small = preprocess.dog_sigma_small;
             acfg.dog_sigma_large = preprocess.dog_sigma_large;
+        }
+        if preprocess.drop_border_components {
+            acfg.drop_border_components = true;
         }
         let mask = extract_artifact_mask(&lum, &acfg);
         if mask.count_ones() >= 12 {
@@ -581,6 +628,7 @@ pub fn scan_codh_zips(
         preserve_aspect: batch.preserve_aspect,
         multi_aspect: batch.multi_aspect,
         dog: batch.dog,
+        drop_border_components: batch.drop_border_components,
         angles: batch.angles,
         chamfer_weight: batch.chamfer_weight,
         top_weight: batch.top_weight,
@@ -1020,6 +1068,7 @@ pub fn scan_codh_zips_batch(
         preserve_aspect: primary_desc_cfg.preserve_aspect,
         multi_aspect: cfg.multi_aspect,
         dog: cfg.preprocess.dog,
+        drop_border_components: cfg.preprocess.drop_border_components,
         angles: effective_angles,
         chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,
@@ -1368,7 +1417,33 @@ mod tests {
         assert_eq!(parsed.1, "U+5BCC");
         assert_eq!(parsed.2, "TE00001");
         assert_eq!(resolve_codh_book_label("TE00001"), "金石韻府");
+        assert_eq!(resolve_codh_book_label("TE00005"), "汗簡");
+        assert_eq!(resolve_codh_book_label("TE00006"), "韻府古篆彙選1");
+        assert_eq!(resolve_codh_book_label("TE00007"), "韻府古篆彙選2");
+        for i in 8..=14 {
+            let id = format!("TE{i:05}");
+            let title = codh_book_title(&id);
+            assert_eq!(title, format!("偏類六書通{}", i - 7));
+            assert_ne!(title, id);
+        }
+        for i in 15..=21 {
+            let id = format!("TE{i:05}");
+            let title = codh_book_title(&id);
+            assert_eq!(title, format!("偏類六書通(二){}", i - 14));
+            assert_ne!(title, id);
+        }
+        for i in 27..=38 {
+            let id = format!("TE{i:05}");
+            let title = codh_book_title(&id);
+            assert_eq!(title, format!("印篆貫珠{}", i - 26));
+            assert_ne!(title, id);
+        }
+        assert_eq!(codh_book_title("TE00039"), "説文解字");
+        assert_eq!(codh_book_title("TE00040"), "漢印分韻1");
+        assert_eq!(codh_book_title("TE00044"), "朝陽閣字鑑(44)");
         assert_eq!(resolve_codh_book_label("TE00048"), "朝陽閣字鑑(48)");
+        assert_eq!(codh_book_title("TE00058"), "朝陽閣字鑑(58)");
+        assert_eq!(codh_book_title("TE00099"), "TE00099");
         assert!(parse_codh_member("__MACOSX/._U+5BCC.jpg", None).is_none());
     }
 

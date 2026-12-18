@@ -1578,6 +1578,96 @@ def test_v0130_dog_min_book_freq_per_char_and_expand_variants_bridge(tmp_path: P
     assert all(m["char"] != "德" for m in parts_res["matches"])
 
 
+def test_rust_bridge_v014_border_drop_close_keep_box_and_parts_presets(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    if not rust_bridge.has_rust_engine():
+        pytest.skip("compiled epigraphy-rs binary not available")
+
+    # 1. Components with drop_border_components, close_radius, and keep_box
+    arr = np.full((120, 120, 3), (238, 236, 230), dtype=np.uint8)
+    arr[0:8, 10:110] = (20, 20, 20)  # border shadow
+    arr[26:38, 30:90] = (20, 20, 20)  # upper interior bar
+    arr[66:80, 36:84] = (20, 20, 20)  # lower interior block part 1
+    arr[82:96, 36:84] = (20, 20, 20)  # lower interior block part 2 (2px gap)
+    comp_img = tmp_path / "comp_v014.png"
+    Image.fromarray(arr, mode="RGB").save(comp_img)
+
+    insp = rust_bridge.extract_components(
+        comp_img,
+        drop_border_components=True,
+        close_radius=1,
+    )
+    assert insp["drop_border_components"] is True
+    assert insp["close_radius"] == 1
+    assert insp["component_count"] == 2
+
+    iso_path = tmp_path / "iso_v014.png"
+    iso = rust_bridge.isolate_components(
+        comp_img,
+        iso_path,
+        keep_box=(0.20, 0.50, 0.80, 0.95),
+        drop_border_components=True,
+        close_radius=1,
+        pad=8,
+    )
+    assert iso_path.is_file()
+    assert iso["isolation"]["keep_box_selected_ids"] == [1]
+    assert iso["isolation"]["kept_ids"] == [1]
+
+    # 2. match_codh & match_parts_codh with drop_border_components and parts_preset="quad"
+    def _make_quad_bytes(alt: bool) -> bytes:
+        g = np.full((96, 96), 240, dtype=np.uint8)
+        g[12:16, 12:40] = 20
+        g[36:40, 12:40] = 20
+        g[12:40, 12:16] = 20
+        g[12:40, 36:40] = 20
+        g[12:40, 68:72] = 20
+        g[24:28, 56:84] = 20
+        if alt:
+            g[56:84, 24:28] = 20
+            g[68:72, 12:40] = 20
+        else:
+            for by in (58, 68, 78):
+                g[by : by + 4, 12:40] = 20
+        for bx in (58, 68, 78):
+            g[56:84, bx : bx + 4] = 20
+        buf = io.BytesIO()
+        Image.fromarray(g, mode="L").save(buf, format="PNG")
+        return buf.getvalue()
+
+    q_path = tmp_path / "q_quad_v014.png"
+    q_path.write_bytes(_make_quad_bytes(False))
+    z_path = tmp_path / "TE00027_v014.zip"
+    with zipfile.ZipFile(z_path, "w") as zf:
+        zf.writestr("TE00027/characters/U+5BCC/001.png", _make_quad_bytes(False))
+        zf.writestr("TE00039/characters/U+5FB7/002.png", _make_quad_bytes(True))
+
+    codh_out = rust_bridge.run_rust_match_codh(
+        q_path,
+        [z_path],
+        drop_border_components=True,
+    )
+    assert codh_out["drop_border_components"] is True
+    assert codh_out["matches"][0]["book_name"] == "印篆貫珠1"
+
+    parts_out = rust_bridge.match_parts_codh(
+        q_path,
+        [z_path],
+        parts_preset="quad",
+        agg="robust",
+        drop_worst=1,
+        drop_border_components=True,
+        angles="0",
+    )
+    assert parts_out["parts_preset"] == "quad"
+    assert parts_out["drop_border_components"] is True
+    assert len(parts_out["parts"]) == 4
+    assert parts_out["matches"][0]["char"] == "富"
+
+
+
 
 
 

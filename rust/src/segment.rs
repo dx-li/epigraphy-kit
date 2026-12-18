@@ -293,6 +293,8 @@ pub struct SegmentScanReport {
     #[serde(default)]
     pub dog: bool,
     #[serde(default)]
+    pub drop_border_components: bool,
+    #[serde(default)]
     pub merge_vgap: usize,
     #[serde(default)]
     pub angles: Vec<f32>,
@@ -1110,6 +1112,7 @@ pub fn scan_woodblock_segments(
         preserve_aspect: primary_desc_cfg.preserve_aspect,
         multi_aspect: cfg.multi_aspect,
         dog: cfg.preprocess.dog,
+        drop_border_components: cfg.preprocess.drop_border_components,
         merge_vgap: cfg.merge_vgap,
         angles: effective_angles,
         chamfer_weight: cfg.descriptor.chamfer_weight,
