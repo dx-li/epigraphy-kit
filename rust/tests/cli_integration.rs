@@ -2147,3 +2147,205 @@ fn test_cli_v012_multi_query_codh_parts_local_bg_and_per_part_score() {
     assert_eq!(cglobal["local_bg"], false);
     assert!(cglobal["components"][0]["area"].as_u64().unwrap() > 5000);
 }
+
+#[test]
+fn test_cli_v0130_dog_book_freq_per_char_and_expand_variants() {
+    let dir = tempdir().unwrap();
+
+    // 1. Pooled-ink 4-bar synthetic image for --dog / --ridge testing
+    let mut pooled = RgbImage::from_pixel(128, 128, Rgb([230, 228, 222]));
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            let dx = (x as f32 - 64.0) / 30.0;
+            let dy = (y as f32 - 60.0) / 18.0;
+            let wash = (-0.5 * (dx * dx + dy * dy)).exp();
+            let v = (230.0 - 165.0 * wash).round().clamp(0.0, 255.0) as u8;
+            pooled.put_pixel(x, y, Rgb([v, v, v]));
+        }
+    }
+    for &by in &[48u32, 55, 62, 69] {
+        for y in by..(by + 3) {
+            for x in 40..88 {
+                pooled.put_pixel(x, y, Rgb([18, 18, 18]));
+            }
+        }
+    }
+    let pooled_path = dir.path().join("pooled_bars.png");
+    pooled.save(&pooled_path).unwrap();
+
+    // components --ridge (alias of --dog) cleanly separates all 4 pooled bars into 4 components
+    let comp_dog_json = dir.path().join("comp_dog.json");
+    let out_comp = Command::new(epigraphy_bin())
+        .args([
+            "components",
+            "--image",
+            pooled_path.to_str().unwrap(),
+            "--ridge",
+            "--dog-sigma-small",
+            "1.2",
+            "--dog-sigma-large",
+            "12.0",
+            "--json-out",
+            comp_dog_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_comp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_comp.stderr)
+    );
+    let comp_data: Value =
+        serde_json::from_str(&std::fs::read_to_string(&comp_dog_json).unwrap()).unwrap();
+    assert_eq!(comp_data["dog"], true);
+    assert_eq!(comp_data["component_count"], 4);
+
+    // 2. Build 2 synthetic CODH ZIP archives testing:
+    //    - --min-book-freq 2: drops rare char 德 (only in TE00001), keeps 爲 & 寶 (in TE00001 + TE00002)
+    //    - --expand-variants: passing --chars "為宝" expands to include 爲 (U+7232) and 寶 (U+5BF6)
+    //    - --per-char 2: balanced gallery gives 2 slots to 爲 and 2 slots to 寶 (grouped by char)
+    //    - --dog: query preprocessed via DoG de-pooling
+    let qpath = dir.path().join("query_arch.png");
+    std::fs::write(&qpath, make_glyph_png(true, false)).unwrap();
+
+    let z1 = dir.path().join("TE00001.zip");
+    {
+        let f = File::create(&z1).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        // 爲 (U+7232, variant of 為): 3 entries in TE00001
+        zw.start_file("TE00001/characters/U+7232/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(true, false)).unwrap();
+        zw.start_file("TE00001/characters/U+7232/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(true, true)).unwrap();
+        zw.start_file("TE00001/characters/U+7232/003.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(false, false)).unwrap();
+        // 寶 (U+5BF6, variant of 宝): 1 entry in TE00001
+        zw.start_file("TE00001/characters/U+5BF6/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(false, true)).unwrap();
+        // 德 (U+5FB7): only in TE00001 -> must be filtered out by --min-book-freq 2
+        zw.start_file("TE00001/characters/U+5FB7/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(true, false)).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let z2 = dir.path().join("TE00002.zip");
+    {
+        let f = File::create(&z2).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        zw.start_file("TE00002/characters/U+7232/004.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(true, false)).unwrap();
+        zw.start_file("TE00002/characters/U+5BF6/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(false, false)).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let codh_json = dir.path().join("codh_v013.json");
+    let codh_sheet = dir.path().join("codh_v013_sheet.png");
+    let out_codh = Command::new(epigraphy_bin())
+        .args([
+            "match-codh",
+            "--query",
+            qpath.to_str().unwrap(),
+            "--zips",
+            z1.to_str().unwrap(),
+            z2.to_str().unwrap(),
+            "--dog",
+            "--min-book-freq",
+            "2",
+            "--chars",
+            "為宝德",
+            "--expand-variants",
+            "--per-char",
+            "2",
+            "--no-dedup",
+            "--json-out",
+            codh_json.to_str().unwrap(),
+            "--sheet-out",
+            codh_sheet.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_codh.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_codh.stderr)
+    );
+    let stdout_codh = String::from_utf8_lossy(&out_codh.stdout);
+    assert!(
+        stdout_codh.contains("expand_variants:"),
+        "expected expand_variants log in stdout:\n{stdout_codh}"
+    );
+    assert!(
+        stdout_codh.contains("min_book_freq=2 -> kept 6/7 entries across 2 headwords"),
+        "expected min_book_freq log in stdout:\n{stdout_codh}"
+    );
+    assert!(codh_sheet.exists());
+
+    let cdata: Value =
+        serde_json::from_str(&std::fs::read_to_string(&codh_json).unwrap()).unwrap();
+    assert_eq!(cdata["dog"], true);
+    assert_eq!(cdata["min_book_freq"], 2);
+    assert_eq!(cdata["per_char"], 2);
+    assert_eq!(cdata["headwords_kept"], 2);
+    assert_eq!(cdata["scanned_entries"], 6);
+    let matches = cdata["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 4);
+    let chars: Vec<&str> = matches
+        .iter()
+        .map(|m| m["char"].as_str().unwrap())
+        .collect();
+    // Character-grouped balanced slots: 2x 爲 then 2x 寶 (德 filtered out by min_book_freq=2!)
+    assert_eq!(chars, vec!["爲", "爲", "寶", "寶"]);
+
+    // 3. match-parts with --dog --min-book-freq 2 --expand-variants
+    let parts_json = dir.path().join("parts_v013.json");
+    let out_parts = Command::new(epigraphy_bin())
+        .args([
+            "match-parts",
+            "--query",
+            qpath.to_str().unwrap(),
+            "--zips",
+            z1.to_str().unwrap(),
+            z2.to_str().unwrap(),
+            "--dog",
+            "--min-book-freq",
+            "2",
+            "--chars",
+            "為宝德",
+            "--expand-variants",
+            "--angles",
+            "0",
+            "--json-out",
+            parts_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_parts.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_parts.stderr)
+    );
+    let pdata: Value =
+        serde_json::from_str(&std::fs::read_to_string(&parts_json).unwrap()).unwrap();
+    assert_eq!(pdata["dog"], true);
+    assert_eq!(pdata["min_book_freq"], 2);
+    assert_eq!(pdata["headwords_kept"], 2);
+    assert_eq!(pdata["scanned_entries"], 6);
+    let pchars: Vec<&str> = pdata["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["char"].as_str().unwrap())
+        .collect();
+    assert!(!pchars.contains(&"德"));
+    assert!(pchars.contains(&"爲"));
+}

@@ -127,12 +127,18 @@ def run_rust_match_codh(
     zip_paths: Sequence[PathLike[str] | str],
     *,
     mode: str = "balanced",
-    top_k: int = 50,
+    top_k: int | None = None,
     max_per_char: int = 2,
+    per_char: int = 0,
+    min_book_freq: int = 0,
     chars: str | None = None,
     chars_file: PathLike[str] | str | None = None,
+    expand_variants: bool = False,
     expected: str | Sequence[str] | None = None,
     color_query: bool = False,
+    dog: bool = False,
+    dog_sigma_small: float = 1.2,
+    dog_sigma_large: float = 12.0,
     mirror: bool = False,
     preserve_aspect: bool = True,
     multi_aspect: bool = False,
@@ -148,7 +154,7 @@ def run_rust_match_codh(
     json_out: PathLike[str] | str | None = None,
     sheet_out: PathLike[str] | str | None = None,
     sheet_cols: int = 6,
-    sheet_limit: int = 48,
+    sheet_limit: int | None = None,
     rust_bin: PathLike[str] | str | None = None,
 ) -> dict[str, Any]:
     """Run parallel Rust CODH Tensho ZIP matching via `epigraphy-rs match-codh`.
@@ -172,8 +178,6 @@ def run_rust_match_codh(
                 *[str(z) for z in zip_paths],
                 "--mode",
                 mode,
-                "--top",
-                str(int(top_k)),
                 "--max-per-char",
                 str(int(max_per_char)),
                 f"--angles={angles_spec}",
@@ -191,14 +195,34 @@ def run_rust_match_codh(
                 str(out_json),
             ]
         )
+        if top_k is not None:
+            cmd.extend(["--top", str(int(top_k))])
+        elif not (per_char > 0 and (chars or chars_file)):
+            cmd.extend(["--top", "50"])
+        if per_char and int(per_char) > 0:
+            cmd.extend(["--per-char", str(int(per_char))])
+        if min_book_freq and int(min_book_freq) > 1:
+            cmd.extend(["--min-book-freq", str(int(min_book_freq))])
         if chars:
             cmd.extend(["--chars", chars])
         if chars_file:
             cmd.extend(["--chars-file", str(chars_file)])
+        if expand_variants:
+            cmd.append("--expand-variants")
         if expected_spec:
             cmd.extend(["--expected", expected_spec])
         if color_query:
             cmd.append("--color-query")
+        if dog:
+            cmd.extend(
+                [
+                    "--dog",
+                    "--dog-sigma-small",
+                    str(float(dog_sigma_small)),
+                    "--dog-sigma-large",
+                    str(float(dog_sigma_large)),
+                ]
+            )
         if mirror:
             cmd.append("--mirror")
         if multi_aspect:
@@ -220,10 +244,12 @@ def run_rust_match_codh(
                     str(sheet_out),
                     "--sheet-cols",
                     str(int(sheet_cols)),
-                    "--sheet-limit",
-                    str(int(sheet_limit)),
                 ]
             )
+            if sheet_limit is not None:
+                cmd.extend(["--sheet-limit", str(int(sheet_limit))])
+            elif not (per_char and int(per_char) > 0):
+                cmd.extend(["--sheet-limit", "48"])
 
         _run_rust_cli(bin_path, cmd)
         return json.loads(out_json.read_text(encoding="utf-8"))
@@ -247,10 +273,15 @@ def match_parts_codh(
     top_k: int = 50,
     max_per_char: int = 2,
     per_part_top: int = 15,
+    min_book_freq: int = 0,
     chars: str | None = None,
     chars_file: PathLike[str] | str | None = None,
+    expand_variants: bool = False,
     expected: str | Sequence[str] | None = None,
     color_query: bool = False,
+    dog: bool = False,
+    dog_sigma_small: float = 1.2,
+    dog_sigma_large: float = 12.0,
     mirror: bool = False,
     part_aspect: str | None = None,
     preserve_aspect: bool | None = None,
@@ -318,14 +349,28 @@ def match_parts_codh(
                 else ",".join(f"{float(w):g}" for w in part_weights)
             )
             cmd.extend(["--part-weights", w_spec])
+        if min_book_freq and int(min_book_freq) > 1:
+            cmd.extend(["--min-book-freq", str(int(min_book_freq))])
         if chars:
             cmd.extend(["--chars", chars])
         if chars_file:
             cmd.extend(["--chars-file", str(chars_file)])
+        if expand_variants:
+            cmd.append("--expand-variants")
         if expected_spec:
             cmd.extend(["--expected", expected_spec])
         if color_query:
             cmd.append("--color-query")
+        if dog:
+            cmd.extend(
+                [
+                    "--dog",
+                    "--dog-sigma-small",
+                    str(float(dog_sigma_small)),
+                    "--dog-sigma-large",
+                    str(float(dog_sigma_large)),
+                ]
+            )
         if mirror:
             cmd.append("--mirror")
         if part_aspect is not None:
@@ -425,6 +470,9 @@ def run_rust_segment_scan(
     mode: str = "balanced",
     top_k: int = 50,
     color_query: bool = False,
+    dog: bool = False,
+    dog_sigma_small: float = 1.2,
+    dog_sigma_large: float = 12.0,
     mirror: bool = False,
     preserve_aspect: bool = True,
     multi_aspect: bool = False,
@@ -489,6 +537,16 @@ def run_rust_segment_scan(
         ]
         if color_query:
             cmd.append("--color-query")
+        if dog:
+            cmd.extend(
+                [
+                    "--dog",
+                    "--dog-sigma-small",
+                    str(float(dog_sigma_small)),
+                    "--dog-sigma-large",
+                    str(float(dog_sigma_large)),
+                ]
+            )
         if mirror:
             cmd.append("--mirror")
         if multi_aspect:
@@ -568,6 +626,9 @@ def run_rust_window_scan(
     polarity: str = "dark",
     mode: str = "balanced",
     color_query: bool = False,
+    dog: bool = False,
+    dog_sigma_small: float = 1.2,
+    dog_sigma_large: float = 12.0,
     mirror: bool = False,
     preserve_aspect: bool = True,
     angles: str | Sequence[float] = "0",
@@ -634,6 +695,16 @@ def run_rust_window_scan(
             cmd.extend(["--stride", str(int(stride))])
         if color_query:
             cmd.append("--color-query")
+        if dog:
+            cmd.extend(
+                [
+                    "--dog",
+                    "--dog-sigma-small",
+                    str(float(dog_sigma_small)),
+                    "--dog-sigma-large",
+                    str(float(dog_sigma_large)),
+                ]
+            )
         if mirror:
             cmd.append("--mirror")
         if preserve_aspect:
@@ -684,6 +755,9 @@ def extract_components(
     *,
     threshold: int | None = None,
     local_bg: bool = True,
+    dog: bool = False,
+    dog_sigma_small: float = 1.2,
+    dog_sigma_large: float = 12.0,
     color_ink: bool = False,
     min_area: int = 20,
     cut_lines: Sequence[str] | None = None,
@@ -718,6 +792,16 @@ def extract_components(
             cmd.append("--global-threshold")
         else:
             cmd.append("--local-bg")
+        if dog:
+            cmd.extend(
+                [
+                    "--dog",
+                    "--dog-sigma-small",
+                    str(float(dog_sigma_small)),
+                    "--dog-sigma-large",
+                    str(float(dog_sigma_large)),
+                ]
+            )
         if color_ink:
             cmd.append("--color-ink")
         if cut_lines:
@@ -738,6 +822,9 @@ def isolate_components(
     erase: Sequence[int] | str | None = None,
     threshold: int | None = None,
     local_bg: bool = True,
+    dog: bool = False,
+    dog_sigma_small: float = 1.2,
+    dog_sigma_large: float = 12.0,
     color_ink: bool = False,
     min_area: int = 20,
     cut_lines: Sequence[str] | None = None,
@@ -787,6 +874,16 @@ def isolate_components(
             cmd.append("--global-threshold")
         else:
             cmd.append("--local-bg")
+        if dog:
+            cmd.extend(
+                [
+                    "--dog",
+                    "--dog-sigma-small",
+                    str(float(dog_sigma_small)),
+                    "--dog-sigma-large",
+                    str(float(dog_sigma_large)),
+                ]
+            )
         if color_ink:
             cmd.append("--color-ink")
         if cut_lines:

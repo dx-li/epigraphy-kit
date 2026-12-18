@@ -181,6 +181,50 @@ pub enum ThinningMethod {
     GuoHall,
 }
 
+/// Difference-of-Gaussians (DoG) stroke de-pooling configuration (`--dog` / `--ridge`).
+///
+/// Suppresses broad pooled ink blobs and uneven background illumination while preserving
+/// closely spaced dark stroke ridges (common in underglaze porcelain, wet brush, or heavy rubbings).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreprocessConfig {
+    pub dog: bool,
+    pub dog_sigma_small: f32,
+    pub dog_sigma_large: f32,
+}
+
+impl Default for PreprocessConfig {
+    fn default() -> Self {
+        Self {
+            dog: false,
+            dog_sigma_small: 1.2,
+            dog_sigma_large: 12.0,
+        }
+    }
+}
+
+impl PreprocessConfig {
+    /// Validate DoG sigma parameters when DoG de-pooling is enabled.
+    pub fn validate(&self) -> Result<()> {
+        if !self.dog {
+            return Ok(());
+        }
+        if !self.dog_sigma_small.is_finite() || self.dog_sigma_small <= 0.0 {
+            anyhow::bail!(
+                "--dog-sigma-small must be finite and > 0.0, got {}",
+                self.dog_sigma_small
+            );
+        }
+        if !self.dog_sigma_large.is_finite() || self.dog_sigma_large <= self.dog_sigma_small {
+            anyhow::bail!(
+                "--dog-sigma-large ({}) must be finite and > --dog-sigma-small ({})",
+                self.dog_sigma_large,
+                self.dog_sigma_small
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for vermilion-aware glyph binarization (CODH & seal glyphs).
 #[derive(Clone, Debug)]
 pub struct BinarizeConfig {
@@ -192,6 +236,9 @@ pub struct BinarizeConfig {
     pub threshold_frac: f32,
     pub border_trim: usize,
     pub min_dim: usize,
+    pub dog: bool,
+    pub dog_sigma_small: f32,
+    pub dog_sigma_large: f32,
 }
 
 impl Default for BinarizeConfig {
@@ -205,6 +252,9 @@ impl Default for BinarizeConfig {
             threshold_frac: 0.36,
             border_trim: 2,
             min_dim: 12,
+            dog: false,
+            dog_sigma_small: 1.2,
+            dog_sigma_large: 12.0,
         }
     }
 }
@@ -224,6 +274,9 @@ pub struct ArtifactExtractConfig {
     pub edge_y_min_frac: f32,
     pub edge_x_max_frac: f32,
     pub edge_x_min_frac: f32,
+    pub dog: bool,
+    pub dog_sigma_small: f32,
+    pub dog_sigma_large: f32,
 }
 
 impl Default for ArtifactExtractConfig {
@@ -241,6 +294,9 @@ impl Default for ArtifactExtractConfig {
             edge_y_min_frac: 0.10,
             edge_x_max_frac: 0.90,
             edge_x_min_frac: 0.10,
+            dog: false,
+            dog_sigma_small: 1.2,
+            dog_sigma_large: 12.0,
         }
     }
 }
@@ -522,6 +578,122 @@ fn box_blur_v(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
     }
 }
 
+/// Difference-of-Gaussians (DoG) stroke ridge de-pooling.
+///
+/// Inverts grayscale luminance (`ink = 255.0 - gray`) so dark ink strokes have higher values
+/// than bright background, computes separable Gaussian blurs at `sigma_small` and `sigma_large`,
+/// takes the positive ridge response `resp = (blur_small - blur_large).max(0.0)`, normalizes
+/// `[0, max_resp]` to `[0, 255]`, and inverts back to standard dark-ink-on-white grayscale
+/// (`255.0 - norm_resp`) so downstream Otsu/adaptive thresholding, skeletonization, and
+/// `--save-mask` operate seamlessly while suppressing broad pooled ink blobs and illumination gradients.
+pub fn apply_dog_depool(lum: &GrayImageF32, sigma_small: f32, sigma_large: f32) -> GrayImageF32 {
+    let w = lum.width;
+    let h = lum.height;
+    let n = w * h;
+    if n == 0 {
+        return GrayImageF32::zeros(w, h);
+    }
+
+    let inv = GrayImageF32 {
+        width: w,
+        height: h,
+        data: lum.data.iter().map(|&v| 255.0 - v).collect(),
+    };
+    let blur_small = gaussian_blur_f32(&inv, sigma_small);
+    let blur_large = gaussian_blur_f32(&inv, sigma_large);
+
+    let mut resp = Vec::with_capacity(n);
+    let mut max_resp = 0.0f32;
+    for (&s, &l) in blur_small.data.iter().zip(blur_large.data.iter()) {
+        let r = (s - l).max(0.0);
+        if r > max_resp {
+            max_resp = r;
+        }
+        resp.push(r);
+    }
+
+    if max_resp <= 1e-3 {
+        return GrayImageF32::from_vec(w, h, vec![255.0; n]);
+    }
+
+    let scale = 255.0 / max_resp;
+    let out: Vec<f32> = resp
+        .into_iter()
+        .map(|r| (255.0 - r * scale).clamp(0.0, 255.0))
+        .collect();
+
+    GrayImageF32 {
+        width: w,
+        height: h,
+        data: out,
+    }
+}
+
+/// Compute Otsu's optimal dark-vs-light threshold `t` (using `px < threshold` as foreground).
+///
+/// When multiple consecutive thresholds tie for maximum between-class variance (as happens on
+/// clean bimodal or synthetic images), returns the midpoint of the optimal plateau so anti-aliased
+/// stroke edges are cleanly separated from the background.
+pub fn otsu_threshold_u8(intensity: &[u8]) -> u8 {
+    if intensity.is_empty() {
+        return 128;
+    }
+    let mut hist = [0u64; 256];
+    let mut min_v = 255u8;
+    let mut max_v = 0u8;
+    for &v in intensity {
+        hist[v as usize] += 1;
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    if min_v == max_v {
+        return min_v;
+    }
+
+    let total = intensity.len() as f64;
+    let mut sum_total = 0.0f64;
+    for (i, &c) in hist.iter().enumerate() {
+        sum_total += (i as f64) * (c as f64);
+    }
+
+    let mut w_bg = 0.0f64;
+    let mut sum_bg = 0.0f64;
+    let mut best_var = -1.0f64;
+    let mut best_first = 0usize;
+    let mut best_last = 0usize;
+
+    for (t, &c) in hist.iter().enumerate().take(255) {
+        w_bg += c as f64;
+        if w_bg <= 0.0 {
+            continue;
+        }
+        let w_fg = total - w_bg;
+        if w_fg <= 0.0 {
+            break;
+        }
+        sum_bg += (t as f64) * (c as f64);
+        let m_bg = sum_bg / w_bg;
+        let m_fg = (sum_total - sum_bg) / w_fg;
+        let diff = m_bg - m_fg;
+        let between_var = w_bg * w_fg * diff * diff;
+        let eps = best_var.abs() * 1e-12 + 1e-9;
+        if between_var > best_var + eps {
+            best_var = between_var;
+            best_first = t;
+            best_last = t;
+        } else if (between_var - best_var).abs() <= eps {
+            best_last = t;
+        }
+    }
+
+    let t_mid = (best_first + best_last) / 2;
+    (t_mid + 1).min(255) as u8
+}
+
 /// Binarize a color or grayscale glyph using `min(R,G,B)` intensity.
 ///
 /// Automatically detects inverted white-on-black rubbings vs dark-on-light paper.
@@ -532,33 +704,51 @@ pub fn binarize_glyph(lum: &GrayImageF32, cfg: &BinarizeConfig) -> Option<Binary
         return None;
     }
 
-    let mut border = Vec::with_capacity(2 * w + 2 * h);
-    border.extend_from_slice(&lum.data[0..w]);
-    border.extend_from_slice(&lum.data[(h - 1) * w..h * w]);
-    for y in 0..h {
-        border.push(lum.data[y * w]);
-        border.push(lum.data[y * w + (w - 1)]);
-    }
-    let bg_med = median_f32(&border);
-
-    let diff: Vec<f32> = if bg_med < cfg.inverted_bg_threshold {
-        lum.data.iter().map(|&v| v - bg_med).collect()
-    } else {
-        let sigma = (w.max(h) as f32 * cfg.bg_sigma_frac).max(1.0);
-        let bg = gaussian_blur_f32(lum, sigma);
-        bg.data
+    let (diff, thr): (Vec<f32>, f32) = if cfg.dog {
+        let dog_lum = apply_dog_depool(lum, cfg.dog_sigma_small, cfg.dog_sigma_large);
+        let dog_u8: Vec<u8> = dog_lum
+            .data
             .iter()
-            .zip(lum.data.iter())
-            .map(|(&b, &l)| b - l)
-            .collect()
+            .map(|&v| v.round().clamp(0.0, 255.0) as u8)
+            .collect();
+        let diff: Vec<f32> = dog_lum.data.iter().map(|&v| 255.0 - v).collect();
+        let hi = percentile_f32(&diff, cfg.percentile);
+        if hi < cfg.min_contrast {
+            return None;
+        }
+        let otsu = otsu_threshold_u8(&dog_u8).min(255u8.saturating_sub(cfg.threshold_min as u8));
+        let otsu_diff_thr = 255.0 - (otsu as f32);
+        let thr = cfg.threshold_min.max(otsu_diff_thr.max(hi * cfg.threshold_frac));
+        (diff, thr)
+    } else {
+        let mut border = Vec::with_capacity(2 * w + 2 * h);
+        border.extend_from_slice(&lum.data[0..w]);
+        border.extend_from_slice(&lum.data[(h - 1) * w..h * w]);
+        for y in 0..h {
+            border.push(lum.data[y * w]);
+            border.push(lum.data[y * w + (w - 1)]);
+        }
+        let bg_med = median_f32(&border);
+
+        let diff: Vec<f32> = if bg_med < cfg.inverted_bg_threshold {
+            lum.data.iter().map(|&v| v - bg_med).collect()
+        } else {
+            let sigma = (w.max(h) as f32 * cfg.bg_sigma_frac).max(1.0);
+            let bg = gaussian_blur_f32(lum, sigma);
+            bg.data
+                .iter()
+                .zip(lum.data.iter())
+                .map(|(&b, &l)| b - l)
+                .collect()
+        };
+        let hi = percentile_f32(&diff, cfg.percentile);
+        if hi < cfg.min_contrast {
+            return None;
+        }
+        let thr = cfg.threshold_min.max(hi * cfg.threshold_frac);
+        (diff, thr)
     };
 
-    let hi = percentile_f32(&diff, cfg.percentile);
-    if hi < cfg.min_contrast {
-        return None;
-    }
-
-    let thr = cfg.threshold_min.max(hi * cfg.threshold_frac);
     let mut data: Vec<u8> = diff
         .iter()
         .map(|&v| if v > thr { 1u8 } else { 0u8 })
@@ -699,14 +889,28 @@ pub fn extract_artifact_mask(lum: &GrayImageF32, cfg: &ArtifactExtractConfig) ->
         return BinaryMask::zeros(w, h);
     }
 
-    let sigma = (w.max(h) as f32 * cfg.bg_sigma_frac).max(1.0);
-    let bg = gaussian_blur_f32(lum, sigma);
-    let diff: Vec<f32> = bg
-        .data
-        .iter()
-        .zip(lum.data.iter())
-        .map(|(&b, &l)| b - l)
-        .collect();
+    let (diff, dog_otsu_thr): (Vec<f32>, Option<f32>) = if cfg.dog {
+        let dog_lum = apply_dog_depool(lum, cfg.dog_sigma_small, cfg.dog_sigma_large);
+        let dog_u8: Vec<u8> = dog_lum
+            .data
+            .iter()
+            .map(|&v| v.round().clamp(0.0, 255.0) as u8)
+            .collect();
+        let otsu = otsu_threshold_u8(&dog_u8).min(255u8.saturating_sub(cfg.threshold_min as u8));
+        let otsu_diff = 255.0 - (otsu as f32);
+        let diff: Vec<f32> = dog_lum.data.iter().map(|&v| 255.0 - v).collect();
+        (diff, Some(otsu_diff))
+    } else {
+        let sigma = (w.max(h) as f32 * cfg.bg_sigma_frac).max(1.0);
+        let bg = gaussian_blur_f32(lum, sigma);
+        let diff: Vec<f32> = bg
+            .data
+            .iter()
+            .zip(lum.data.iter())
+            .map(|(&b, &l)| b - l)
+            .collect();
+        (diff, None)
+    };
 
     let by = if cfg.border_frac > 0.0 {
         ((h as f32 * cfg.border_frac) as usize).max(1)
@@ -732,7 +936,11 @@ pub fn extract_artifact_mask(lum: &GrayImageF32, cfg: &ArtifactExtractConfig) ->
     }
 
     let hi = percentile_f32(&valid_vals, cfg.percentile);
-    let thr = cfg.threshold_min.max(hi * cfg.threshold_frac);
+    let base_thr = cfg.threshold_min.max(hi * cfg.threshold_frac);
+    let thr = match dog_otsu_thr {
+        Some(ot) => base_thr.max(ot),
+        None => base_thr,
+    };
 
     let mut raw_mask = BinaryMask::zeros(w, h);
     for y in by..y_end {
@@ -1556,5 +1764,87 @@ mod tests {
         assert_eq!(mask_hash_fnv1a(&a), mask_hash_fnv1a(&b));
         b.set(10, 10, true);
         assert_ne!(mask_hash_fnv1a(&a), mask_hash_fnv1a(&b));
+    }
+
+    #[test]
+    fn test_dog_depool_separates_four_parallel_bars_in_pooled_ink() {
+        // Synthetic pooled-ink torture test: 4 closely spaced dark parallel horizontal bars
+        // (3px thick, 4px gap) sitting inside a darkish pooled ink halo (lum = 75) on bright
+        // ceramic substrate (lum = 230). Without DoG, standard extraction fuses all 4 bars into
+        // a single solid blob; with DoG (--dog), all 4 bars separate cleanly into 4 ridges.
+        let w = 128usize;
+        let h = 128usize;
+        let mut lum = GrayImageF32::from_vec(w, h, vec![230.0; w * h]);
+        // Broad darkish pooled ink halo around the bars (typical underglaze bleed)
+        for y in 42..86 {
+            for x in 34..94 {
+                lum.set(x, y, 75.0);
+            }
+        }
+        // 4 dark parallel horizontal bars inside the pooled region: y = 48..51, 55..58, 62..65, 69..72
+        let bar_ys = [48usize, 55, 62, 69];
+        let gap_ys = [52usize, 59, 66];
+        for &by in &bar_ys {
+            for y in by..(by + 3) {
+                for x in 40..88 {
+                    lum.set(x, y, 18.0);
+                }
+            }
+        }
+
+        // Verify raw extraction fuses the gaps between bars into a blob
+        let raw_mask = extract_artifact_mask(&lum, &ArtifactExtractConfig::default());
+        for &gy in &gap_ys {
+            assert!(
+                raw_mask.get(64, gy),
+                "expected pooled gap at y={gy} to fuse without DoG"
+            );
+        }
+
+        // Verify DoG ridge output is dark on all 4 bars and bright in gaps & outer background
+        let dog_lum = apply_dog_depool(&lum, 1.2, 12.0);
+        for &by in &bar_ys {
+            assert!(
+                dog_lum.get(64, by + 1) < 175.0,
+                "bar center at y={} should be dark ridge, got {}",
+                by + 1,
+                dog_lum.get(64, by + 1)
+            );
+        }
+        for &gy in &gap_ys {
+            assert!(
+                dog_lum.get(64, gy) > 200.0,
+                "gap at y={gy} should be suppressed by DoG, got {}",
+                dog_lum.get(64, gy)
+            );
+        }
+        assert!(dog_lum.get(6, 6) > 240.0, "outer background should stay white");
+
+        // Verify artifact mask with DoG separates all 4 parallel bars cleanly
+        let dog_cfg = ArtifactExtractConfig {
+            dog: true,
+            dog_sigma_small: 1.2,
+            dog_sigma_large: 12.0,
+            ..Default::default()
+        };
+        let dog_mask = extract_artifact_mask(&lum, &dog_cfg);
+        for &by in &bar_ys {
+            assert!(
+                dog_mask.get(64, by + 1),
+                "bar at y={} should be foreground under DoG",
+                by + 1
+            );
+        }
+        for &gy in &gap_ys {
+            assert!(
+                !dog_mask.get(64, gy),
+                "gap at y={gy} should be cleanly separated under DoG"
+            );
+        }
+
+        // Also verify flat blank image returns uniform 255.0
+        let flat = GrayImageF32::from_vec(32, 32, vec![180.0; 32 * 32]);
+        let flat_dog = apply_dog_depool(&flat, 1.2, 12.0);
+        assert!(flat_dog.data.iter().all(|&v| (v - 255.0).abs() < 1e-4));
     }
 }

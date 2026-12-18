@@ -2,6 +2,24 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.13.0] - 2026-12-18
+
+### Added
+- **Difference-of-Gaussians (DoG) Stroke De-Pooling (`--dog` / `--ridge`)** (`rust/src/preprocess.rs`, `codh.rs`, `parts.rs`, `segment.rs`, `window_scan.rs`, `components.rs`, `main.rs`, `rust_bridge.py`):
+  - Added `PreprocessConfig` (`dog`, `dog_sigma_small = 1.2`, `dog_sigma_large = 12.0`) and `apply_dog_depool` in `preprocess.rs`: inverts grayscale luminance (`255 - gray`), computes fast separable Gaussian blurs at `sigma_small` and `sigma_large`, takes positive ridge response `(blur_small - blur_large).max(0.0)`, normalizes `[0, max]` to `[0, 255]`, and inverts back to standard dark-ink-on-white grayscale so existing Otsu/adaptive thresholding, skeletonization, `--save-mask`, and Voronoi isolation work seamlessly while separating closely spaced parallel strokes inside pooled ink blobs.
+  - Exposed `--dog` (alias `--ridge`), `--dog-sigma-small`, and `--dog-sigma-large` across **`match-codh`**, **`match-parts`**, **`segment-scan`**, **`window-scan`**, and **`components`**, plus `dog: bool = False` in the Python bridge wrappers (`rust_bridge.py`).
+- **Corpus Book-Frequency Filter (`--min-book-freq <N>`)** (`rust/src/codh.rs`, `parts.rs`, `main.rs`, `rust_bridge.py`):
+  - Counts distinct source books/ZIPs per Unicode headword before scoring and filters out entries appearing in fewer than `N` distinct books (`N > 1`), logging `min_book_freq=N -> kept X/Y entries across Z headwords` and emitting `min_book_freq`, `entries_before_freq_filter`, and `headwords_kept` in JSON reports.
+  - Exposed `min_book_freq: int = 0` in Python `run_rust_match_codh` (`match_codh`) and `match_parts_codh`.
+- **Balanced Per-Character Galleries (`--per-char <K>`) & Standard CJK Variant Expansion (`--expand-variants`)** (`rust/src/codh.rs`, `variants.rs`, `main.rs`, `rust_bridge.py`):
+  - Added `--per-char <K>` on `match-codh`: collects up to `K` top-scoring entries per distinct headword, orders headwords by their best hit's score, and emits a contiguous character-grouped result list & contact sheet (defaulting effective `--top` and `--sheet-limit` to fit all `matched_chars * K` slots when used with `--chars` unless explicitly capped) so noisy candidates never monopolize contact-sheet slots.
+  - Added `--expand-variants` on `match-codh` and `match-parts` (and `expand_variants: bool = False` in `rust_bridge.py`) backed by an enriched standard CJK orthographic/Kangxi/traditional/simplified variant table (`為↔爲↔为`, `雞↔鷄↔鶏↔鸡`, `寶↔寳↔宝`, `德↔悳↔惪`, `鼎↔鼑`, `彝↔彞↔彜`, `尊↔罇`, `作↔乍`, `冉↔冄`, `眾↔衆↔众`, `群↔羣`, `峰↔峯`, `裡↔裏`, `高↔髙`, `關↔関↔关`, `龜↔亀↔龟`, `齊↔斉↔齐`, etc.), cleanly logging the expanded character set.
+- **Upgraded 5-Stage Epigraphic Identification Workflow & Paleographic Radical Confusion Guide** (`README.md`):
+  - Documented Stage 1B/2B pooled-ink DoG de-pooling & `--min-book-freq`, Stage 3B topological sub-glyph matching (`components --dog --keep`), a compact generic archaic-script radical confusion table, Stage 4 balanced multi-variant verification (`--per-char --expand-variants`), and Stage 5 phrase, bronze-catalogue, companion-variant, and same-dictionary targeted scanning guidance.
+
+### Changed
+- **Woodblock `--max-fill` Documentation Defaults (`README.md`):** Updated `segment-scan` workflow examples from `--max-fill 0.35`/`0.48`/`0.50` to `--max-fill 0.60` (matching the `0.65` Rust default) so thick-cut woodblock entries are never accidentally dropped.
+
 ## [0.12.0] - 2026-12-18
 
 ### Added

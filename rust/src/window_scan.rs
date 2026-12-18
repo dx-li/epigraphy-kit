@@ -7,7 +7,7 @@
 //! thinned-density descriptors once per surviving window across all queries, and applies
 //! per-page IoU Non-Maximum Suppression (NMS).
 
-use crate::codh::extract_query_mask_from_path;
+use crate::codh::extract_query_mask_from_path_with_preprocess;
 use crate::descriptor::{
     build_query_descriptor_set, compute_descriptor_from_canvas,
     compute_full_descriptor_from_canvas, dot_245, prepare_skeleton_and_thick,
@@ -17,7 +17,7 @@ use crate::descriptor::{
 use crate::features::ChamferGrid;
 use crate::preprocess::{
     extract_grayscale, extract_woodblock_page_ink, load_image_path, tight_bbox, BBox,
-    BinarizeConfig, BinaryMask, GrayImageF32,
+    BinarizeConfig, BinaryMask, GrayImageF32, PreprocessConfig,
 };
 use crate::segment::{
     collect_page_images, remove_grid_lines, slice_pages_1based, InkPolarity, NormalizedCropBox,
@@ -156,6 +156,7 @@ pub struct WindowScanConfig {
     pub min_vline_px: usize,
     pub descriptor: DescriptorConfig,
     pub binarize: BinarizeConfig,
+    pub preprocess: PreprocessConfig,
 }
 
 impl Default for WindowScanConfig {
@@ -190,6 +191,7 @@ impl Default for WindowScanConfig {
             min_vline_px: 70,
             descriptor: DescriptorConfig::default(),
             binarize: BinarizeConfig::default(),
+            preprocess: PreprocessConfig::default(),
         }
     }
 }
@@ -256,6 +258,8 @@ pub struct WindowScanReport {
     pub mirror: bool,
     #[serde(default)]
     pub preserve_aspect: bool,
+    #[serde(default)]
+    pub dog: bool,
     #[serde(default)]
     pub angles: Vec<f32>,
     #[serde(default)]
@@ -631,6 +635,7 @@ pub fn scan_woodblock_windows(
 ) -> Result<WindowScanReport> {
     let t0 = Instant::now();
     cfg.descriptor.validate_weights()?;
+    cfg.preprocess.validate()?;
     if query_paths.is_empty() {
         return Err(anyhow!("provide at least one --query glyph image"));
     }
@@ -665,7 +670,12 @@ pub fn scan_woodblock_windows(
     let mut queries: Vec<(PathBuf, String, QueryDescriptorSet)> =
         Vec::with_capacity(query_paths.len());
     for qp in query_paths {
-        let qmask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
+        let qmask = extract_query_mask_from_path_with_preprocess(
+            qp,
+            cfg.color_query,
+            &cfg.binarize,
+            &cfg.preprocess,
+        )?;
         let qdesc =
             build_query_descriptor_set(&qmask, &cfg.descriptor, cfg.mirror, &effective_angles)
                 .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
@@ -902,6 +912,7 @@ pub fn scan_woodblock_windows(
         polarity: cfg.polarity.as_str().to_string(),
         mirror: cfg.mirror,
         preserve_aspect: cfg.descriptor.preserve_aspect,
+        dog: cfg.preprocess.dog,
         angles: effective_angles,
         chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,

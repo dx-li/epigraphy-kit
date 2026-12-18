@@ -24,12 +24,13 @@ use epigraphy_core::parts::{
     PartAspectMode, PartsScanConfig, DEFAULT_PARTS_SPEC,
 };
 use epigraphy_core::preprocess::{
-    binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, ThinningMethod,
+    binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, PreprocessConfig, ThinningMethod,
 };
 use epigraphy_core::segment::{
     load_headword_manifest, render_segment_contact_sheets, scan_woodblock_segments, InkPolarity,
     NormalizedCropBox, SegmentScanConfig,
 };
+use epigraphy_core::variants::expand_variants_ordered;
 use epigraphy_core::window_scan::{
     parse_scales, render_window_contact_sheets, scan_woodblock_windows, WindowScanConfig,
 };
@@ -147,24 +148,42 @@ enum Commands {
         /// Scoring register mode.
         #[arg(long, value_enum, default_value_t = ModeArg::Balanced)]
         mode: ModeArg,
-        /// Number of top matches to return.
-        #[arg(long, default_value_t = 50)]
-        top: usize,
+        /// Number of top matches to return (default: 50, or all matched_chars * --per-char when --per-char > 0 with --chars).
+        #[arg(long)]
+        top: Option<usize>,
         /// Maximum variants per Unicode character (0 disables deduplication).
         #[arg(long, default_value_t = 2)]
         max_per_char: usize,
+        /// Balanced per-character gallery quota: collect up to K top entries per distinct headword, grouped by character (0 = disabled).
+        #[arg(long, default_value_t = 0)]
+        per_char: usize,
+        /// Filter out CODH entries whose headword appears in fewer than N distinct source books/ZIPs (0 or 1 = disabled).
+        #[arg(long, default_value_t = 0)]
+        min_book_freq: usize,
         /// Optional target CJK character pool string.
         #[arg(long)]
         chars: Option<String>,
         /// Optional UTF-8 text file containing candidate CJK characters.
         #[arg(long)]
         chars_file: Option<PathBuf>,
+        /// Expand --chars / --chars-file using standard CJK orthographic/Kangxi/traditional/simplified variant groups.
+        #[arg(long)]
+        expand_variants: bool,
         /// Optional expected calibration character to report rank for.
         #[arg(long)]
         expected: Option<String>,
         /// Use min(R,G,B) binarization for vermilion red seal queries.
         #[arg(long)]
         color_query: bool,
+        /// Apply Difference-of-Gaussians (DoG) stroke ridge de-pooling to query before thresholding.
+        #[arg(long, alias = "ridge")]
+        dog: bool,
+        /// Small Gaussian sigma for DoG stroke de-pooling (default: 1.2).
+        #[arg(long, default_value_t = 1.2)]
+        dog_sigma_small: f32,
+        /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
+        #[arg(long, default_value_t = 12.0)]
+        dog_sigma_large: f32,
         /// Score every candidate against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
@@ -216,9 +235,9 @@ enum Commands {
         /// Number of columns in `--sheet-out` contact sheet (default: 6).
         #[arg(long, default_value_t = 6)]
         sheet_cols: usize,
-        /// Maximum hits to render in `--sheet-out` contact sheet (default: 48).
-        #[arg(long, default_value_t = 48)]
-        sheet_limit: usize,
+        /// Maximum hits to render in `--sheet-out` contact sheet (default: 48, or all selected hits when --per-char > 0).
+        #[arg(long)]
+        sheet_limit: Option<usize>,
     },
 
     /// Multi-part / sub-component CODH Tensho ZIP matcher with sliding alignment and robust (N-1)-of-N aggregation.
@@ -262,18 +281,33 @@ enum Commands {
         /// Number of distinct donor characters to report per part in `per_part_top` (default: 15).
         #[arg(long, default_value_t = 15)]
         per_part_top: usize,
+        /// Filter out CODH entries whose headword appears in fewer than N distinct source books/ZIPs (0 or 1 = disabled).
+        #[arg(long, default_value_t = 0)]
+        min_book_freq: usize,
         /// Optional target CJK character pool string.
         #[arg(long)]
         chars: Option<String>,
         /// Optional UTF-8 text file containing candidate CJK characters.
         #[arg(long)]
         chars_file: Option<PathBuf>,
+        /// Expand --chars / --chars-file using standard CJK orthographic/Kangxi/traditional/simplified variant groups.
+        #[arg(long)]
+        expand_variants: bool,
         /// Optional expected calibration character (variant-alias aware).
         #[arg(long)]
         expected: Option<String>,
         /// Use min(R,G,B) binarization for vermilion red seal queries.
         #[arg(long)]
         color_query: bool,
+        /// Apply Difference-of-Gaussians (DoG) stroke ridge de-pooling to query before thresholding.
+        #[arg(long, alias = "ridge")]
+        dog: bool,
+        /// Small Gaussian sigma for DoG stroke de-pooling (default: 1.2).
+        #[arg(long, default_value_t = 1.2)]
+        dog_sigma_small: f32,
+        /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
+        #[arg(long, default_value_t = 12.0)]
+        dog_sigma_large: f32,
         /// Score every candidate against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
@@ -378,6 +412,15 @@ enum Commands {
         /// Use min(R,G,B) binarization for vermilion red seal queries.
         #[arg(long)]
         color_query: bool,
+        /// Apply Difference-of-Gaussians (DoG) stroke ridge de-pooling to query before thresholding.
+        #[arg(long, alias = "ridge")]
+        dog: bool,
+        /// Small Gaussian sigma for DoG stroke de-pooling (default: 1.2).
+        #[arg(long, default_value_t = 1.2)]
+        dog_sigma_small: f32,
+        /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
+        #[arg(long, default_value_t = 12.0)]
+        dog_sigma_large: f32,
         /// Score every component against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
@@ -520,6 +563,15 @@ enum Commands {
         /// Use min(R,G,B) binarization for vermilion red seal queries.
         #[arg(long)]
         color_query: bool,
+        /// Apply Difference-of-Gaussians (DoG) stroke ridge de-pooling to query before thresholding.
+        #[arg(long, alias = "ridge")]
+        dog: bool,
+        /// Small Gaussian sigma for DoG stroke de-pooling (default: 1.2).
+        #[arg(long, default_value_t = 1.2)]
+        dog_sigma_small: f32,
+        /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
+        #[arg(long, default_value_t = 12.0)]
+        dog_sigma_large: f32,
         /// Score every window against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
@@ -575,6 +627,15 @@ enum Commands {
         /// Disable local background subtraction and use legacy global Otsu thresholding.
         #[arg(long)]
         global_threshold: bool,
+        /// Apply Difference-of-Gaussians (DoG) stroke ridge de-pooling before thresholding.
+        #[arg(long, alias = "ridge")]
+        dog: bool,
+        /// Small Gaussian sigma for DoG stroke de-pooling (default: 1.2).
+        #[arg(long, default_value_t = 1.2)]
+        dog_sigma_small: f32,
+        /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
+        #[arg(long, default_value_t = 12.0)]
+        dog_sigma_large: f32,
         /// Use vermilion-aware `min(R,G,B)` intensity instead of grayscale luma.
         #[arg(long)]
         color_ink: bool,
@@ -665,7 +726,11 @@ fn parse_crop_box(spec: &str) -> Result<NormalizedCropBox> {
     )
 }
 
-fn load_char_pool(chars: Option<&str>, chars_file: Option<&Path>) -> Result<Option<HashSet<char>>> {
+fn load_char_pool(
+    chars: Option<&str>,
+    chars_file: Option<&Path>,
+    expand_variants: bool,
+) -> Result<Option<HashSet<char>>> {
     let mut raw = String::new();
     if let Some(c) = chars {
         raw.push_str(c);
@@ -675,11 +740,30 @@ fn load_char_pool(chars: Option<&str>, chars_file: Option<&Path>) -> Result<Opti
             .with_context(|| format!("failed to read chars file: {}", p.display()))?;
         raw.push_str(&content);
     }
-    let set: HashSet<char> = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    if set.is_empty() {
-        Ok(None)
+    let mut ordered_in: Vec<char> = Vec::new();
+    let mut seen_in: HashSet<char> = HashSet::new();
+    for ch in raw.chars().filter(|c| !c.is_whitespace()) {
+        if seen_in.insert(ch) {
+            ordered_in.push(ch);
+        }
+    }
+    if ordered_in.is_empty() {
+        return Ok(None);
+    }
+    if expand_variants {
+        let expanded = expand_variants_ordered(&ordered_in);
+        let preview: String = expanded.iter().take(64).collect();
+        let suffix = if expanded.len() > 64 { "..." } else { "" };
+        println!(
+            "expand_variants: {} -> {} chars [{}{}]",
+            ordered_in.len(),
+            expanded.len(),
+            preview,
+            suffix
+        );
+        Ok(Some(expanded.into_iter().collect()))
     } else {
-        Ok(Some(set))
+        Ok(Some(seen_in))
     }
 }
 
@@ -869,10 +953,16 @@ fn main() -> Result<()> {
             mode,
             top,
             max_per_char,
+            per_char,
+            min_book_freq,
             chars,
             chars_file,
+            expand_variants,
             expected,
             color_query,
+            dog,
+            dog_sigma_small,
+            dog_sigma_large,
             mirror,
             preserve_aspect,
             stretch,
@@ -896,12 +986,24 @@ fn main() -> Result<()> {
             let _ = (preserve_aspect, dedup_identical);
             let effective_preserve_aspect = if multi_aspect { true } else { !stretch };
             let effective_dedup = !no_dedup;
-            let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
+            let pool = load_char_pool(chars.as_deref(), chars_file.as_deref(), expand_variants)?;
             let parsed_angles = parse_angles(&angles)?;
+            let effective_top = match top {
+                Some(t) => t,
+                None if per_char > 0 && pool.is_some() => 0,
+                None => 50,
+            };
+            let effective_sheet_limit = match sheet_limit {
+                Some(lim) => lim,
+                None if per_char > 0 => 0,
+                None => 48,
+            };
             let mut cfg = CodhScanConfig {
                 mode: mode.into(),
-                top_k: top,
+                top_k: effective_top,
                 max_per_char,
+                per_char,
+                min_book_freq,
                 color_query,
                 mirror,
                 multi_aspect,
@@ -909,6 +1011,11 @@ fn main() -> Result<()> {
                 dedup_identical: effective_dedup,
                 zscore_books,
                 save_mask,
+                preprocess: PreprocessConfig {
+                    dog,
+                    dog_sigma_small,
+                    dog_sigma_large,
+                },
                 ..Default::default()
             };
             cfg.descriptor.thinning = thinning.into();
@@ -922,6 +1029,15 @@ fn main() -> Result<()> {
                 let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
                 let report =
                     scan_codh_zips(single_query, &zips, pool.as_ref(), expected_ch, &cfg)?;
+                if report.min_book_freq > 1 {
+                    println!(
+                        "min_book_freq={} -> kept {}/{} entries across {} headwords",
+                        report.min_book_freq,
+                        report.scanned_entries,
+                        report.entries_before_freq_filter,
+                        report.headwords_kept
+                    );
+                }
                 let aspect_label = if report.multi_aspect {
                     "multi"
                 } else if report.preserve_aspect {
@@ -930,7 +1046,7 @@ fn main() -> Result<()> {
                     "stretch"
                 };
                 println!(
-                    "Scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, chamfer={:.2}, zscore={}, w={:.2}/{:.2}]",
+                    "Scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, dog={}, per_char={}, chamfer={:.2}, zscore={}, w={:.2}/{:.2}]",
                     report.scanned_entries,
                     report.valid_glyphs,
                     report.filtered_out,
@@ -940,6 +1056,8 @@ fn main() -> Result<()> {
                     report.mode,
                     report.mirror,
                     aspect_label,
+                    report.dog,
+                    report.per_char,
                     report.chamfer_weight,
                     report.zscore_books,
                     report.top_weight,
@@ -998,8 +1116,8 @@ fn main() -> Result<()> {
                     println!("Saved JSON report -> {}", jp.display());
                 }
                 if let Some(sp) = &sheet_out {
-                    let slice = if sheet_limit > 0 {
-                        &report.matches[..report.matches.len().min(sheet_limit)]
+                    let slice = if effective_sheet_limit > 0 {
+                        &report.matches[..report.matches.len().min(effective_sheet_limit)]
                     } else {
                         &report.matches[..]
                     };
@@ -1015,6 +1133,15 @@ fn main() -> Result<()> {
                     &expected_chars,
                     &cfg,
                 )?;
+                if report.min_book_freq > 1 {
+                    println!(
+                        "min_book_freq={} -> kept {}/{} entries across {} headwords",
+                        report.min_book_freq,
+                        report.scanned_entries,
+                        report.entries_before_freq_filter,
+                        report.headwords_kept
+                    );
+                }
                 let aspect_label = if report.multi_aspect {
                     "multi"
                 } else if report.preserve_aspect {
@@ -1023,7 +1150,7 @@ fn main() -> Result<()> {
                     "stretch"
                 };
                 println!(
-                    "Batch-scanned {} CODH entries across {} queries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, chamfer={:.2}, zscore={}, w={:.2}/{:.2}]",
+                    "Batch-scanned {} CODH entries across {} queries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, dog={}, per_char={}, chamfer={:.2}, zscore={}, w={:.2}/{:.2}]",
                     report.scanned_entries,
                     report.results.len(),
                     report.valid_glyphs,
@@ -1033,6 +1160,8 @@ fn main() -> Result<()> {
                     report.mode,
                     report.mirror,
                     aspect_label,
+                    report.dog,
+                    report.per_char,
                     report.chamfer_weight,
                     report.zscore_books,
                     report.top_weight,
@@ -1099,8 +1228,12 @@ fn main() -> Result<()> {
                     println!("Saved batch JSON report -> {}", jp.display());
                 }
                 if let Some(sp) = &sheet_out {
-                    let written =
-                        render_codh_contact_sheets(&report, sp, sheet_cols, sheet_limit)?;
+                    let written = render_codh_contact_sheets(
+                        &report,
+                        sp,
+                        sheet_cols,
+                        effective_sheet_limit,
+                    )?;
                     for wp in written {
                         println!("Saved contact sheet -> {}", wp.display());
                     }
@@ -1122,10 +1255,15 @@ fn main() -> Result<()> {
             top,
             max_per_char,
             per_part_top,
+            min_book_freq,
             chars,
             chars_file,
+            expand_variants,
             expected,
             color_query,
+            dog,
+            dog_sigma_small,
+            dog_sigma_large,
             mirror,
             part_aspect,
             preserve_aspect,
@@ -1151,7 +1289,7 @@ fn main() -> Result<()> {
             };
             let effective_preserve_aspect = effective_part_aspect != PartAspectMode::Stretch;
             let effective_dedup = !no_dedup;
-            let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
+            let pool = load_char_pool(chars.as_deref(), chars_file.as_deref(), expand_variants)?;
             let parsed_parts = parse_part_boxes(&parts)?;
             let parsed_weights = match part_weights.as_deref() {
                 Some(spec) => parse_part_weights(spec, parsed_parts.len())?,
@@ -1176,9 +1314,15 @@ fn main() -> Result<()> {
                 zscore_books,
                 top_k: top,
                 max_per_char,
+                min_book_freq,
                 per_part_top_k: per_part_top,
                 thinning: thinning.into(),
                 save_mask,
+                preprocess: PreprocessConfig {
+                    dog,
+                    dog_sigma_small,
+                    dog_sigma_large,
+                },
                 ..Default::default()
             };
 
@@ -1187,8 +1331,17 @@ fn main() -> Result<()> {
                 let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
                 let report =
                     scan_codh_parts(single_query, &zips, pool.as_ref(), expected_ch, &cfg)?;
+                if report.min_book_freq > 1 {
+                    println!(
+                        "min_book_freq={} -> kept {}/{} entries across {} headwords",
+                        report.min_book_freq,
+                        report.scanned_entries,
+                        report.entries_before_freq_filter,
+                        report.headwords_kept
+                    );
+                }
                 println!(
-                    "Part-scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, aspect={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
+                    "Part-scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, aspect={}, dog={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
                     report.scanned_entries,
                     report.valid_glyphs,
                     report.filtered_out,
@@ -1198,6 +1351,7 @@ fn main() -> Result<()> {
                     report.parts.len(),
                     report.agg,
                     report.part_aspect,
+                    report.dog,
                     report.drop_worst,
                     report.slide_tol,
                     report.chamfer_weight,
@@ -1284,8 +1438,17 @@ fn main() -> Result<()> {
                     &expected_chars,
                     &cfg,
                 )?;
+                if report.min_book_freq > 1 {
+                    println!(
+                        "min_book_freq={} -> kept {}/{} entries across {} headwords",
+                        report.min_book_freq,
+                        report.scanned_entries,
+                        report.entries_before_freq_filter,
+                        report.headwords_kept
+                    );
+                }
                 println!(
-                    "Batch part-scanned {} CODH entries across {} queries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, aspect={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
+                    "Batch part-scanned {} CODH entries across {} queries ({} valid, {} filtered) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, aspect={}, dog={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
                     report.scanned_entries,
                     report.results.len(),
                     report.valid_glyphs,
@@ -1295,6 +1458,7 @@ fn main() -> Result<()> {
                     report.parts.len(),
                     report.agg,
                     report.part_aspect,
+                    report.dog,
                     report.drop_worst,
                     report.slide_tol,
                     report.chamfer_weight,
@@ -1512,6 +1676,9 @@ fn main() -> Result<()> {
             mode,
             top,
             color_query,
+            dog,
+            dog_sigma_small,
+            dog_sigma_large,
             mirror,
             preserve_aspect,
             stretch,
@@ -1566,6 +1733,11 @@ fn main() -> Result<()> {
                 page_to,
                 max_per_page,
                 polarity: polarity.into(),
+                preprocess: PreprocessConfig {
+                    dog,
+                    dog_sigma_small,
+                    dog_sigma_large,
+                },
                 ..Default::default()
             };
             cfg.descriptor.top_weight = top_weight;
@@ -1678,6 +1850,9 @@ fn main() -> Result<()> {
             polarity,
             mode,
             color_query,
+            dog,
+            dog_sigma_small,
+            dog_sigma_large,
             mirror,
             preserve_aspect,
             stretch,
@@ -1719,6 +1894,11 @@ fn main() -> Result<()> {
                 color_query,
                 mirror,
                 angles: parsed_angles,
+                preprocess: PreprocessConfig {
+                    dog,
+                    dog_sigma_small,
+                    dog_sigma_large,
+                },
                 ..Default::default()
             };
             cfg.descriptor.top_weight = top_weight;
@@ -1783,6 +1963,9 @@ fn main() -> Result<()> {
             threshold,
             local_bg,
             global_threshold,
+            dog,
+            dog_sigma_small,
+            dog_sigma_large,
             color_ink,
             min_area,
             cut_lines,
@@ -1811,6 +1994,9 @@ fn main() -> Result<()> {
             let cfg = ComponentConfig {
                 threshold,
                 local_bg: effective_local_bg,
+                dog,
+                dog_sigma_small,
+                dog_sigma_large,
                 color_ink,
                 min_area,
                 cut_lines: parsed_cuts,
@@ -1827,7 +2013,9 @@ fn main() -> Result<()> {
                 iso_out.as_deref(),
             )?;
 
-            let thr_mode = if report.local_bg {
+            let thr_mode = if report.dog {
+                "dog"
+            } else if report.local_bg {
                 "local-bg"
             } else if report.threshold_auto {
                 "auto-otsu"

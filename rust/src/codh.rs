@@ -9,6 +9,7 @@ use crate::features::{format_angle_short, ChamferGrid};
 use crate::preprocess::{
     binarize_glyph, extract_artifact_mask, extract_grayscale, extract_min_rgb, load_image_bytes,
     load_image_path, tight_bbox, ArtifactExtractConfig, BinarizeConfig, BinaryMask,
+    PreprocessConfig,
 };
 use crate::sheet::{
     draw_ascii_text, paste_tile_card, render_mask_skeleton_preview, resolve_query_sheet_path,
@@ -183,6 +184,136 @@ pub struct ExpectedRankInfo {
     pub angle: f32,
 }
 
+#[inline]
+pub(crate) fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Summary statistics from corpus book-frequency filtering (`--min-book-freq`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BookFreqFilterStats {
+    pub min_book_freq: usize,
+    pub total_entries_before: usize,
+    pub kept_entries: usize,
+    pub total_headwords_before: usize,
+    pub kept_headwords: usize,
+}
+
+/// Filter enumerated CODH ZIP members so only Unicode headwords appearing in at least
+/// `min_book_freq` distinct source books/ZIPs remain.
+///
+/// When `min_book_freq <= 1`, returns all members unchanged.
+pub fn filter_members_by_min_book_freq(
+    members_by_zip: Vec<(PathBuf, Vec<ParsedCodhMember>)>,
+    min_book_freq: usize,
+) -> (Vec<(PathBuf, Vec<ParsedCodhMember>)>, BookFreqFilterStats) {
+    let mut headword_books: HashMap<char, HashSet<String>> = HashMap::new();
+    let mut total_entries_before = 0usize;
+    for (_, members) in &members_by_zip {
+        total_entries_before += members.len();
+        for m in members {
+            let book_key = if m.book_id != "UNKNOWN" {
+                m.book_id.clone()
+            } else {
+                m.zip_path.to_string_lossy().to_string()
+            };
+            headword_books.entry(m.ch).or_default().insert(book_key);
+        }
+    }
+    let total_headwords_before = headword_books.len();
+
+    if min_book_freq <= 1 {
+        let stats = BookFreqFilterStats {
+            min_book_freq,
+            total_entries_before,
+            kept_entries: total_entries_before,
+            total_headwords_before,
+            kept_headwords: total_headwords_before,
+        };
+        return (members_by_zip, stats);
+    }
+
+    let kept_chars: HashSet<char> = headword_books
+        .into_iter()
+        .filter_map(|(ch, books)| (books.len() >= min_book_freq).then_some(ch))
+        .collect();
+    let kept_headwords = kept_chars.len();
+
+    let mut kept_entries = 0usize;
+    let filtered: Vec<(PathBuf, Vec<ParsedCodhMember>)> = members_by_zip
+        .into_iter()
+        .filter_map(|(zp, members)| {
+            let kept: Vec<ParsedCodhMember> = members
+                .into_iter()
+                .filter(|m| kept_chars.contains(&m.ch))
+                .collect();
+            if kept.is_empty() {
+                None
+            } else {
+                kept_entries += kept.len();
+                Some((zp, kept))
+            }
+        })
+        .collect();
+
+    let stats = BookFreqFilterStats {
+        min_book_freq,
+        total_entries_before,
+        kept_entries,
+        total_headwords_before,
+        kept_headwords,
+    };
+    (filtered, stats)
+}
+
+/// Group already-ranked CODH hits by Unicode headword, keeping up to `per_char` top-scoring
+/// entries per distinct headword, ordering headwords by their best entry's rank, and emitting
+/// a contiguous character-grouped list (capped at `top_k` when `top_k > 0`).
+pub fn select_balanced_per_char_hits(
+    hits: Vec<CodhHit>,
+    per_char: usize,
+    top_k: usize,
+) -> Vec<CodhHit> {
+    if per_char == 0 || hits.is_empty() {
+        return if top_k > 0 {
+            hits.into_iter().take(top_k).collect()
+        } else {
+            hits
+        };
+    }
+
+    let mut char_order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<CodhHit>> = HashMap::new();
+    for hit in hits {
+        let ch = hit.char.clone();
+        if let Some(bucket) = groups.get_mut(&ch) {
+            if bucket.len() < per_char {
+                bucket.push(hit);
+            }
+        } else {
+            char_order.push(ch.clone());
+            let mut bucket = Vec::with_capacity(per_char);
+            bucket.push(hit);
+            groups.insert(ch, bucket);
+        }
+    }
+
+    let total_est = char_order.len().saturating_mul(per_char);
+    let cap = if top_k > 0 { top_k.min(total_est) } else { total_est };
+    let mut out = Vec::with_capacity(cap);
+    for ch in char_order {
+        if let Some(bucket) = groups.remove(&ch) {
+            for hit in bucket {
+                out.push(hit);
+                if top_k > 0 && out.len() >= top_k {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Complete JSON-serializable report returned by `scan_codh_zips`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodhScanReport {
@@ -196,6 +327,8 @@ pub struct CodhScanReport {
     #[serde(default)]
     pub multi_aspect: bool,
     #[serde(default)]
+    pub dog: bool,
+    #[serde(default)]
     pub angles: Vec<f32>,
     #[serde(default)]
     pub chamfer_weight: f32,
@@ -205,6 +338,14 @@ pub struct CodhScanReport {
     pub dedup_identical: bool,
     #[serde(default)]
     pub zscore_books: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub min_book_freq: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub entries_before_freq_filter: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub headwords_kept: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub per_char: usize,
     #[serde(default)]
     pub duplicates_collapsed: usize,
     pub scanned_entries: usize,
@@ -239,6 +380,8 @@ pub struct CodhBatchScanReport {
     #[serde(default)]
     pub multi_aspect: bool,
     #[serde(default)]
+    pub dog: bool,
+    #[serde(default)]
     pub angles: Vec<f32>,
     #[serde(default)]
     pub chamfer_weight: f32,
@@ -248,6 +391,14 @@ pub struct CodhBatchScanReport {
     pub dedup_identical: bool,
     #[serde(default)]
     pub zscore_books: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub min_book_freq: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub entries_before_freq_filter: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub headwords_kept: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub per_char: usize,
     pub scanned_entries: usize,
     pub valid_glyphs: usize,
     pub filtered_out: usize,
@@ -262,6 +413,10 @@ pub struct CodhScanConfig {
     pub mode: MatchMode,
     pub top_k: usize,
     pub max_per_char: usize,
+    /// When `> 0`, emit a character-grouped balanced gallery with up to `per_char` top entries per distinct headword.
+    pub per_char: usize,
+    /// When `> 1`, filter out CODH entries whose Unicode headword appears in fewer than `min_book_freq` distinct books/ZIPs.
+    pub min_book_freq: usize,
     pub color_query: bool,
     /// When true, score every candidate against both original and horizontally mirrored (`反書`) query.
     pub mirror: bool,
@@ -284,6 +439,7 @@ pub struct CodhScanConfig {
     pub min_bbox_dim: usize,
     pub descriptor: DescriptorConfig,
     pub binarize: BinarizeConfig,
+    pub preprocess: PreprocessConfig,
 }
 
 impl Default for CodhScanConfig {
@@ -292,6 +448,8 @@ impl Default for CodhScanConfig {
             mode: MatchMode::Balanced,
             top_k: 50,
             max_per_char: 2,
+            per_char: 0,
+            min_book_freq: 0,
             color_query: false,
             mirror: false,
             multi_aspect: false,
@@ -307,6 +465,7 @@ impl Default for CodhScanConfig {
             min_bbox_dim: 8,
             descriptor: DescriptorConfig::default(),
             binarize: BinarizeConfig::default(),
+            preprocess: PreprocessConfig::default(),
         }
     }
 }
@@ -340,20 +499,48 @@ pub fn extract_query_mask_from_path(
     color_mode: bool,
     bin_cfg: &BinarizeConfig,
 ) -> Result<BinaryMask> {
+    extract_query_mask_from_path_with_preprocess(
+        query_path,
+        color_mode,
+        bin_cfg,
+        &PreprocessConfig::default(),
+    )
+}
+
+/// Extract query binary mask from an image file path with optional DoG stroke de-pooling.
+pub fn extract_query_mask_from_path_with_preprocess(
+    query_path: &Path,
+    color_mode: bool,
+    bin_cfg: &BinarizeConfig,
+    preprocess: &PreprocessConfig,
+) -> Result<BinaryMask> {
+    preprocess.validate()?;
     let img = load_image_path(query_path)?;
+    let mut bcfg = bin_cfg.clone();
+    if preprocess.dog {
+        bcfg.dog = true;
+        bcfg.dog_sigma_small = preprocess.dog_sigma_small;
+        bcfg.dog_sigma_large = preprocess.dog_sigma_large;
+    }
     if color_mode {
         let lum = extract_min_rgb(&img);
-        binarize_glyph(&lum, bin_cfg)
+        binarize_glyph(&lum, &bcfg)
             .ok_or_else(|| anyhow!("failed to binarize color query glyph: {}", query_path.display()))
     } else {
         let lum = extract_grayscale(&img);
-        let mask = extract_artifact_mask(&lum, &ArtifactExtractConfig::default());
+        let mut acfg = ArtifactExtractConfig::default();
+        if preprocess.dog {
+            acfg.dog = true;
+            acfg.dog_sigma_small = preprocess.dog_sigma_small;
+            acfg.dog_sigma_large = preprocess.dog_sigma_large;
+        }
+        let mask = extract_artifact_mask(&lum, &acfg);
         if mask.count_ones() >= 12 {
             Ok(mask)
         } else {
             // Fall back to min-RGB adaptive binarization for clean black-on-white query crops
             let lum_min = extract_min_rgb(&img);
-            binarize_glyph(&lum_min, bin_cfg)
+            binarize_glyph(&lum_min, &bcfg)
                 .ok_or_else(|| anyhow!("no foreground ink found in query: {}", query_path.display()))
         }
     }
@@ -393,12 +580,17 @@ pub fn scan_codh_zips(
         mirror: batch.mirror,
         preserve_aspect: batch.preserve_aspect,
         multi_aspect: batch.multi_aspect,
+        dog: batch.dog,
         angles: batch.angles,
         chamfer_weight: batch.chamfer_weight,
         top_weight: batch.top_weight,
         bot_weight: batch.bot_weight,
         dedup_identical: batch.dedup_identical,
         zscore_books: batch.zscore_books,
+        min_book_freq: batch.min_book_freq,
+        entries_before_freq_filter: batch.entries_before_freq_filter,
+        headwords_kept: batch.headwords_kept,
+        per_char: batch.per_char,
         duplicates_collapsed: single.duplicates_collapsed,
         scanned_entries: batch.scanned_entries,
         valid_glyphs: batch.valid_glyphs,
@@ -421,6 +613,7 @@ pub fn scan_codh_zips_batch(
 ) -> Result<CodhBatchScanReport> {
     let t0 = Instant::now();
     cfg.descriptor.validate_weights()?;
+    cfg.preprocess.validate()?;
     if query_paths.is_empty() {
         return Err(anyhow!("provide at least one --query glyph image"));
     }
@@ -450,7 +643,12 @@ pub fn scan_codh_zips_batch(
     let total_queries = query_paths.len();
     let mut prepared_queries: Vec<PreparedCodhQuery> = Vec::with_capacity(total_queries);
     for (q_idx, qp) in query_paths.iter().enumerate() {
-        let query_mask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
+        let query_mask = extract_query_mask_from_path_with_preprocess(
+            qp,
+            cfg.color_query,
+            &cfg.binarize,
+            &cfg.preprocess,
+        )?;
         let qname = qp
             .file_stem()
             .and_then(|s| s.to_str())
@@ -490,9 +688,8 @@ pub fn scan_codh_zips_batch(
     }
     let has_any_stretch = prepared_queries.iter().any(|q| q.desc_stretch.is_some());
 
-    // Phase 1: Enumerate all matching ZIP entries
-    let mut chunks: Vec<(PathBuf, Vec<ParsedCodhMember>)> = Vec::new();
-    let mut total_entries = 0usize;
+    // Phase 1: Enumerate all matching ZIP entries + optional corpus book-frequency filter
+    let mut members_by_zip: Vec<(PathBuf, Vec<ParsedCodhMember>)> = Vec::with_capacity(zip_paths.len());
 
     for zp in zip_paths {
         let file = File::open(zp)
@@ -529,8 +726,15 @@ pub fn scan_codh_zips_batch(
                 book_id,
             });
         }
-        total_entries += members.len();
-        let csize = cfg.chunk_size.max(1);
+        members_by_zip.push((zp.clone(), members));
+    }
+
+    let (filtered_by_zip, freq_stats) =
+        filter_members_by_min_book_freq(members_by_zip, cfg.min_book_freq);
+    let total_entries = freq_stats.kept_entries;
+    let csize = cfg.chunk_size.max(1);
+    let mut chunks: Vec<(PathBuf, Vec<ParsedCodhMember>)> = Vec::new();
+    for (zp, members) in filtered_by_zip {
         for slice in members.chunks(csize) {
             chunks.push((zp.clone(), slice.to_vec()));
         }
@@ -764,21 +968,31 @@ pub fn scan_codh_zips_batch(
                 None
             });
 
-            let mut selected = Vec::with_capacity(cfg.top_k.min(deduped_hits.len()));
-            let mut counts: HashMap<String, usize> = HashMap::new();
-            for hit in deduped_hits {
-                if cfg.max_per_char > 0 {
-                    let cnt = counts.entry(hit.char.clone()).or_insert(0);
-                    if *cnt >= cfg.max_per_char {
-                        continue;
+            let selected = if cfg.per_char > 0 {
+                select_balanced_per_char_hits(deduped_hits, cfg.per_char, cfg.top_k)
+            } else {
+                let cap = if cfg.top_k > 0 {
+                    cfg.top_k.min(deduped_hits.len())
+                } else {
+                    deduped_hits.len()
+                };
+                let mut out = Vec::with_capacity(cap);
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for hit in deduped_hits {
+                    if cfg.max_per_char > 0 {
+                        let cnt = counts.entry(hit.char.clone()).or_insert(0);
+                        if *cnt >= cfg.max_per_char {
+                            continue;
+                        }
+                        *cnt += 1;
                     }
-                    *cnt += 1;
+                    out.push(hit);
+                    if cfg.top_k > 0 && out.len() >= cfg.top_k {
+                        break;
+                    }
                 }
-                selected.push(hit);
-                if selected.len() >= cfg.top_k {
-                    break;
-                }
-            }
+                out
+            };
 
             QueryCodhResult {
                 query: pq.query_path.to_string_lossy().to_string(),
@@ -805,12 +1019,29 @@ pub fn scan_codh_zips_batch(
         mirror: cfg.mirror,
         preserve_aspect: primary_desc_cfg.preserve_aspect,
         multi_aspect: cfg.multi_aspect,
+        dog: cfg.preprocess.dog,
         angles: effective_angles,
         chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,
         bot_weight: cfg.descriptor.bot_weight,
         dedup_identical: cfg.dedup_identical,
         zscore_books: cfg.zscore_books,
+        min_book_freq: if cfg.min_book_freq > 1 {
+            cfg.min_book_freq
+        } else {
+            0
+        },
+        entries_before_freq_filter: if cfg.min_book_freq > 1 {
+            freq_stats.total_entries_before
+        } else {
+            0
+        },
+        headwords_kept: if cfg.min_book_freq > 1 {
+            freq_stats.kept_headwords
+        } else {
+            0
+        },
+        per_char: cfg.per_char,
         scanned_entries: total_entries,
         valid_glyphs,
         filtered_out,
@@ -1519,5 +1750,116 @@ mod tests {
         assert_eq!(written[1], dir.path().join("batch_sheet_q_cross.png"));
         assert!(written[0].exists());
         assert!(written[1].exists());
+    }
+
+    #[test]
+    fn test_filter_members_by_min_book_freq() {
+        let m = |zip: &str, book: &str, ch: char, id: &str| ParsedCodhMember {
+            zip_path: PathBuf::from(zip),
+            member: format!("{book}/U+{:04X}/{id}.png", ch as u32),
+            ch,
+            codepoint: format!("U+{:04X}", ch as u32),
+            book_id: book.to_string(),
+        };
+
+        // '富' appears in 3 distinct books (TE00001, TE00002, TE00003)
+        // '德' appears 4 times, but only in 1 book (TE00001) -> filtered out when min_book_freq=2
+        // '寶' appears in 2 distinct books (TE00001, TE00002) -> kept at 2, filtered at 3
+        let input = vec![
+            (
+                PathBuf::from("TE00001.zip"),
+                vec![
+                    m("TE00001.zip", "TE00001", '富', "01"),
+                    m("TE00001.zip", "TE00001", '德', "01"),
+                    m("TE00001.zip", "TE00001", '德', "02"),
+                    m("TE00001.zip", "TE00001", '德', "03"),
+                    m("TE00001.zip", "TE00001", '德', "04"),
+                    m("TE00001.zip", "TE00001", '寶', "01"),
+                ],
+            ),
+            (
+                PathBuf::from("TE00002.zip"),
+                vec![
+                    m("TE00002.zip", "TE00002", '富', "02"),
+                    m("TE00002.zip", "TE00002", '寶', "02"),
+                ],
+            ),
+            (
+                PathBuf::from("TE00003.zip"),
+                vec![m("TE00003.zip", "TE00003", '富', "03")],
+            ),
+        ];
+
+        // min_book_freq = 2 keeps '富' (3 books) and '寶' (2 books), drops '德' (1 book, 4 entries)
+        let (kept2, stats2) = filter_members_by_min_book_freq(input.clone(), 2);
+        assert_eq!(stats2.total_entries_before, 9);
+        assert_eq!(stats2.kept_entries, 5);
+        assert_eq!(stats2.total_headwords_before, 3);
+        assert_eq!(stats2.kept_headwords, 2);
+        let chars2: HashSet<char> = kept2
+            .iter()
+            .flat_map(|(_, v)| v.iter().map(|e| e.ch))
+            .collect();
+        assert!(chars2.contains(&'富'));
+        assert!(chars2.contains(&'寶'));
+        assert!(!chars2.contains(&'德'));
+
+        // min_book_freq = 3 keeps only '富' (3 entries across 1 headword)
+        let (kept3, stats3) = filter_members_by_min_book_freq(input, 3);
+        assert_eq!(stats3.kept_entries, 3);
+        assert_eq!(stats3.kept_headwords, 1);
+        assert!(kept3.iter().all(|(_, v)| v.iter().all(|e| e.ch == '富')));
+    }
+
+    #[test]
+    fn test_select_balanced_per_char_hits_prevents_monopolization() {
+        let mk_hit = |ch: &str, cp: &str, idx: usize, score: f32| CodhHit {
+            char: ch.to_string(),
+            codepoint: cp.to_string(),
+            book_id: "TE00001".to_string(),
+            book_name: "金石韻府".to_string(),
+            zip_path: "TE00001.zip".to_string(),
+            member: format!("{cp}_{idx}.png"),
+            score,
+            z_score: None,
+            full_score: score,
+            top_score: score,
+            bot_score: score,
+            aspect: 1.0,
+            mirrored: false,
+            angle: 0.0,
+            chamfer_score: None,
+            aliases: Vec::new(),
+            mask_hash: idx as u64,
+        };
+
+        // Noisy char 'A' has 10 high-scoring entries before 'B' and 'C' even appear
+        let mut hits = Vec::new();
+        for i in 0..10 {
+            hits.push(mk_hit("富", "U+5BCC", i, 0.95 - (i as f32) * 0.005));
+        }
+        hits.push(mk_hit("德", "U+5FB7", 10, 0.88));
+        hits.push(mk_hit("德", "U+5FB7", 11, 0.85));
+        hits.push(mk_hit("德", "U+5FB7", 12, 0.72));
+        hits.push(mk_hit("寶", "U+5BF6", 13, 0.86));
+        hits.push(mk_hit("寶", "U+5BF6", 14, 0.81));
+
+        // Sort descending by score (matching scan_codh_zips_batch)
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+        // per_char = 2, top_k = 0 (unlimited): should emit 2x'富', 2x'德', 2x'寶' in best-char order!
+        let balanced = select_balanced_per_char_hits(hits.clone(), 2, 0);
+        assert_eq!(balanced.len(), 6);
+        let chars: Vec<&str> = balanced.iter().map(|h| h.char.as_str()).collect();
+        assert_eq!(chars, vec!["富", "富", "德", "德", "寶", "寶"]);
+        assert!(balanced[0].score > balanced[1].score);
+        assert!(balanced[2].score > balanced[3].score);
+        assert!(balanced[4].score > balanced[5].score);
+
+        // With explicit top_k = 4, caps cleanly at first 4 grouped slots (2x'富', 2x'德')
+        let capped = select_balanced_per_char_hits(hits, 2, 4);
+        assert_eq!(capped.len(), 4);
+        let capped_chars: Vec<&str> = capped.iter().map(|h| h.char.as_str()).collect();
+        assert_eq!(capped_chars, vec!["富", "富", "德", "德"]);
     }
 }

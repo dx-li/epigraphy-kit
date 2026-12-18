@@ -4,11 +4,26 @@
 //! (e.g. `為↔爲↔为`, `舉↔擧↔举`, `寶↔寳↔宝`, `德↔悳`, `眞↔真`) so `--expected` rank checks never
 //! miss a corpus entry encoded under a distinct Unicode variant codepoint.
 
+use std::collections::HashSet;
+
 /// Equivalence groups of CJK paleographic / traditional / orthodox / simplified variants.
 pub const VARIANT_GROUPS: &[&str] = &[
     "為爲为",
+    "雞鷄鶏鸡",
     "舉擧举",
     "寶寳宝",
+    "德悳惪",
+    "作乍",
+    "鼎鼑",
+    "冉冄",
+    "彝彞彜",
+    "尊罇",
+    "眞真",
+    "眾衆众",
+    "群羣",
+    "峰峯",
+    "裡裏",
+    "高髙",
     "長长",
     "樂乐",
     "學学",
@@ -19,12 +34,10 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "營营",
     "瑩莹",
     "榮荣",
-    "德悳",
-    "眞真",
-    "國国",
+    "國囯国",
     "龍龙",
-    "龜龟",
-    "齊齐",
+    "龜亀龟",
+    "齊斉齐",
     "齋斋",
     "獻献",
     "壽寿",
@@ -35,9 +48,9 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "養养",
     "聖圣",
     "賢贤",
-    "豐丰",
+    "豐豊丰",
     "禮礼",
-    "靈灵",
+    "靈霊灵",
     "鑄铸",
     "鐘钟",
     "鑑鉴",
@@ -51,7 +64,7 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "鄉乡",
     "雙双",
     "雜杂",
-    "歸归",
+    "歸帰归",
     "無无",
     "書书",
     "會会",
@@ -61,7 +74,7 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "師师",
     "孫孙",
     "從从",
-    "聽听",
+    "聽聴听",
     "聲声",
     "聯联",
     "聰聪",
@@ -80,7 +93,6 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "當当",
     "畫画",
     "異异",
-    "眾众",
     "離离",
     "積积",
     "稱称",
@@ -94,10 +106,11 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "維维",
     "編编",
     "羅罗",
-    "藝艺",
+    "藝芸艺",
     "節节",
     "範范",
     "藥药",
+    "葉叶",
     "獲获",
     "號号",
     "蟲虫",
@@ -107,6 +120,7 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "觀观",
     "規规",
     "視视",
+    "親亲",
     "記记",
     "論论",
     "設设",
@@ -127,18 +141,26 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "貴贵",
     "資资",
     "賞赏",
+    "賜赐",
+    "贈赠",
     "贊赞",
+    "趙赵",
     "車车",
+    "軍军",
     "輝辉",
     "辭辞",
     "農农",
+    "運运",
     "達达",
     "進进",
     "遠远",
     "違违",
     "連连",
     "選选",
+    "適适",
     "遺遗",
+    "還还",
+    "邊边",
     "鄭郑",
     "鬱郁",
     "釋释",
@@ -147,14 +169,18 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "銀银",
     "錦锦",
     "錫锡",
+    "錢钱",
+    "鐵铁",
     "鎮镇",
     "鏡镜",
+    "鑿凿",
     "門门",
     "問问",
     "閒闲",
     "間间",
     "聞闻",
     "閣阁",
+    "關関关",
     "陽阳",
     "陰阴",
     "陸陆",
@@ -162,6 +188,8 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "隨随",
     "隱隐",
     "難难",
+    "雲云",
+    "電电",
     "靜静",
     "韋韦",
     "韻韵",
@@ -174,6 +202,7 @@ pub const VARIANT_GROUPS: &[&str] = &[
     "飛飞",
     "飯饭",
     "飲饮",
+    "館馆",
     "餘余",
     "馬马",
     "魚鱼",
@@ -336,6 +365,36 @@ pub fn canonical_variant(ch: char) -> char {
     ch
 }
 
+/// Expand an ordered list of CJK characters with all orthographic/Kangxi/traditional/simplified
+/// variants in [`VARIANT_GROUPS`], preserving deterministic order without duplicates.
+pub fn expand_variants_ordered(chars: &[char]) -> Vec<char> {
+    let mut seen: HashSet<char> = HashSet::with_capacity(chars.len() * 2);
+    let mut out: Vec<char> = Vec::with_capacity(chars.len() * 2);
+    for &ch in chars {
+        if seen.insert(ch) {
+            out.push(ch);
+        }
+        for alias in variant_aliases(ch) {
+            if seen.insert(alias) {
+                out.push(alias);
+            }
+        }
+    }
+    out
+}
+
+/// Expand a set of CJK characters with all variants in [`VARIANT_GROUPS`].
+pub fn expand_variant_set(pool: &HashSet<char>) -> HashSet<char> {
+    let mut out: HashSet<char> = HashSet::with_capacity(pool.len() * 2);
+    for &ch in pool {
+        out.insert(ch);
+        for alias in variant_aliases(ch) {
+            out.insert(alias);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,11 +404,28 @@ mod tests {
         assert!(chars_equivalent('為', '爲'));
         assert!(chars_equivalent('爲', '为'));
         assert!(chars_equivalent('為', '为'));
+        assert!(chars_equivalent('雞', '鷄'));
+        assert!(chars_equivalent('雞', '鶏'));
         assert!(chars_equivalent('舉', '擧'));
         assert!(chars_equivalent('寶', '寳'));
         assert!(chars_equivalent('寶', '宝'));
         assert!(chars_equivalent('德', '悳'));
+        assert!(chars_equivalent('德', '惪'));
+        assert!(chars_equivalent('作', '乍'));
+        assert!(chars_equivalent('鼎', '鼑'));
+        assert!(chars_equivalent('冉', '冄'));
+        assert!(chars_equivalent('彝', '彞'));
+        assert!(chars_equivalent('彝', '彜'));
+        assert!(chars_equivalent('尊', '罇'));
         assert!(chars_equivalent('眞', '真'));
+        assert!(chars_equivalent('眾', '衆'));
+        assert!(chars_equivalent('群', '羣'));
+        assert!(chars_equivalent('峰', '峯'));
+        assert!(chars_equivalent('裡', '裏'));
+        assert!(chars_equivalent('高', '髙'));
+        assert!(chars_equivalent('關', '関'));
+        assert!(chars_equivalent('龜', '亀'));
+        assert!(chars_equivalent('齊', '斉'));
         assert!(chars_equivalent('長', '长'));
         assert!(chars_equivalent('衡', '衡'));
         assert!(!chars_equivalent('為', '富'));
@@ -360,5 +436,30 @@ mod tests {
         assert!(aliases.contains(&'为'));
         assert_eq!(canonical_variant('爲'), '為');
         assert_eq!(canonical_variant('宝'), '寶');
+    }
+
+    #[test]
+    fn test_expand_variants_ordered_and_set() {
+        let input = vec!['為', '寶', '鼎', '木'];
+        let expanded = expand_variants_ordered(&input);
+        assert!(expanded.contains(&'為'));
+        assert!(expanded.contains(&'爲'));
+        assert!(expanded.contains(&'为'));
+        assert!(expanded.contains(&'寶'));
+        assert!(expanded.contains(&'寳'));
+        assert!(expanded.contains(&'宝'));
+        assert!(expanded.contains(&'鼎'));
+        assert!(expanded.contains(&'鼑'));
+        assert!(expanded.contains(&'木'));
+        assert_eq!(expanded.len(), 9);
+        // No duplicates
+        let uniq: HashSet<char> = expanded.iter().copied().collect();
+        assert_eq!(uniq.len(), expanded.len());
+
+        let set_in: HashSet<char> = ['雞', '德'].into_iter().collect();
+        let set_out = expand_variant_set(&set_in);
+        for expected in ['雞', '鷄', '鶏', '鸡', '德', '悳', '惪'] {
+            assert!(set_out.contains(&expected), "missing {expected}");
+        }
     }
 }

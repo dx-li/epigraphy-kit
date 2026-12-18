@@ -2,7 +2,7 @@
 //! removal, morphological dilation, box-size/fill/region/polarity filters, component
 //! extraction, and parallel `rayon` 4-orientation descriptor matching against query glyphs.
 
-use crate::codh::extract_query_mask_from_path;
+use crate::codh::extract_query_mask_from_path_with_preprocess;
 use crate::descriptor::{
     build_query_descriptor_set, compute_glyph_descriptor_with_chamfer, merge_multi_aspect_score,
     prepare_canvas_skeleton_and_thick, score_candidate_set, DescriptorConfig, MatchMode,
@@ -12,6 +12,7 @@ use crate::features::ChamferGrid;
 use crate::preprocess::{
     dilate_binary_box, extract_grayscale, extract_woodblock_page_ink, load_image_path,
     remove_dust_specks, tight_bbox, BBox, BinarizeConfig, BinaryMask, GrayImageF32,
+    PreprocessConfig,
 };
 use crate::sheet::{
     render_mask_skeleton_preview, render_woodblock_contact_sheet, resolve_query_sheet_path,
@@ -134,6 +135,7 @@ pub struct SegmentScanConfig {
     pub save_mask: Option<PathBuf>,
     pub descriptor: DescriptorConfig,
     pub binarize: BinarizeConfig,
+    pub preprocess: PreprocessConfig,
 }
 
 impl Default for SegmentScanConfig {
@@ -174,6 +176,7 @@ impl Default for SegmentScanConfig {
             save_mask: None,
             descriptor: DescriptorConfig::default(),
             binarize: BinarizeConfig::default(),
+            preprocess: PreprocessConfig::default(),
         }
     }
 }
@@ -287,6 +290,8 @@ pub struct SegmentScanReport {
     pub preserve_aspect: bool,
     #[serde(default)]
     pub multi_aspect: bool,
+    #[serde(default)]
+    pub dog: bool,
     #[serde(default)]
     pub merge_vgap: usize,
     #[serde(default)]
@@ -862,6 +867,7 @@ pub fn scan_woodblock_segments(
 ) -> Result<SegmentScanReport> {
     let t0 = Instant::now();
     cfg.descriptor.validate_weights()?;
+    cfg.preprocess.validate()?;
     if query_paths.is_empty() {
         return Err(anyhow!("provide at least one --query glyph image"));
     }
@@ -911,7 +917,12 @@ pub fn scan_woodblock_segments(
         Vec::with_capacity(query_paths.len());
     let total_queries = query_paths.len();
     for qp in query_paths {
-        let qmask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
+        let qmask = extract_query_mask_from_path_with_preprocess(
+            qp,
+            cfg.color_query,
+            &cfg.binarize,
+            &cfg.preprocess,
+        )?;
         let qname = qp
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1098,6 +1109,7 @@ pub fn scan_woodblock_segments(
         mirror: cfg.mirror,
         preserve_aspect: primary_desc_cfg.preserve_aspect,
         multi_aspect: cfg.multi_aspect,
+        dog: cfg.preprocess.dog,
         merge_vgap: cfg.merge_vgap,
         angles: effective_angles,
         chamfer_weight: cfg.descriptor.chamfer_weight,

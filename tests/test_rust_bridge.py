@@ -1491,6 +1491,94 @@ def test_v012_multi_query_match_codh_and_match_parts_bridge(tmp_path: Path) -> N
     assert (tmp_path / "parts_multi_q_cross_v012.png").is_file()
 
 
+@pytest.mark.skipif(not rust_bridge.has_rust_engine(), reason="epigraphy-rs release binary not built")
+def test_v0130_dog_min_book_freq_per_char_and_expand_variants_bridge(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    # 1. Pooled-ink 4-bar synthetic image for extract_components(dog=True)
+    yy, xx = np.mgrid[0:128, 0:128]
+    wash = np.exp(-0.5 * (((xx - 64.0) / 30.0) ** 2 + ((yy - 60.0) / 18.0) ** 2))
+    bg = np.clip(np.round(230.0 - 165.0 * wash), 0, 255).astype(np.uint8)
+    pooled = np.stack([bg, bg, bg], axis=-1)
+    for by in (48, 55, 62, 69):
+        pooled[by : by + 3, 40:88] = (18, 18, 18)
+    pooled_path = tmp_path / "pooled_bars_v013.png"
+    Image.fromarray(pooled, mode="RGB").save(pooled_path)
+
+    comp_no_dog = rust_bridge.extract_components(pooled_path, dog=False)
+    assert comp_no_dog["dog"] is False
+    assert comp_no_dog["component_count"] == 1
+
+    comp_dog = rust_bridge.extract_components(pooled_path, dog=True)
+    assert comp_dog["dog"] is True
+    assert comp_dog["component_count"] == 4
+
+    # 2. match_codh + match_parts_codh with dog, min_book_freq, per_char, expand_variants
+    def _make_glyph(arch: bool) -> bytes:
+        arr = np.full((64, 64), 242, dtype=np.uint8)
+        if arch:
+            arr[8:13, 10:54] = 20
+            arr[13:56, 10:15] = 20
+            arr[13:56, 49:54] = 20
+            arr[13:56, 30:34] = 20
+            arr[30:34, 16:48] = 20
+        else:
+            for i in range(10, 54):
+                arr[i, i : min(i + 5, 64)] = 20
+                arr[i, max(58 - i, 0) : max(63 - i, 0)] = 20
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="L").save(buf, format="PNG")
+        return buf.getvalue()
+
+    q1 = tmp_path / "q_v013.png"
+    q1.write_bytes(_make_glyph(True))
+
+    z1 = tmp_path / "TE00001_v013.zip"
+    z2 = tmp_path / "TE00002_v013.zip"
+    with zipfile.ZipFile(z1, "w") as zf:
+        zf.writestr("TE00001/characters/U+7232/001.png", _make_glyph(True))
+        zf.writestr("TE00001/characters/U+7232/002.png", _make_glyph(True))
+        zf.writestr("TE00001/characters/U+5BF6/001.png", _make_glyph(False))
+        zf.writestr("TE00001/characters/U+5FB7/001.png", _make_glyph(True))
+    with zipfile.ZipFile(z2, "w") as zf:
+        zf.writestr("TE00002/characters/U+7232/003.png", _make_glyph(True))
+        zf.writestr("TE00002/characters/U+5BF6/002.png", _make_glyph(False))
+
+    sheet_path = tmp_path / "codh_balanced_v013.png"
+    codh_res = rust_bridge.run_rust_match_codh(
+        q1,
+        [z1, z2],
+        dog=True,
+        min_book_freq=2,
+        chars="為宝德",
+        expand_variants=True,
+        per_char=2,
+        dedup_identical=False,
+        sheet_out=sheet_path,
+    )
+    assert codh_res["dog"] is True
+    assert codh_res["min_book_freq"] == 2
+    assert codh_res["per_char"] == 2
+    assert [m["char"] for m in codh_res["matches"]] == ["爲", "爲", "寶", "寶"]
+    assert sheet_path.is_file()
+
+    parts_res = rust_bridge.match_parts_codh(
+        q1,
+        [z1, z2],
+        dog=True,
+        min_book_freq=2,
+        chars="為宝德",
+        expand_variants=True,
+        angles="0",
+    )
+    assert parts_res["dog"] is True
+    assert parts_res["min_book_freq"] == 2
+    assert parts_res["headwords_kept"] == 2
+    assert all(m["char"] != "德" for m in parts_res["matches"])
+
+
+
 
 
 

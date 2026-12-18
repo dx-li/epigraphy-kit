@@ -12,8 +12,9 @@
 //! and native Rust contact sheets with per-part score readouts.
 
 use crate::codh::{
-    extract_query_mask_from_path, find_book_id, parse_codh_member, resolve_codh_book_label,
-    ParsedCodhMember,
+    extract_query_mask_from_path, extract_query_mask_from_path_with_preprocess,
+    filter_members_by_min_book_freq, find_book_id, is_zero_usize, parse_codh_member,
+    resolve_codh_book_label, ParsedCodhMember,
 };
 use crate::descriptor::{
     compute_descriptor_from_canvas, dot_245, prepare_canvas_skeleton_and_thick, DescriptorConfig,
@@ -24,7 +25,8 @@ use crate::features::{
 };
 use crate::preprocess::{
     binarize_glyph, extract_min_rgb, load_image_bytes, load_image_path, mask_hash_fnv1a,
-    remove_dust_specks, shift_f32, tight_bbox, BBox, BinarizeConfig, BinaryMask, ThinningMethod,
+    remove_dust_specks, shift_f32, tight_bbox, BBox, BinarizeConfig, BinaryMask, PreprocessConfig,
+    ThinningMethod,
 };
 use crate::sheet::{
     draw_ascii_text, paste_tile_card, render_mask_skeleton_preview, resolve_query_sheet_path,
@@ -352,6 +354,8 @@ pub struct PartsScanConfig {
     pub zscore_books: bool,
     pub top_k: usize,
     pub max_per_char: usize,
+    /// When `> 1`, filter out CODH entries whose Unicode headword appears in fewer than `min_book_freq` distinct books/ZIPs.
+    pub min_book_freq: usize,
     pub per_part_top_k: usize,
     pub thinning: ThinningMethod,
     pub save_mask: Option<PathBuf>,
@@ -362,6 +366,7 @@ pub struct PartsScanConfig {
     pub max_aspect: f32,
     pub min_bbox_dim: usize,
     pub binarize: BinarizeConfig,
+    pub preprocess: PreprocessConfig,
 }
 
 impl Default for PartsScanConfig {
@@ -385,6 +390,7 @@ impl Default for PartsScanConfig {
             zscore_books: false,
             top_k: 50,
             max_per_char: 2,
+            min_book_freq: 0,
             per_part_top_k: 15,
             thinning: ThinningMethod::ZhangSuen,
             save_mask: None,
@@ -395,6 +401,7 @@ impl Default for PartsScanConfig {
             max_aspect: 7.0,
             min_bbox_dim: 8,
             binarize: BinarizeConfig::default(),
+            preprocess: PreprocessConfig::default(),
         }
     }
 }
@@ -442,6 +449,7 @@ impl PartsScanConfig {
                 self.whole_weight
             ));
         }
+        self.preprocess.validate()?;
         validate_chamfer_weight(self.chamfer_weight)
     }
 
@@ -611,8 +619,16 @@ pub struct PartsScanReport {
     pub preserve_aspect: bool,
     #[serde(default)]
     pub part_aspect: String,
+    #[serde(default)]
+    pub dog: bool,
     pub dedup_identical: bool,
     pub zscore_books: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub min_book_freq: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub entries_before_freq_filter: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub headwords_kept: usize,
     pub duplicates_collapsed: usize,
     pub scanned_entries: usize,
     pub valid_glyphs: usize,
@@ -652,8 +668,16 @@ pub struct PartsBatchScanReport {
     pub preserve_aspect: bool,
     #[serde(default)]
     pub part_aspect: String,
+    #[serde(default)]
+    pub dog: bool,
     pub dedup_identical: bool,
     pub zscore_books: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub min_book_freq: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub entries_before_freq_filter: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub headwords_kept: usize,
     pub scanned_entries: usize,
     pub valid_glyphs: usize,
     pub filtered_out: usize,
@@ -1587,8 +1611,12 @@ pub fn scan_codh_parts(
         mirror: batch.mirror,
         preserve_aspect: batch.preserve_aspect,
         part_aspect: batch.part_aspect,
+        dog: batch.dog,
         dedup_identical: batch.dedup_identical,
         zscore_books: batch.zscore_books,
+        min_book_freq: batch.min_book_freq,
+        entries_before_freq_filter: batch.entries_before_freq_filter,
+        headwords_kept: batch.headwords_kept,
         duplicates_collapsed: single.duplicates_collapsed,
         scanned_entries: batch.scanned_entries,
         valid_glyphs: batch.valid_glyphs,
@@ -1624,7 +1652,12 @@ pub fn scan_codh_parts_batch(
     let mut metas: Vec<PreparedPartsQueryMeta> = Vec::with_capacity(total_queries);
     let mut models: Vec<QueryPartsModel> = Vec::with_capacity(total_queries);
     for (q_idx, qp) in query_paths.iter().enumerate() {
-        let query_mask = extract_query_mask_from_path(qp, cfg.color_query, &cfg.binarize)?;
+        let query_mask = extract_query_mask_from_path_with_preprocess(
+            qp,
+            cfg.color_query,
+            &cfg.binarize,
+            &cfg.preprocess,
+        )?;
         let query_mask = remove_dust_specks(&query_mask);
         let qname = qp
             .file_stem()
@@ -1656,9 +1689,8 @@ pub fn scan_codh_parts_batch(
         cfg.angles.clone()
     };
 
-    // Phase 1: Enumerate all matching ZIP entries
-    let mut chunks: Vec<(PathBuf, Vec<ParsedCodhMember>)> = Vec::new();
-    let mut total_entries = 0usize;
+    // Phase 1: Enumerate all matching ZIP entries + optional corpus book-frequency filter
+    let mut members_by_zip: Vec<(PathBuf, Vec<ParsedCodhMember>)> = Vec::with_capacity(zip_paths.len());
 
     for zp in zip_paths {
         let file = File::open(zp)
@@ -1695,8 +1727,15 @@ pub fn scan_codh_parts_batch(
                 book_id,
             });
         }
-        total_entries += members.len();
-        let csize = cfg.chunk_size.max(1);
+        members_by_zip.push((zp.clone(), members));
+    }
+
+    let (filtered_by_zip, freq_stats) =
+        filter_members_by_min_book_freq(members_by_zip, cfg.min_book_freq);
+    let total_entries = freq_stats.kept_entries;
+    let csize = cfg.chunk_size.max(1);
+    let mut chunks: Vec<(PathBuf, Vec<ParsedCodhMember>)> = Vec::new();
+    for (zp, members) in filtered_by_zip {
         for slice in members.chunks(csize) {
             chunks.push((zp.clone(), slice.to_vec()));
         }
@@ -2017,8 +2056,24 @@ pub fn scan_codh_parts_batch(
         mirror: cfg.mirror,
         preserve_aspect: cfg.preserve_aspect && cfg.part_aspect != PartAspectMode::Stretch,
         part_aspect: cfg.part_aspect.as_str().to_string(),
+        dog: cfg.preprocess.dog,
         dedup_identical: cfg.dedup_identical,
         zscore_books: cfg.zscore_books,
+        min_book_freq: if cfg.min_book_freq > 1 {
+            cfg.min_book_freq
+        } else {
+            0
+        },
+        entries_before_freq_filter: if cfg.min_book_freq > 1 {
+            freq_stats.total_entries_before
+        } else {
+            0
+        },
+        headwords_kept: if cfg.min_book_freq > 1 {
+            freq_stats.kept_headwords
+        } else {
+            0
+        },
         scanned_entries: total_entries,
         valid_glyphs,
         filtered_out,

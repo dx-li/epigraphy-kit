@@ -20,8 +20,10 @@
 //!    crop (`--pad`) to `--iso-out`.
 
 use crate::preprocess::{
-    gaussian_blur_f32, load_image_path, median_f32, percentile_f32, GrayImageF32,
+    apply_dog_depool, gaussian_blur_f32, load_image_path, median_f32, percentile_f32,
+    GrayImageF32, PreprocessConfig,
 };
+pub use crate::preprocess::otsu_threshold_u8;
 use crate::sheet::draw_ascii_text;
 use anyhow::{anyhow, bail, Context, Result};
 use image::{Rgb, RgbImage};
@@ -144,6 +146,12 @@ pub struct ComponentConfig {
     /// Use local Gaussian/box background subtraction (`background - gray`) before thresholding
     /// (default: `true`; automatically disabled if explicit `threshold` is `Some(...)`).
     pub local_bg: bool,
+    /// Apply Difference-of-Gaussians stroke ridge de-pooling before thresholding (`--dog` / `--ridge`).
+    pub dog: bool,
+    /// Small Gaussian sigma for DoG de-pooling (default: `1.2`).
+    pub dog_sigma_small: f32,
+    /// Large Gaussian sigma for DoG de-pooling (default: `12.0`).
+    pub dog_sigma_large: f32,
     /// Use vermilion-aware `min(R, G, B)` intensity instead of Rec. 601 grayscale luma.
     pub color_ink: bool,
     /// Minimum pixel area to keep a connected component (default: `20`).
@@ -165,6 +173,9 @@ impl Default for ComponentConfig {
         Self {
             threshold: None,
             local_bg: true,
+            dog: false,
+            dog_sigma_small: 1.2,
+            dog_sigma_large: 12.0,
             color_ink: false,
             min_area: 20,
             cut_lines: Vec::new(),
@@ -216,6 +227,8 @@ pub struct ComponentsReport {
     pub threshold_auto: bool,
     #[serde(default)]
     pub local_bg: bool,
+    #[serde(default)]
+    pub dog: bool,
     pub color_ink: bool,
     pub min_area: usize,
     pub background_rgb: [u8; 3],
@@ -279,73 +292,6 @@ pub fn compute_intensity_u8(rgb: &RgbImage, color_ink: bool) -> Vec<u8> {
         }
     }
     out
-}
-
-/// Compute Otsu's optimal dark-vs-light threshold `t` (using `px < threshold` as foreground).
-///
-/// When multiple consecutive thresholds tie for maximum between-class variance (as happens on
-/// clean bimodal or synthetic images), returns the midpoint of the optimal plateau so anti-aliased
-/// stroke edges are cleanly separated from the background.
-pub fn otsu_threshold_u8(intensity: &[u8]) -> u8 {
-    if intensity.is_empty() {
-        return 128;
-    }
-    let mut hist = [0u64; 256];
-    let mut min_v = 255u8;
-    let mut max_v = 0u8;
-    for &v in intensity {
-        hist[v as usize] += 1;
-        if v < min_v {
-            min_v = v;
-        }
-        if v > max_v {
-            max_v = v;
-        }
-    }
-    // Constant image: return `min_v` so `px < threshold` yields empty ink cleanly.
-    if min_v == max_v {
-        return min_v;
-    }
-
-    let total = intensity.len() as f64;
-    let mut sum_total = 0.0f64;
-    for (i, &c) in hist.iter().enumerate() {
-        sum_total += (i as f64) * (c as f64);
-    }
-
-    let mut w_bg = 0.0f64;
-    let mut sum_bg = 0.0f64;
-    let mut best_var = -1.0f64;
-    let mut best_first = 0usize;
-    let mut best_last = 0usize;
-
-    for (t, &c) in hist.iter().enumerate().take(255) {
-        w_bg += c as f64;
-        if w_bg <= 0.0 {
-            continue;
-        }
-        let w_fg = total - w_bg;
-        if w_fg <= 0.0 {
-            break;
-        }
-        sum_bg += (t as f64) * (c as f64);
-        let m_bg = sum_bg / w_bg;
-        let m_fg = (sum_total - sum_bg) / w_fg;
-        let diff = m_bg - m_fg;
-        let between_var = w_bg * w_fg * diff * diff;
-        let eps = best_var.abs() * 1e-12 + 1e-9;
-        if between_var > best_var + eps {
-            best_var = between_var;
-            best_first = t;
-            best_last = t;
-        } else if (between_var - best_var).abs() <= eps {
-            best_last = t;
-        }
-    }
-
-    // Class 0 is `0..=t_mid`, so strict `< threshold` corresponds to `t_mid + 1`.
-    let t_mid = (best_first + best_last) / 2;
-    (t_mid + 1).min(255) as u8
 }
 
 /// Estimate the background RGB via per-channel median over border pixels.
@@ -1237,10 +1183,49 @@ pub fn analyze_components_rgb(
         bail!("input image has zero dimensions");
     }
 
+    let pre_cfg = PreprocessConfig {
+        dog: cfg.dog,
+        dog_sigma_small: cfg.dog_sigma_small,
+        dog_sigma_large: cfg.dog_sigma_large,
+    };
+    pre_cfg.validate()?;
+
     let intensity = compute_intensity_u8(src_rgb, cfg.color_ink);
     let use_local_bg = cfg.local_bg && cfg.threshold.is_none();
 
-    let (mut mask, threshold, threshold_auto, background_rgb, local_bg_meta) = if use_local_bg {
+    let (mut mask, threshold, threshold_auto, background_rgb, local_bg_meta) = if cfg.dog {
+        let lum = GrayImageF32::from_vec(w, h, intensity.iter().map(|&v| v as f32).collect());
+        let dog_lum = apply_dog_depool(&lum, cfg.dog_sigma_small, cfg.dog_sigma_large);
+        let dog_u8: Vec<u8> = dog_lum
+            .data
+            .iter()
+            .map(|&v| v.round().clamp(0.0, 255.0) as u8)
+            .collect();
+        let (thr, auto) = match cfg.threshold {
+            Some(t) => (t, false),
+            None => {
+                let diff: Vec<f32> = dog_lum.data.iter().map(|&v| (255.0 - v).max(0.0)).collect();
+                let p99 = percentile_f32(&diff, 99.0);
+                let ridge_cap = (255.0 - (p99 * 0.30).max(12.0))
+                    .round()
+                    .clamp(0.0, 243.0) as u8;
+                (otsu_threshold_u8(&dog_u8).min(ridge_cap), true)
+            }
+        };
+        let m: Vec<u8> = dog_u8
+            .iter()
+            .map(|&v| if v < thr { 1u8 } else { 0u8 })
+            .collect();
+        let bg_rgb = estimate_border_median_rgb_from_mask(src_rgb, &m);
+        let meta = if use_local_bg {
+            let diff: Vec<f32> = dog_lum.data.iter().map(|&v| (255.0 - v).max(0.0)).collect();
+            let sigma = (w.max(h) as f32 * 0.18).max(4.0);
+            Some((diff, sigma))
+        } else {
+            None
+        };
+        (m, thr, auto, bg_rgb, meta)
+    } else if use_local_bg {
         let (m, diff_thr, diff, sigma) = extract_local_bg_mask(&intensity, w, h);
         let bg_rgb = estimate_border_median_rgb_from_mask(src_rgb, &m);
         (m, diff_thr, true, bg_rgb, Some((diff, sigma)))
@@ -1320,6 +1305,7 @@ pub fn analyze_components_rgb(
         threshold,
         threshold_auto,
         local_bg: use_local_bg,
+        dog: cfg.dog,
         color_ink: cfg.color_ink,
         min_area: cfg.min_area,
         background_rgb,
@@ -1727,6 +1713,55 @@ mod tests {
             (erased_px[0] as i32 - expected_r).abs() <= 14,
             "erased C2 pixel {:?} should match local shadowed glaze ~{expected_r}",
             erased_px
+        );
+    }
+
+    #[test]
+    fn test_components_dog_separates_four_pooled_parallel_bars() {
+        // 4 closely spaced dark horizontal bars embedded in a smooth darkish pooled-ink wash
+        // (realistic underglaze/wet-brush bleed) on bright substrate.
+        // Without --dog, standard local-bg thresholding fuses all 4 bars into 1 blob.
+        // With --dog, all 4 bars separate cleanly into 4 distinct labeled components!
+        let mut img = RgbImage::from_pixel(128, 128, Rgb([230, 228, 222]));
+        // Smooth Gaussian-feathered pooled-ink wash centered on the 4-bar cluster
+        for y in 0..128u32 {
+            for x in 0..128u32 {
+                let dx = (x as f32 - 64.0) / 30.0;
+                let dy = (y as f32 - 60.0) / 18.0;
+                let pool = (-0.5 * (dx * dx + dy * dy)).exp();
+                let v = (230.0 - 165.0 * pool).round().clamp(0.0, 255.0) as u8;
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        // 4 closely spaced dark horizontal bars inside the pooled wash
+        for &by in &[48u32, 55, 62, 69] {
+            for y in by..(by + 3) {
+                for x in 40..88 {
+                    img.put_pixel(x, y, Rgb([18, 18, 18]));
+                }
+            }
+        }
+
+        let no_dog = analyze_components_rgb(&img, "pooled.png", &ComponentConfig::default(), false)
+            .unwrap();
+        assert!(!no_dog.report.dog);
+        assert_eq!(
+            no_dog.report.component_count, 1,
+            "pooled bars should fuse into 1 blob without --dog"
+        );
+
+        let dog_cfg = ComponentConfig {
+            dog: true,
+            dog_sigma_small: 1.2,
+            dog_sigma_large: 12.0,
+            ..Default::default()
+        };
+        let with_dog = analyze_components_rgb(&img, "pooled.png", &dog_cfg, false).unwrap();
+        assert!(with_dog.report.dog);
+        assert_eq!(
+            with_dog.report.component_count, 4,
+            "expected --dog to separate pooled bars into 4 components, got {:?}",
+            with_dog.report.components
         );
     }
 }
