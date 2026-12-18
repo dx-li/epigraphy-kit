@@ -2,6 +2,23 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.16.0] - 2026-12-18
+
+### Added
+- **`EPIDX004` Dual-Aspect Edge Index, TightQuad Elastic Chamfer, Dual-Binarize & Sub-Second Indexed Part/Ensemble Modes** (`rust/src/epidx.rs`, `topo.rs`, `features.rs`, `fgw.rs`, `preprocess.rs`, `main.rs`, `rust_bridge.py`):
+  - **Sublinear Square-Root Scale-Adaptive `--dog`:** Scales DoG sigmas by $\text{res\_scale} = \sqrt{\max(1, L / 220)}$ ($L = \max(W, H)$) so high-resolution macro photographs never suffer interior stroke hollowing while preserving sharp separation of closely spaced parallel strokes.
+  - **Dual-Aspect Stage 1 (`552 B` packed coarse descriptors, `1,029 B/entry` fixed RAM, `94.44 MiB` compressed for `148,842` glyphs):** Combines `124 B` tight-stretched 5-shift affine `u4` `HOG245`, `224 B` letterbox 8-orientation `TopoPyramid`, `36 B` `72-d` `TopoInvariants`, and upgraded `5×3×3` density + 4-orientation tight-square `Quad` (`96 B`) & `Strip` (`72 B`) sub-descriptors guarded by smooth `aspect_compat`.
+  - **Dual-Pool Stage-1 Union + Zero-Extra-Byte Dual-Aspect Stage 2:** Unions `Top-65% Global` $\cup$ `Top-45% Elastic Part+Topo` into Stage 2, and reuses the existing `128 B` `skel32_bits` + `283 B` `StrokeGraph` (zero extra bytes) for dual-aspect `Oriented Chamfer`, sliding `Elastic 2×2 Quad Chamfer` + independent tight-cropped `16×16` drop-worst-1 `TightQuadChamfer`, and `popcnt` complexity-guarded dual-aspect `U-SG-FGW` optimal transport.
+  - **Opt-In `--dual-binarize`:** Extracts and scores both standard `RAW` (local-bg/Otsu) and scale-adaptive `DoG` query variants in a single index pass, recording the winning `binarize_mode` (`"raw"` or `"dog"`) on every `IndexHit`.
+  - **Sub-Second Indexed Part & Native Tri-View RRF Modes (`--mode balanced|quad|strip|ensemble`):**
+    - `--mode quad` and `--mode strip` deliver sub-second indexed drop-worst-1 elastic part retrieval backed by Stage-2 `TightQuadChamfer` + `U-SG-FGW`, replacing slow raw-ZIP `match-parts` sweeps when a `.epidx` index is available.
+    - `--mode ensemble` performs in-memory tri-view Reciprocal Rank Fusion over the already-loaded `.epidx` index and extracted query variants (`balanced` $w=1.0$, `quad` $w=0.85$, `strip` $w=0.65$; character-level $\sum_m w_m / (12 + \text{rank}_m)$ normalized to $(0, 1]$), respecting `--max-per-char` / `--per-char` and carrying rich `IndexHit` scores from each winning entry.
+  - **Python Bridge Parity (`rust_bridge.py`):** Extended `query_rust_index(...)` with `mode="balanced"|"quad"|"strip"|"ensemble"`, `dual_binarize`, `no_dual_pool`, `no_elastic_quad`, `no_mass_guard`, and `elastic_quad_weight`.
+- **Verified `v0.16.0` Public `EpiBench` Results (`docs/BENCHMARKS.md`):**
+  - **`EpiBench-CrossBook-600` (`148,842` disjoint CODH gallery):** `EPIDX004 balanced` reaches **`40.5% R@1` / `57.7% R@5` / `64.2% R@10` / `69.7% R@20` / `0.4807 MRR`** (`141.9 ms`, `+0.0330 MRR`, 95% CI `[+0.0123, +0.0550]`, $p = 0.0022$ vs. `v0.15.0`; Song *Hanjian* `TE00005` jumped `27.0% → 33.0% R@1`, `0.3468 → 0.4051 MRR`); `EPIDX004 + TightQuad balanced` reaches **`39.8% R@1` / `57.0% R@5` / `65.0% R@10` / `70.2% R@20` / `0.4797 MRR`** (`148.6 ms`, `+0.0319 MRR`, $p = 0.0046$ vs. `v0.15.0`).
+  - **`EpiBench-PhysDeg-300` (`148,842` disjoint gallery):** `EPIDX004 + TightQuad` reaches **`16.0% R@1` / `26.7% R@5` / `32.0% R@10` / `40.3% R@20` / `0.2107 MRR`** with `--dog` (`150.2 ms`, `+0.0346 MRR`, $p = 0.0117$) and **`16.0% R@1` / `27.7% R@5` / `34.0% R@10` / `41.7% R@20` / `0.2179 MRR`** with `--dual-binarize` (`265.6 ms`, **`+23.7%` relative MRR**, **`+9.0% R@20`**, $p = 0.0061$ vs. `v0.15.0`).
+  - **`EpiBench-Sub120`:** `EPIDX004` achieves **`33.3% R@1` / `64.2% R@20` / `0.4168 MRR`** (`balanced`) and **`65.8% R@20`** (`ensemble`) on `CrossBook-120`, and **`15.0% R@1` / `41.7% R@20` / `0.2034 MRR`** (`balanced`) and **`44.2% R@20` / `0.2188 MRR`** (`ensemble` — `2.0×` higher `R@1` and `+61%` higher `MRR` than `v0.14.0`) on `PhysDeg-120`.
+
 ## [0.15.0] - 2026-12-18
 
 ### Added

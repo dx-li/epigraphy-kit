@@ -1,13 +1,14 @@
-//! Compressed edge-ready binary epigraphy index (`EPIDX003`), parallel `build-index`, and
+//! Compressed edge-ready binary epigraphy index (`EPIDX004`), parallel `build-index`, and
 //! multi-stage training-free `query-index` retrieval engine:
-//! - **Stage 1 (Coarse):** Contiguous `4-bit` packed pure-skeleton `TopoSignature` scan
-//!   (`496 B` coarse descriptors: 124 B `u4` 5-shift-tolerant `245-d` thinned-density + 4-orient
-//!   HOG + 448-d 8-orientation pyramid + 72-d topological invariants + robust 3-of-4 quadrant &
-//!   2-of-3 horizontal strip sub-parts) across all requested rotation angles, multi-aspect
-//!   (`letterbox` + `0.96× stretched`), & optional mirror orientation.
-//! - **Stage 2 (Hybrid Structural + Contour):** Pure-Rust `24`-node `4-bit` Unbalanced
-//!   Stroke-Graph Fused Gromov-Wasserstein (`U-SG-FGW`) + exact `32×32` 4-orientation
-//!   bidirectional Chamfer (unpacked from `128 B` `skel32_bits`, zero JPEG decoding) on Top-$M$.
+//! - **Stage 1 (Dual-Aspect Coarse):** Contiguous `4-bit` packed pure-skeleton `TopoSignature` scan
+//!   (`552 B` coarse descriptors: 124 B `u4` 5-shift-tolerant tight-stretched `245-d` thinned-density
+//!   + 4-orient HOG + 448-d letterbox 8-orientation pyramid + 72-d topological invariants + robust
+//!   3-of-4 quadrant & 2-of-3 horizontal strip `5×3×3` tight-square sub-parts) across all requested
+//!   rotation angles, multi-aspect (`letterbox` + `0.96× stretched`), & optional mirror orientation.
+//! - **Stage 2 (Dual-Aspect Structural + Contour):** Zero-extra-byte dual-aspect (letterbox +
+//!   tight-stretched) `24`-node `4-bit` Unbalanced Stroke-Graph Fused Gromov-Wasserstein (`U-SG-FGW`)
+//!   + exact `32×32` 4-orientation bidirectional Chamfer & elastic `2×2` Quad Chamfer (unpacked from
+//!   `128 B` `skel32_bits`, zero JPEG decoding) on Top-$M$.
 //! - **Stage 3 (Cross-Edition Consensus):** Zero-drift Cross-Edition Multi-Book Consensus
 //!   (default ON) with optional opt-in $\alpha$-QE and $k$-Reciprocal Jaccard for ablation.
 
@@ -16,11 +17,13 @@ use crate::codh::{
     resolve_codh_book_label, ExpectedRankInfo, ParsedCodhMember,
 };
 use crate::features::{
-    chamfer_similarity, format_angle_short, rotate_binary_mask, ChamferGrid, CHAMFER_SIGMA,
+    chamfer_similarity, elastic_quad_chamfer_similarity, format_angle_short, rotate_binary_mask,
+    stretch_mask_32x32, tight_quad_chamfer_similarity_grids, ChamferGrid, TightQuadChamfer,
+    CHAMFER_SIGMA,
 };
 use crate::fgw::{
-    extract_stroke_graph_from_prepared, usg_fgw_similarity, FgwConfig, StrokeGraph,
-    STROKE_GRAPH_BYTES,
+    extract_stroke_graph_from_prepared, skel_mass_guard, usg_fgw_similarity, FgwConfig,
+    StrokeGraph, STROKE_GRAPH_BYTES,
 };
 use crate::preprocess::{
     binarize_glyph, extract_min_rgb, load_image_bytes, load_image_path, tight_bbox,
@@ -36,8 +39,9 @@ use crate::sheet::{
     COLOR_TEXT,
 };
 use crate::topo::{
-    dequantize_i4_packed_into, dequantize_u4_packed_into, dot_i4_packed_f32, dot_u4_packed_f32,
-    extract_hog245_shifts, extract_topo_signature_from_prepared, l2_normalize_in_place,
+    aspect_compat, dequantize_i4_packed_into, dequantize_u4_packed_into, dot_i4_packed_f32,
+    dot_u4_packed_f32, extract_hog245_shifts, extract_topo_signature_from_prepared,
+    extract_topo_signature_from_prepared_with_stretched, l2_normalize_in_place,
     max_dot_u4_shifts_245, prepare_topo_canvas_and_skeleton,
     prepare_topo_canvas_and_skeleton_stretched, quantize_topo_signature_i4,
     robust_quad_score_i4_f32, robust_strip_score_i4_f32, unpack_skel32_bits,
@@ -47,6 +51,7 @@ use crate::topo::{
 };
 use crate::variants::chars_equivalent;
 use anyhow::{anyhow, Context, Result};
+use clap::ValueEnum;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
@@ -62,8 +67,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use zip::ZipArchive;
 
-/// Binary file magic header for compressed edge-ready `.epidx` version 3.
-pub const EPIDX_MAGIC: [u8; 8] = *b"EPIDX003";
+/// Binary file magic header for compressed edge-ready `.epidx` version 4.
+pub const EPIDX_MAGIC: [u8; 8] = *b"EPIDX004";
 const EPIDX_COMP_NONE: u8 = 0;
 const EPIDX_COMP_DEFLATE: u8 = 1;
 const EPIDX_DEFLATE_LEVEL: u32 = 3;
@@ -71,25 +76,35 @@ const EPIDX_DEFLATE_LEVEL: u32 = 3;
 /// Default reranking pool size $M$ passed from Stage 1 to Stage 2 & Stage 3.
 pub const DEFAULT_RERANK_POOL: usize = 500;
 /// Default blend weight for Stage 2 `U-SG-FGW` structural similarity.
-pub const DEFAULT_FGW_WEIGHT: f32 = 0.35;
-/// Default blend weight for Stage 2 4-orientation bidirectional Chamfer similarity.
-pub const DEFAULT_CHAMFER_WEIGHT: f32 = 0.25;
+pub const DEFAULT_FGW_WEIGHT: f32 = 0.32;
+/// Default blend weight for Stage 2 rigid 4-orientation bidirectional Chamfer similarity.
+pub const DEFAULT_CHAMFER_WEIGHT: f32 = 0.20;
+/// Default blend weight for Stage 2 elastic sliding `2×2` quadrant Chamfer similarity.
+pub const DEFAULT_ELASTIC_QUAD_WEIGHT: f32 = 0.20;
 /// Default weight for Stage 3 Cross-Edition Multi-Book Consensus boost.
 pub const DEFAULT_CONSENSUS_WEIGHT: f32 = 0.02;
 /// Default blend weight for opt-in `k-Reciprocal` Jaccard similarity (`--krec`).
 pub const DEFAULT_KREC_WEIGHT: f32 = 0.20;
 
+#[inline]
+fn skel32_popcnt(bits: &[u8; SKEL32_BYTES]) -> u32 {
+    bits.iter().map(|b| b.count_ones()).sum()
+}
+
 const MULTI_ASPECT_STRETCH_SCALE: f32 = 0.96;
+const STAGE2_STRETCH_DISCOUNT: f32 = 0.97;
 const COMBINED_MANIFOLD_DIM: usize = PYRAMID_DIM + TOPO_DIM;
 
 thread_local! {
-    static SCRATCH_CHAMFER: RefCell<(BinaryMask, ChamferGrid)> = RefCell::new((
+    static SCRATCH_CHAMFER: RefCell<(BinaryMask, BinaryMask, ChamferGrid, TightQuadChamfer)> = RefCell::new((
+        BinaryMask::zeros(SKEL32_SIZE, SKEL32_SIZE),
         BinaryMask::zeros(SKEL32_SIZE, SKEL32_SIZE),
         ChamferGrid::new(),
+        TightQuadChamfer::new(),
     ));
 }
 
-/// In-memory structure-of-arrays representation of a `.epidx` (`EPIDX003`) binary glyph index.
+/// In-memory structure-of-arrays representation of a `.epidx` (`EPIDX004`) binary glyph index.
 #[derive(Clone, Debug)]
 pub struct EpidxIndex {
     pub books: Vec<(String, String)>,
@@ -121,8 +136,8 @@ pub struct EpidxIndex {
 impl EpidxIndex {
     /// Fixed per-entry in-memory byte footprint (excluding variable-length ZIP member strings).
     pub const fn fixed_bytes_per_entry() -> usize {
-        // metadata (24 B) + 4-bit coarse descriptors (496 B: pyramid 224 + hog245 124 + topo 36 + quad 64 + strip 48)
-        // + scales/masks (42 B) + 32x32 skeleton bitmap (128 B) + 24-node StrokeGraph (283 B) = 973 B
+        // metadata (24 B) + 4-bit coarse descriptors (552 B: pyramid 224 + hog245 124 + topo 36 + quad 96 + strip 72)
+        // + scales/masks (42 B) + 32x32 skeleton bitmap (128 B) + 24-node StrokeGraph (283 B) = 1029 B
         2 + 2
             + 4
             + 4
@@ -216,7 +231,7 @@ impl EpidxIndex {
         write_u16_slice(w, &self.aspect_q)?;
         write_u64_slice(w, &self.mask_hash)?;
 
-        // Contiguous 4-bit packed descriptor arrays (496 B/entry)
+        // Contiguous 4-bit packed descriptor arrays (552 B/entry)
         w.write_all(&self.pyramid_q)?;
         write_f32_slice(w, &self.pyramid_scale)?;
         w.write_all(&self.hog245_u4)?;
@@ -345,7 +360,7 @@ impl EpidxIndex {
         })
     }
 
-    /// Save this index to a deflate-compressed `.epidx` (`EPIDX003`) binary file.
+    /// Save this index to a deflate-compressed `.epidx` (`EPIDX004`) binary file.
     pub fn save_to_path(&self, path: &Path) -> Result<u64> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -368,7 +383,7 @@ impl EpidxIndex {
         Ok(meta.len())
     }
 
-    /// Load a `.epidx` (`EPIDX003`) binary index from disk, transparently decompressing deflate payloads.
+    /// Load a `.epidx` (`EPIDX004`) binary index from disk, transparently decompressing deflate payloads.
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let file = File::open(path)
             .with_context(|| format!("failed to open .epidx index: {}", path.display()))?;
@@ -380,7 +395,7 @@ impl EpidxIndex {
             .with_context(|| format!("truncated .epidx header: {}", path.display()))?;
         if magic != EPIDX_MAGIC {
             return Err(anyhow!(
-                "invalid .epidx header magic in {} (expected EPIDX003)",
+                "invalid .epidx header magic in {} (expected EPIDX004)",
                 path.display()
             ));
         }
@@ -873,7 +888,7 @@ pub fn build_epidx_index(
 
     Ok(BuildIndexReport {
         engine: "rust".to_string(),
-        format: "EPIDX003".to_string(),
+        format: "EPIDX004".to_string(),
         out_path: out_path.to_string_lossy().to_string(),
         zip_count: zip_paths.len(),
         book_count: index.books.len(),
@@ -889,9 +904,37 @@ pub fn build_epidx_index(
 
 // --- Query Index ---
 
+/// Indexed query strategy for `query-index` (`--mode <balanced|quad|strip|ensemble>`).
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndexQueryMode {
+    /// Full `EPIDX004` dual-aspect global + elastic part pipeline (default).
+    #[default]
+    Balanced,
+    /// Sub-second indexed elastic drop-worst-1 `2×2` quadrant matcher.
+    Quad,
+    /// Sub-second indexed elastic drop-worst-1 horizontal 3-strip matcher.
+    Strip,
+    /// In-memory tri-view Reciprocal Rank Fusion (`balanced` + `quad` + `strip`).
+    Ensemble,
+}
+
+impl IndexQueryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Quad => "quad",
+            Self::Strip => "strip",
+            Self::Ensemble => "ensemble",
+        }
+    }
+}
+
 /// Configuration and ablation controls for `query-index`.
 #[derive(Clone, Debug)]
 pub struct QueryIndexConfig {
+    /// Indexed retrieval strategy (`balanced`, `quad`, `strip`, or `ensemble`).
+    pub mode: IndexQueryMode,
     pub top_k: usize,
     pub max_per_char: usize,
     pub per_char: usize,
@@ -904,16 +947,24 @@ pub struct QueryIndexConfig {
     pub dedup_identical: bool,
     pub zscore_books: bool,
     pub save_mask: Option<PathBuf>,
+    /// Opt-in dual binarization: extract and union both standard `RAW` and `--dog` query variants.
+    pub dual_binarize: bool,
     /// Ablation: disable 5-shift-tolerant `245-d` thinned-density + 4-orient HOG channel.
     pub no_hog245: bool,
     /// Ablation: disable 72-d topological invariants.
     pub no_topo: bool,
     /// Ablation: disable elastic quadrant & horizontal strip sub-parts.
     pub no_quad: bool,
+    /// Ablation: disable Stage 1 dual-pool (`global ∪ part`) recall union.
+    pub no_dual_pool: bool,
     /// Ablation: skip Stage 2 `U-SG-FGW` structural reranking.
     pub no_fgw: bool,
     /// Ablation: skip Stage 2 4-orientation bidirectional Chamfer reranking.
     pub no_chamfer: bool,
+    /// Ablation: skip Stage 2 elastic sliding `2×2` quadrant Chamfer reranking.
+    pub no_elastic_quad: bool,
+    /// Ablation: disable skeleton-complexity (`popcnt`) hubness guard on `U-SG-FGW`.
+    pub no_mass_guard: bool,
     /// Ablation: skip Stage 3 Cross-Edition Multi-Book Consensus.
     pub no_consensus: bool,
     /// Opt-in ablation: enable `alpha-QE` query expansion (default: `false`).
@@ -924,10 +975,12 @@ pub struct QueryIndexConfig {
     pub partial_ot: bool,
     /// Number of Top-`M` Stage 1 candidates forwarded to Stage 2 & Stage 3 reranking (default: `500`).
     pub rerank_pool: usize,
-    /// Blending weight in `[0, 1]` for Stage 2 `U-SG-FGW` structural similarity (default: `0.35`).
+    /// Blending weight in `[0, 1]` for Stage 2 `U-SG-FGW` structural similarity (default: `0.32`).
     pub fgw_weight: f32,
-    /// Blending weight in `[0, 1]` for Stage 2 4-orientation Chamfer similarity (default: `0.25`).
+    /// Blending weight in `[0, 1]` for Stage 2 rigid 4-orientation Chamfer similarity (default: `0.20`).
     pub chamfer_weight: f32,
+    /// Blending weight in `[0, 1]` for Stage 2 elastic sliding `2×2` quadrant Chamfer similarity (default: `0.20`).
+    pub elastic_quad_weight: f32,
     /// Weight in `[0, 1]` for Stage 3 Cross-Edition Multi-Book Consensus log-boost (default: `0.02`).
     pub consensus_weight: f32,
     /// Blending weight in `[0, 1]` for opt-in `k-Reciprocal` Jaccard similarity (default: `0.20`).
@@ -939,6 +992,7 @@ pub struct QueryIndexConfig {
 impl Default for QueryIndexConfig {
     fn default() -> Self {
         Self {
+            mode: IndexQueryMode::Balanced,
             top_k: 50,
             max_per_char: 2,
             per_char: 0,
@@ -950,11 +1004,15 @@ impl Default for QueryIndexConfig {
             dedup_identical: true,
             zscore_books: false,
             save_mask: None,
+            dual_binarize: false,
             no_hog245: false,
             no_topo: false,
             no_quad: false,
+            no_dual_pool: false,
             no_fgw: false,
             no_chamfer: false,
+            no_elastic_quad: false,
+            no_mass_guard: false,
             no_consensus: false,
             qe: false,
             krec: false,
@@ -962,6 +1020,7 @@ impl Default for QueryIndexConfig {
             rerank_pool: DEFAULT_RERANK_POOL,
             fgw_weight: DEFAULT_FGW_WEIGHT,
             chamfer_weight: DEFAULT_CHAMFER_WEIGHT,
+            elastic_quad_weight: DEFAULT_ELASTIC_QUAD_WEIGHT,
             consensus_weight: DEFAULT_CONSENSUS_WEIGHT,
             krec_weight: DEFAULT_KREC_WEIGHT,
             binarize: BinarizeConfig::default(),
@@ -983,6 +1042,14 @@ impl QueryIndexConfig {
             return Err(anyhow!(
                 "--chamfer-weight must be finite and in [0.0, 1.0], got {}",
                 self.chamfer_weight
+            ));
+        }
+        if !self.elastic_quad_weight.is_finite()
+            || !(0.0..=1.0).contains(&self.elastic_quad_weight)
+        {
+            return Err(anyhow!(
+                "--elastic-quad-weight must be finite and in [0.0, 1.0], got {}",
+                self.elastic_quad_weight
             ));
         }
         if !self.consensus_weight.is_finite() || !(0.0..=1.0).contains(&self.consensus_weight) {
@@ -1021,9 +1088,13 @@ pub struct IndexHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chamfer_score: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastic_quad_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consensus_boost: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub krec_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binarize_mode: Option<String>,
     pub aspect: f32,
     #[serde(default)]
     pub mirrored: bool,
@@ -1052,16 +1123,22 @@ pub struct IndexQueryReport {
     pub engine: String,
     pub index: String,
     pub query: String,
+    #[serde(default)]
+    pub mode: IndexQueryMode,
     pub mirror: bool,
     pub multi_aspect: bool,
     pub dog: bool,
+    pub dual_binarize: bool,
     pub drop_border_components: bool,
     pub angles: Vec<f32>,
     pub no_hog245: bool,
     pub no_topo: bool,
     pub no_quad: bool,
+    pub no_dual_pool: bool,
     pub no_fgw: bool,
     pub no_chamfer: bool,
+    pub no_elastic_quad: bool,
+    pub no_mass_guard: bool,
     pub no_consensus: bool,
     pub qe: bool,
     pub krec: bool,
@@ -1069,6 +1146,7 @@ pub struct IndexQueryReport {
     pub rerank_pool: usize,
     pub fgw_weight: f32,
     pub chamfer_weight: f32,
+    pub elastic_quad_weight: f32,
     pub consensus_weight: f32,
     pub krec_weight: f32,
     pub dedup_identical: bool,
@@ -1097,16 +1175,22 @@ pub struct IndexQueryReport {
 pub struct IndexBatchQueryReport {
     pub engine: String,
     pub index: String,
+    #[serde(default)]
+    pub mode: IndexQueryMode,
     pub mirror: bool,
     pub multi_aspect: bool,
     pub dog: bool,
+    pub dual_binarize: bool,
     pub drop_border_components: bool,
     pub angles: Vec<f32>,
     pub no_hog245: bool,
     pub no_topo: bool,
     pub no_quad: bool,
+    pub no_dual_pool: bool,
     pub no_fgw: bool,
     pub no_chamfer: bool,
+    pub no_elastic_quad: bool,
+    pub no_mass_guard: bool,
     pub no_consensus: bool,
     pub qe: bool,
     pub krec: bool,
@@ -1114,6 +1198,7 @@ pub struct IndexBatchQueryReport {
     pub rerank_pool: usize,
     pub fgw_weight: f32,
     pub chamfer_weight: f32,
+    pub elastic_quad_weight: f32,
     pub consensus_weight: f32,
     pub krec_weight: f32,
     pub dedup_identical: bool,
@@ -1138,7 +1223,12 @@ struct PreparedQueryVariant {
     sig: TopoSignature,
     hog245_shifts: [[f32; HOG245_DIM]; 5],
     graph: StrokeGraph,
+    graph_stretched: StrokeGraph,
     chamfer: ChamferGrid,
+    chamfer_stretched: ChamferGrid,
+    tight_quad: TightQuadChamfer,
+    skel32_mass: u32,
+    binarize_mode: &'static str,
     mirrored: bool,
     angle: f32,
     score_scale: f32,
@@ -1205,8 +1295,11 @@ fn score_coarse_entry(
     no_hog245: bool,
     no_topo: bool,
     no_quad: bool,
-) -> f32 {
+) -> (f32, f32) {
     let qv = &pv.sig;
+    let c_asp = index.aspect(idx);
+    let q_asp = qv.aspect.max(0.05);
+    let a_compat = aspect_compat(q_asp, c_asp);
 
     let (w_hog245, s_hog245) = if no_hog245 {
         (0.0f32, 0.0f32)
@@ -1215,7 +1308,8 @@ fn score_coarse_entry(
         let cand_u4: &[u8; HOG245_U4_BYTES] = index.hog245_u4[h_off..h_off + HOG245_U4_BYTES]
             .try_into()
             .expect("hog245_u4 slice length matches HOG245_U4_BYTES");
-        let s = max_dot_u4_shifts_245(&pv.hog245_shifts, cand_u4, index.hog245_scale[idx]);
+        let s_raw = max_dot_u4_shifts_245(&pv.hog245_shifts, cand_u4, index.hog245_scale[idx]);
+        let s = if s_raw > 0.0 { s_raw * a_compat } else { s_raw };
         (0.44f32, s)
     };
 
@@ -1235,29 +1329,39 @@ fn score_coarse_entry(
             index.topo_scale[idx],
             &qv.topo,
         );
-        (0.16f32, s)
+        (0.14f32, s)
     };
 
     let (w_quad, s_quad, w_strip, s_strip) = if no_quad {
         (0.0f32, 0.0f32, 0.0f32, 0.0f32)
     } else {
         let q_off = idx * QUAD_I4_BYTES;
-        let sq = robust_quad_score_i4_f32(
+        let sq_raw = robust_quad_score_i4_f32(
             &qv.quad,
             qv.quad_mask,
             &index.quad_q[q_off..q_off + QUAD_I4_BYTES],
             &index.quad_scales[idx],
             index.quad_mask[idx],
         );
+        let sq = if sq_raw > 0.0 {
+            sq_raw * a_compat
+        } else {
+            sq_raw
+        };
         let st_off = idx * STRIP_I4_BYTES;
-        let ss = robust_strip_score_i4_f32(
+        let ss_raw = robust_strip_score_i4_f32(
             &qv.strip,
             qv.strip_mask,
             &index.strip_q[st_off..st_off + STRIP_I4_BYTES],
             &index.strip_scales[idx],
             index.strip_mask[idx],
         );
-        (0.10f32, sq, 0.08f32, ss)
+        let ss = if ss_raw > 0.0 {
+            ss_raw * a_compat
+        } else {
+            ss_raw
+        };
+        (0.12f32, sq, 0.08f32, ss)
     };
 
     let w_pyr = 0.22f32;
@@ -1269,21 +1373,87 @@ fn score_coarse_entry(
         + w_strip * s_strip)
         / w_sum;
 
-    let c_asp = index.aspect(idx);
-    let q_asp = qv.aspect.max(0.05);
     let asp_ratio = (q_asp / c_asp).max(c_asp / q_asp);
-    let asp_pen = if asp_ratio > 1.85 {
-        ((asp_ratio - 1.85) * 0.05).min(0.15)
+    let asp_pen = if asp_ratio > 2.05 {
+        ((asp_ratio - 2.05) * 0.05).min(0.15)
     } else {
         0.0
     };
 
     let s = raw - asp_pen;
-    if s > 0.0 {
-        s * pv.score_scale
+    let global_score = if s > 0.0 { s * pv.score_scale } else { s };
+
+    // Pure elastic 3x3 density+orient tight-square part + topology recall score
+    let part_score = if no_quad {
+        0.0
     } else {
-        s
+        let p_norm = if no_topo {
+            (0.50 * s_quad + 0.30 * s_strip) / 0.80
+        } else {
+            0.50 * s_quad + 0.30 * s_strip + 0.20 * s_topo
+        };
+        if p_norm > 0.0 {
+            p_norm * pv.score_scale
+        } else {
+            p_norm
+        }
+    };
+
+    (global_score, part_score)
+}
+
+/// Calibrate per-book score distributions via z-score (`>= 30` entries/book), returning
+/// `(calibrated_scores, z_scores)`.
+fn zscore_by_book(
+    active_indices: &[usize],
+    raw_vals: &[f32],
+    index: &EpidxIndex,
+) -> (Vec<f32>, Vec<f32>) {
+    let n_active = active_indices.len();
+    let n_books = index.books.len();
+    let mut b_cnt = vec![0usize; n_books];
+    let mut b_sum = vec![0.0f64; n_books];
+    let mut b_sq = vec![0.0f64; n_books];
+    let mut g_sum = 0.0f64;
+    let mut g_sq = 0.0f64;
+
+    for (&eidx, &s) in active_indices.iter().zip(raw_vals.iter()) {
+        let sf = s as f64;
+        g_sum += sf;
+        g_sq += sf * sf;
+        let b = index.book_idx[eidx] as usize;
+        b_cnt[b] += 1;
+        b_sum[b] += sf;
+        b_sq[b] += sf * sf;
     }
+    let g_mean = g_sum / n_active.max(1) as f64;
+    let g_std = ((g_sq / n_active.max(1) as f64) - g_mean * g_mean)
+        .max(0.0)
+        .sqrt()
+        .max(1e-6);
+
+    let mut b_params: Vec<(f64, f64)> = Vec::with_capacity(n_books);
+    for b in 0..n_books {
+        if b_cnt[b] >= 30 {
+            let m = b_sum[b] / b_cnt[b] as f64;
+            let sd = ((b_sq[b] / b_cnt[b] as f64) - m * m).max(0.0).sqrt();
+            if sd > 1e-6 {
+                b_params.push((m, sd));
+                continue;
+            }
+        }
+        b_params.push((g_mean, g_std));
+    }
+
+    let mut zs = Vec::with_capacity(n_active);
+    let mut cals = Vec::with_capacity(n_active);
+    for (&eidx, &s) in active_indices.iter().zip(raw_vals.iter()) {
+        let (bm, bsd) = b_params[index.book_idx[eidx] as usize];
+        let z = ((s as f64 - bm) / bsd) as f32;
+        zs.push(z);
+        cals.push((g_mean + z as f64 * g_std) as f32);
+    }
+    (cals, zs)
 }
 
 fn deduplicate_identical_index_hits(hits: Vec<IndexHit>) -> (Vec<IndexHit>, Vec<Vec<char>>, usize) {
@@ -1368,157 +1538,362 @@ fn select_balanced_per_char_index_hits(
     out
 }
 
-fn execute_single_prepared_query(
+struct SingleViewOutput {
+    deduped_hits: Vec<IndexHit>,
+    alias_char_lists: Vec<Vec<char>>,
+    duplicates_collapsed: usize,
+    expected_rank: Option<ExpectedRankInfo>,
+}
+
+const ENSEMBLE_VIEWS: [(IndexQueryMode, f32); 3] = [
+    (IndexQueryMode::Balanced, 1.0),
+    (IndexQueryMode::Quad, 0.85),
+    (IndexQueryMode::Strip, 0.65),
+];
+const ENSEMBLE_RRF_K: f32 = 12.0;
+const ENSEMBLE_VIEW_MIN_TOP: usize = 200;
+
+fn select_final_index_hits(deduped_hits: Vec<IndexHit>, cfg: &QueryIndexConfig) -> Vec<IndexHit> {
+    if cfg.per_char > 0 {
+        select_balanced_per_char_index_hits(deduped_hits, cfg.per_char, cfg.top_k)
+    } else {
+        let cap = if cfg.top_k > 0 {
+            cfg.top_k.min(deduped_hits.len())
+        } else {
+            deduped_hits.len()
+        };
+        let mut out = Vec::with_capacity(cap);
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for hit in deduped_hits {
+            if cfg.max_per_char > 0 {
+                let cnt = counts.entry(hit.char.clone()).or_insert(0);
+                if *cnt >= cfg.max_per_char {
+                    continue;
+                }
+                *cnt += 1;
+            }
+            out.push(hit);
+            if cfg.top_k > 0 && out.len() >= cfg.top_k {
+                break;
+            }
+        }
+        out
+    }
+}
+
+fn execute_single_view_pool(
     pq: &PreparedIndexQuery,
     index: &EpidxIndex,
     active_indices: &[usize],
     cfg: &QueryIndexConfig,
+    view_mode: IndexQueryMode,
+    min_pool_m: usize,
     parallel_inner: bool,
-) -> QueryIndexResult {
+) -> SingleViewOutput {
+    debug_assert_ne!(view_mode, IndexQueryMode::Ensemble);
     let n_active = active_indices.len();
-    if n_active == 0 || pq.variants.is_empty() {
-        return QueryIndexResult {
-            query: pq.query_path.to_string_lossy().to_string(),
-            query_name: pq.query_name.clone(),
-            duplicates_collapsed: 0,
-            expected_rank: None,
-            matches: Vec::new(),
-        };
-    }
 
-    // Stage 1: Linear coarse scan across all active entries, taking max over angles/aspect/mirror
-    let score_one = |&entry_idx: &usize| -> (f32, u8) {
-        let mut best_s = f32::NEG_INFINITY;
-        let mut best_v = 0u8;
+    // Stage 1: Linear coarse scan across all active entries according to view_mode
+    let score_one = |&entry_idx: &usize| -> (f32, u16, f32) {
+        let mut best_g = f32::NEG_INFINITY;
+        let mut best_v = 0u16;
+        let mut best_p = f32::NEG_INFINITY;
         for (vi, pv) in pq.variants.iter().enumerate() {
-            let s = score_coarse_entry(
-                pv,
-                index,
-                entry_idx,
-                cfg.no_hog245,
-                cfg.no_topo,
-                cfg.no_quad,
-            );
-            if s > best_s {
-                best_s = s;
-                best_v = vi as u8;
+            let (g, p) = match view_mode {
+                IndexQueryMode::Balanced | IndexQueryMode::Ensemble => score_coarse_entry(
+                    pv,
+                    index,
+                    entry_idx,
+                    cfg.no_hog245,
+                    cfg.no_topo,
+                    cfg.no_quad,
+                ),
+                IndexQueryMode::Quad => {
+                    let c_asp = index.aspect(entry_idx);
+                    let q_asp = pv.sig.aspect.max(0.05);
+                    let a_compat = aspect_compat(q_asp, c_asp);
+                    let q_off = entry_idx * QUAD_I4_BYTES;
+                    let sq_raw = robust_quad_score_i4_f32(
+                        &pv.sig.quad,
+                        pv.sig.quad_mask,
+                        &index.quad_q[q_off..q_off + QUAD_I4_BYTES],
+                        &index.quad_scales[entry_idx],
+                        index.quad_mask[entry_idx],
+                    );
+                    let sq = if sq_raw > 0.0 {
+                        sq_raw * a_compat * pv.score_scale
+                    } else {
+                        sq_raw
+                    };
+                    (sq, sq)
+                }
+                IndexQueryMode::Strip => {
+                    let c_asp = index.aspect(entry_idx);
+                    let q_asp = pv.sig.aspect.max(0.05);
+                    let a_compat = aspect_compat(q_asp, c_asp);
+                    let st_off = entry_idx * STRIP_I4_BYTES;
+                    let ss_raw = robust_strip_score_i4_f32(
+                        &pv.sig.strip,
+                        pv.sig.strip_mask,
+                        &index.strip_q[st_off..st_off + STRIP_I4_BYTES],
+                        &index.strip_scales[entry_idx],
+                        index.strip_mask[entry_idx],
+                    );
+                    let ss = if ss_raw > 0.0 {
+                        ss_raw * a_compat * pv.score_scale
+                    } else {
+                        ss_raw
+                    };
+                    (ss, ss)
+                }
+            };
+            if g > best_g {
+                best_g = g;
+                best_v = vi as u16;
+            }
+            if p > best_p {
+                best_p = p;
             }
         }
-        (best_s, best_v)
+        (best_g, best_v, best_p)
     };
 
-    let raw_scores: Vec<(f32, u8)> = if parallel_inner {
+    let raw_scores: Vec<(f32, u16, f32)> = if parallel_inner {
         active_indices.par_iter().map(score_one).collect()
     } else {
         active_indices.iter().map(score_one).collect()
     };
 
     // Optional per-book z-score calibration across all active entries
+    let raw_global: Vec<f32> = raw_scores.iter().map(|&(g, _, _)| g).collect();
     let (cal_scores, z_scores): (Vec<f32>, Option<Vec<f32>>) = if cfg.zscore_books {
-        let n_books = index.books.len();
-        let mut b_cnt = vec![0usize; n_books];
-        let mut b_sum = vec![0.0f64; n_books];
-        let mut b_sq = vec![0.0f64; n_books];
-        let mut g_sum = 0.0f64;
-        let mut g_sq = 0.0f64;
-
-        for (&eidx, &(s, _)) in active_indices.iter().zip(raw_scores.iter()) {
-            let sf = s as f64;
-            g_sum += sf;
-            g_sq += sf * sf;
-            let b = index.book_idx[eidx] as usize;
-            b_cnt[b] += 1;
-            b_sum[b] += sf;
-            b_sq[b] += sf * sf;
-        }
-        let g_mean = g_sum / n_active as f64;
-        let g_std = ((g_sq / n_active as f64) - g_mean * g_mean)
-            .max(0.0)
-            .sqrt()
-            .max(1e-6);
-
-        let mut b_params: Vec<(f64, f64)> = Vec::with_capacity(n_books);
-        for b in 0..n_books {
-            if b_cnt[b] >= 30 {
-                let m = b_sum[b] / b_cnt[b] as f64;
-                let sd = ((b_sq[b] / b_cnt[b] as f64) - m * m).max(0.0).sqrt();
-                if sd > 1e-6 {
-                    b_params.push((m, sd));
-                    continue;
-                }
-            }
-            b_params.push((g_mean, g_std));
-        }
-
-        let mut zs = Vec::with_capacity(n_active);
-        let mut cals = Vec::with_capacity(n_active);
-        for (&eidx, &(s, _)) in active_indices.iter().zip(raw_scores.iter()) {
-            let (bm, bsd) = b_params[index.book_idx[eidx] as usize];
-            let z = ((s as f64 - bm) / bsd) as f32;
-            zs.push(z);
-            cals.push((g_mean + z as f64 * g_std) as f32);
-        }
+        let (cals, zs) = zscore_by_book(active_indices, &raw_global, index);
         (cals, Some(zs))
     } else {
-        (raw_scores.iter().map(|&(s, _)| s).collect(), None)
+        (raw_global, None)
     };
 
-    // Select Top-M pool in O(N) via partial selection
-    let pool_m = cfg.rerank_pool.max(cfg.top_k).max(1).min(n_active);
-    let mut order: Vec<usize> = (0..n_active).collect();
-    if pool_m < n_active {
-        order.select_nth_unstable_by(pool_m, |&a, &b| {
-            cal_scores[b]
-                .total_cmp(&cal_scores[a])
-                .then_with(|| active_indices[a].cmp(&active_indices[b]))
-        });
-        order.truncate(pool_m);
-    }
+    // Dual-Pool Stage-1 Recall Union (Balanced mode only): Top-ceil(0.65*M) global UNION Top-ceil(0.45*M) part+topo
+    let use_dual_pool = view_mode == IndexQueryMode::Balanced && !cfg.no_dual_pool && !cfg.no_quad;
+    let pool_m = cfg.rerank_pool.max(min_pool_m).max(1).min(n_active);
+    let mut order: Vec<usize> = if pool_m < n_active {
+        if use_dual_pool {
+            let raw_part: Vec<f32> = raw_scores.iter().map(|&(_, _, p)| p).collect();
+            let cal_part: Vec<f32> = if cfg.zscore_books {
+                zscore_by_book(active_indices, &raw_part, index).0
+            } else {
+                raw_part
+            };
+            let global_m = ((0.65f64 * pool_m as f64).ceil() as usize)
+                .max(1)
+                .min(n_active);
+            let part_m = ((0.45f64 * pool_m as f64).ceil() as usize)
+                .max(1)
+                .min(n_active);
+
+            let mut g_order: Vec<usize> = (0..n_active).collect();
+            if global_m < n_active {
+                g_order.select_nth_unstable_by(global_m, |&a, &b| {
+                    cal_scores[b]
+                        .total_cmp(&cal_scores[a])
+                        .then_with(|| active_indices[a].cmp(&active_indices[b]))
+                });
+                g_order.truncate(global_m);
+            }
+
+            let mut p_order: Vec<usize> = (0..n_active).collect();
+            if part_m < n_active {
+                p_order.select_nth_unstable_by(part_m, |&a, &b| {
+                    cal_part[b]
+                        .total_cmp(&cal_part[a])
+                        .then_with(|| active_indices[a].cmp(&active_indices[b]))
+                });
+                p_order.truncate(part_m);
+            }
+
+            let mut seen: HashSet<usize> = HashSet::with_capacity(global_m + part_m);
+            let mut merged: Vec<usize> = Vec::with_capacity(global_m + part_m);
+            for pos in g_order {
+                if seen.insert(pos) {
+                    merged.push(pos);
+                }
+            }
+            for pos in p_order {
+                if seen.insert(pos) {
+                    merged.push(pos);
+                }
+            }
+            merged
+        } else {
+            let mut ord: Vec<usize> = (0..n_active).collect();
+            ord.select_nth_unstable_by(pool_m, |&a, &b| {
+                cal_scores[b]
+                    .total_cmp(&cal_scores[a])
+                    .then_with(|| active_indices[a].cmp(&active_indices[b]))
+            });
+            ord.truncate(pool_m);
+            ord
+        }
+    } else {
+        (0..n_active).collect()
+    };
     order.sort_by(|&a, &b| {
         cal_scores[b]
             .total_cmp(&cal_scores[a])
             .then_with(|| active_indices[a].cmp(&active_indices[b]))
     });
 
-    // Stage 2: Hybrid Elastic (24-node U-SG-FGW) + Contour (32x32 4-orientation Chamfer) on Top-M
-    let use_fgw = !cfg.no_fgw && cfg.fgw_weight > 0.0;
-    let use_chamfer = !cfg.no_chamfer && cfg.chamfer_weight > 0.0;
-    let fgw_cfg = FgwConfig {
-        partial_query: cfg.partial_ot,
-        ..Default::default()
+    // Stage 2: Mode-aware Structural (U-SG-FGW) + Contour (rigid + elastic/tight quad Chamfer)
+    let is_part_mode = matches!(view_mode, IndexQueryMode::Quad | IndexQueryMode::Strip);
+    let use_fgw = if is_part_mode {
+        !cfg.no_fgw
+    } else {
+        !cfg.no_fgw && cfg.fgw_weight > 0.0
     };
-    let stage2_aux: Vec<(Option<f32>, Option<f32>)> = if use_fgw || use_chamfer {
-        let compute_stage2 = |&pos: &usize| -> (Option<f32>, Option<f32>) {
-            let eidx = active_indices[pos];
-            let vidx = raw_scores[pos].1 as usize;
-            let pv = &pq.variants[vidx];
-            let s_fgw = if use_fgw {
-                Some(usg_fgw_similarity(&pv.graph, &index.graphs[eidx], &fgw_cfg))
-            } else {
-                None
-            };
-            let s_chamfer = if use_chamfer {
-                let s = SCRATCH_CHAMFER.with(|cell| {
-                    let mut guard = cell.borrow_mut();
-                    let (ref mut mask32, ref mut grid) = *guard;
-                    unpack_skel32_bits_into(&index.skel32_bits[eidx], mask32);
-                    grid.build_from_mask(mask32);
-                    chamfer_similarity(&pv.chamfer, grid, CHAMFER_SIGMA)
-                });
-                Some(s)
-            } else {
-                None
-            };
-            (s_fgw, s_chamfer)
-        };
-        if parallel_inner {
-            order.par_iter().map(compute_stage2).collect()
-        } else {
-            order.iter().map(compute_stage2).collect()
+    let use_chamfer = !is_part_mode && !cfg.no_chamfer && cfg.chamfer_weight > 0.0;
+    let use_equad = if is_part_mode {
+        !cfg.no_elastic_quad
+    } else {
+        !cfg.no_elastic_quad && cfg.elastic_quad_weight > 0.0
+    };
+    let apply_mass_guard = !cfg.no_mass_guard && !cfg.partial_ot;
+    let fgw_cfg = if is_part_mode {
+        FgwConfig {
+            tau: 0.20,
+            partial_query: cfg.partial_ot,
+            ..Default::default()
         }
     } else {
-        vec![(None, None); order.len()]
+        FgwConfig {
+            partial_query: cfg.partial_ot,
+            ..Default::default()
+        }
     };
+    let stage2_aux: Vec<(Option<f32>, Option<f32>, Option<f32>)> =
+        if use_fgw || use_chamfer || use_equad {
+            let compute_stage2 = |&pos: &usize| -> (Option<f32>, Option<f32>, Option<f32>) {
+                let eidx = active_indices[pos];
+                let vidx = raw_scores[pos].1 as usize;
+                let pv = &pq.variants[vidx];
+                let q_asp = pv.sig.aspect.max(0.05);
+                let c_asp = index.aspect(eidx);
+                let a_compat = aspect_compat(q_asp, c_asp);
+                let stretch_scale = STAGE2_STRETCH_DISCOUNT * a_compat;
+                let c_mass = if apply_mass_guard && (use_fgw || (!is_part_mode && use_equad)) {
+                    skel32_popcnt(&index.skel32_bits[eidx])
+                } else {
+                    0
+                };
+
+                let (s_chamfer, s_equad, stretch_chm_better) = if use_chamfer || use_equad {
+                    SCRATCH_CHAMFER.with(|cell| {
+                        let mut guard = cell.borrow_mut();
+                        let (
+                            ref mut mask32_lb,
+                            ref mut mask32_st,
+                            ref mut grid,
+                            ref mut tight_quad_buf,
+                        ) = *guard;
+                        unpack_skel32_bits_into(&index.skel32_bits[eidx], mask32_lb);
+                        if is_part_mode {
+                            stretch_mask_32x32(mask32_lb, mask32_st);
+                            tight_quad_buf.build_from_stretched_mask(mask32_st);
+                            let s_tq = tight_quad_chamfer_similarity_grids(
+                                &pv.tight_quad,
+                                tight_quad_buf,
+                            );
+                            (None, Some(s_tq), false)
+                        } else {
+                            grid.build_from_mask(mask32_lb);
+                            let sc_lb = if use_chamfer {
+                                chamfer_similarity(&pv.chamfer, grid, CHAMFER_SIGMA)
+                            } else {
+                                0.0
+                            };
+                            let se_lb = if use_equad {
+                                elastic_quad_chamfer_similarity(&pv.chamfer, grid, CHAMFER_SIGMA)
+                            } else {
+                                0.0
+                            };
+
+                            stretch_mask_32x32(mask32_lb, mask32_st);
+                            grid.build_from_mask(mask32_st);
+                            let sc_st = if use_chamfer {
+                                chamfer_similarity(&pv.chamfer_stretched, grid, CHAMFER_SIGMA)
+                                    * stretch_scale
+                            } else {
+                                0.0
+                            };
+                            let se_st = if use_equad {
+                                elastic_quad_chamfer_similarity(
+                                    &pv.chamfer_stretched,
+                                    grid,
+                                    CHAMFER_SIGMA,
+                                ) * stretch_scale
+                            } else {
+                                0.0
+                            };
+
+                            let sc = if use_chamfer {
+                                Some(sc_lb.max(sc_st))
+                            } else {
+                                None
+                            };
+                            let se = if use_equad {
+                                let se_slide = se_lb.max(se_st);
+                                tight_quad_buf.build_from_stretched_mask(mask32_st);
+                                let mut s_tq = tight_quad_chamfer_similarity_grids(
+                                    &pv.tight_quad,
+                                    tight_quad_buf,
+                                ) * a_compat;
+                                if apply_mass_guard {
+                                    s_tq *= skel_mass_guard(pv.skel32_mass, c_mass);
+                                }
+                                Some(0.5 * se_slide + 0.5 * s_tq)
+                            } else {
+                                None
+                            };
+                            let better = (use_chamfer && sc_st > sc_lb)
+                                || (!use_chamfer && use_equad && se_st > se_lb);
+                            (sc, se, better)
+                        }
+                    })
+                } else {
+                    (None, None, false)
+                };
+
+                let s_fgw = if use_fgw {
+                    let s_fgw_lb = usg_fgw_similarity(&pv.graph, &index.graphs[eidx], &fgw_cfg);
+                    let log_asp_diff = (q_asp / c_asp).ln().abs();
+                    let raw_fgw = if is_part_mode || log_asp_diff > 0.22 || stretch_chm_better {
+                        let c_graph_st = index.graphs[eidx].tight_stretch();
+                        let s_fgw_st = usg_fgw_similarity(&pv.graph_stretched, &c_graph_st, &fgw_cfg)
+                            * stretch_scale;
+                        s_fgw_lb.max(s_fgw_st)
+                    } else {
+                        s_fgw_lb
+                    };
+                    let guarded = if apply_mass_guard {
+                        let mg = skel_mass_guard(pv.skel32_mass, c_mass);
+                        raw_fgw * if is_part_mode { mg.sqrt() } else { mg }
+                    } else {
+                        raw_fgw
+                    };
+                    Some(guarded)
+                } else {
+                    None
+                };
+
+                (s_fgw, s_chamfer, s_equad)
+            };
+            if parallel_inner {
+                order.par_iter().map(compute_stage2).collect()
+            } else {
+                order.iter().map(compute_stage2).collect()
+            }
+        } else {
+            vec![(None, None, None); order.len()]
+        };
 
     // Optional opt-in ablation: alpha-QE & k-Reciprocal Jaccard (default OFF)
     let use_qe = cfg.qe;
@@ -1573,21 +1948,44 @@ fn execute_single_prepared_query(
         (None, None)
     };
 
-    // Fuse Stage 2 scores cleanly:
-    // w_c = (1.0 - w_fgw - w_chamfer).max(0.15)
-    // s_stage2 = (w_c * s_coarse + w_fgw * s_fgw + w_chamfer * s_chamfer) / (w_c + w_fgw + w_chamfer)
-    let w_fgw = if use_fgw {
-        cfg.fgw_weight.clamp(0.0, 1.0)
-    } else {
-        0.0
+    // Fuse Stage 2 scores cleanly according to --mode:
+    // - Balanced: w_c = (1 - w_fgw - w_chamfer - w_equad).max(0.15)
+    // - Quad:     0.35 * s_quad_robust + 0.45 * s_tight_quad + 0.20 * s_fgw
+    // - Strip:    0.40 * s_strip_robust + 0.35 * s_tight_quad + 0.25 * s_fgw
+    let (w_c, w_fgw, w_chamfer, w_equad) = match view_mode {
+        IndexQueryMode::Balanced | IndexQueryMode::Ensemble => {
+            let wf = if use_fgw {
+                cfg.fgw_weight.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let wc_ch = if use_chamfer {
+                cfg.chamfer_weight.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let we = if use_equad {
+                cfg.elastic_quad_weight.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let w_coarse = (1.0 - wf - wc_ch - we).max(0.15);
+            (w_coarse, wf, wc_ch, we)
+        }
+        IndexQueryMode::Quad => (
+            0.35f32,
+            if use_fgw { 0.20f32 } else { 0.0 },
+            0.0f32,
+            if use_equad { 0.45f32 } else { 0.0 },
+        ),
+        IndexQueryMode::Strip => (
+            0.40f32,
+            if use_fgw { 0.25f32 } else { 0.0 },
+            0.0f32,
+            if use_equad { 0.35f32 } else { 0.0 },
+        ),
     };
-    let w_chamfer = if use_chamfer {
-        cfg.chamfer_weight.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let w_c = (1.0 - w_fgw - w_chamfer).max(0.15);
-    let w_s2_total = w_c + w_fgw + w_chamfer;
+    let w_s2_total = w_c + w_fgw + w_chamfer + w_equad;
 
     let mut stage2_scores: Vec<f32> = Vec::with_capacity(order.len());
     let mut pool_cps: Vec<u32> = Vec::with_capacity(order.len());
@@ -1599,10 +1997,11 @@ fn execute_single_prepared_query(
             Some(sq) => 0.75 * c_score + 0.25 * sq[i],
             None => c_score,
         };
-        let (fgw_s, cham_s) = stage2_aux[i];
+        let (fgw_s, cham_s, equad_s) = stage2_aux[i];
         let mut s_s2 = (w_c * base_coarse
             + w_fgw * fgw_s.unwrap_or(0.0)
-            + w_chamfer * cham_s.unwrap_or(0.0))
+            + w_chamfer * cham_s.unwrap_or(0.0)
+            + w_equad * equad_s.unwrap_or(0.0))
             / w_s2_total;
 
         if let Some(ref ks) = krec_scores {
@@ -1638,13 +2037,15 @@ fn execute_single_prepared_query(
             let cand_u4: &[u8; HOG245_U4_BYTES] = index.hog245_u4[h_off..h_off + HOG245_U4_BYTES]
                 .try_into()
                 .expect("hog245_u4 slice length matches HOG245_U4_BYTES");
-            Some(max_dot_u4_shifts_245(
+            let s_raw = max_dot_u4_shifts_245(
                 &pv.hog245_shifts,
                 cand_u4,
                 index.hog245_scale[eidx],
-            ))
+            );
+            let a_compat = aspect_compat(pv.sig.aspect, index.aspect(eidx));
+            Some(if s_raw > 0.0 { s_raw * a_compat } else { s_raw })
         };
-        let (fgw_s, cham_s) = stage2_aux[i];
+        let (fgw_s, cham_s, equad_s) = stage2_aux[i];
         let krec_s = krec_scores.as_ref().map(|v| v[i]);
         let cons_b = consensus_boosts.as_ref().map(|v| v[i]);
         let fused = final_scores[i];
@@ -1669,8 +2070,10 @@ fn execute_single_prepared_query(
             hog245_score: hog245_s.map(|v| (v * 10000.0).round() / 10000.0),
             fgw_score: fgw_s.map(|v| (v * 10000.0).round() / 10000.0),
             chamfer_score: cham_s.map(|v| (v * 10000.0).round() / 10000.0),
+            elastic_quad_score: equad_s.map(|v| (v * 10000.0).round() / 10000.0),
             consensus_boost: cons_b.map(|v| (v * 10000.0).round() / 10000.0),
             krec_score: krec_s.map(|v| (v * 10000.0).round() / 10000.0),
+            binarize_mode: Some(pv.binarize_mode.to_string()),
             aspect: (index.aspect(eidx) * 1000.0).round() / 1000.0,
             mirrored: pv.mirrored,
             angle: pv.angle,
@@ -1767,37 +2170,260 @@ fn execute_single_prepared_query(
         })
     });
 
-    let selected = if cfg.per_char > 0 {
-        select_balanced_per_char_index_hits(deduped_hits, cfg.per_char, cfg.top_k)
+    SingleViewOutput {
+        deduped_hits,
+        alias_char_lists,
+        duplicates_collapsed,
+        expected_rank,
+    }
+}
+
+fn execute_ensemble_query(
+    pq: &PreparedIndexQuery,
+    index: &EpidxIndex,
+    active_indices: &[usize],
+    cfg: &QueryIndexConfig,
+    parallel_inner: bool,
+) -> QueryIndexResult {
+    struct EnsembleEntry {
+        hit: IndexHit,
+        alias_chars: Vec<char>,
+        best_weighted_score: f32,
+        entry_rrf: f32,
+    }
+
+    struct EnsembleHeadword {
+        rrf_sum: f32,
+        best_view_score: f32,
+        entries: HashMap<(String, String), EnsembleEntry>,
+    }
+
+    let view_top = if cfg.top_k == 0 {
+        ENSEMBLE_VIEW_MIN_TOP.max(cfg.rerank_pool)
     } else {
-        let cap = if cfg.top_k > 0 {
-            cfg.top_k.min(deduped_hits.len())
-        } else {
-            deduped_hits.len()
-        };
-        let mut out = Vec::with_capacity(cap);
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for hit in deduped_hits {
-            if cfg.max_per_char > 0 {
-                let cnt = counts.entry(hit.char.clone()).or_insert(0);
-                if *cnt >= cfg.max_per_char {
-                    continue;
-                }
-                *cnt += 1;
+        ENSEMBLE_VIEW_MIN_TOP.max(cfg.top_k)
+    };
+
+    let mut view_outputs: Vec<(f32, SingleViewOutput)> = Vec::with_capacity(ENSEMBLE_VIEWS.len());
+    for &(vmode, weight) in &ENSEMBLE_VIEWS {
+        let out = execute_single_view_pool(
+            pq,
+            index,
+            active_indices,
+            cfg,
+            vmode,
+            view_top,
+            parallel_inner,
+        );
+        view_outputs.push((weight, out));
+    }
+
+    let balanced_collapsed = view_outputs
+        .first()
+        .map(|(_, o)| o.duplicates_collapsed)
+        .unwrap_or(0);
+    let balanced_fallback_expected = view_outputs
+        .first()
+        .and_then(|(_, o)| o.expected_rank.clone());
+
+    let weight_sum: f32 = ENSEMBLE_VIEWS.iter().map(|&(_, w)| w).sum();
+    let max_rrf = weight_sum / (ENSEMBLE_RRF_K + 1.0);
+
+    let mut headwords: HashMap<String, EnsembleHeadword> = HashMap::new();
+
+    for (weight, vout) in view_outputs {
+        let mut cp_rank_in_view: HashMap<String, usize> = HashMap::new();
+        for (hit_idx, (hit, achars)) in vout
+            .deduped_hits
+            .into_iter()
+            .zip(vout.alias_char_lists.into_iter())
+            .enumerate()
+        {
+            let cp = hit.codepoint.clone();
+            let admitted = if cp_rank_in_view.contains_key(&cp) {
+                true
+            } else if cp_rank_in_view.len() < view_top {
+                let rank_m = cp_rank_in_view.len() + 1;
+                cp_rank_in_view.insert(cp.clone(), rank_m);
+                let hw = headwords.entry(cp.clone()).or_insert_with(|| EnsembleHeadword {
+                    rrf_sum: 0.0,
+                    best_view_score: f32::NEG_INFINITY,
+                    entries: HashMap::new(),
+                });
+                hw.rrf_sum += weight / (ENSEMBLE_RRF_K + rank_m as f32);
+                true
+            } else {
+                false
+            };
+
+            if !admitted {
+                continue;
             }
-            out.push(hit);
-            if cfg.top_k > 0 && out.len() >= cfg.top_k {
-                break;
+
+            let hw = headwords
+                .get_mut(&cp)
+                .expect("admitted codepoint must exist in headwords map");
+            let weighted_s = weight * hit.score;
+            if weighted_s > hw.best_view_score {
+                hw.best_view_score = weighted_s;
+            }
+            let entry_contrib = weight / (ENSEMBLE_RRF_K + (hit_idx + 1) as f32);
+            let entry_key = (hit.book_id.clone(), hit.member.clone());
+
+            match hw.entries.get_mut(&entry_key) {
+                Some(existing) => {
+                    existing.entry_rrf += entry_contrib;
+                    let mut merged_aliases = existing.hit.aliases.clone();
+                    for al in &hit.aliases {
+                        if !merged_aliases.contains(al) {
+                            merged_aliases.push(al.clone());
+                        }
+                    }
+                    for ac in achars {
+                        if !existing.alias_chars.contains(&ac) {
+                            existing.alias_chars.push(ac);
+                        }
+                    }
+                    if weighted_s > existing.best_weighted_score {
+                        existing.best_weighted_score = weighted_s;
+                        existing.hit = hit;
+                    }
+                    existing.hit.aliases = merged_aliases;
+                }
+                None => {
+                    hw.entries.insert(
+                        entry_key,
+                        EnsembleEntry {
+                            hit,
+                            alias_chars: achars,
+                            best_weighted_score: weighted_s,
+                            entry_rrf: entry_contrib,
+                        },
+                    );
+                }
             }
         }
-        out
-    };
+    }
+
+    let mut ranked_hws: Vec<(String, f32, f32, Vec<EnsembleEntry>)> = headwords
+        .into_iter()
+        .map(|(cp, hw)| {
+            let norm_score = if max_rrf > 0.0 {
+                (hw.rrf_sum / max_rrf).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut entries: Vec<EnsembleEntry> = hw.entries.into_values().collect();
+            entries.sort_by(|a, b| {
+                b.entry_rrf
+                    .total_cmp(&a.entry_rrf)
+                    .then_with(|| b.best_weighted_score.total_cmp(&a.best_weighted_score))
+                    .then_with(|| a.hit.book_id.cmp(&b.hit.book_id))
+                    .then_with(|| a.hit.member.cmp(&b.hit.member))
+            });
+            (cp, norm_score, hw.best_view_score, entries)
+        })
+        .collect();
+
+    ranked_hws.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut ensemble_hits: Vec<IndexHit> = Vec::new();
+    let mut ensemble_alias_chars: Vec<Vec<char>> = Vec::new();
+    for (_cp, norm_score, _best_vs, entries) in ranked_hws {
+        let rounded_score = (norm_score * 10000.0).round() / 10000.0;
+        for mut entry in entries {
+            entry.hit.score = rounded_score;
+            ensemble_hits.push(entry.hit);
+            ensemble_alias_chars.push(entry.alias_chars);
+        }
+    }
+
+    let expected_rank = pq.expected.and_then(|target| {
+        let mut seen_distinct: HashSet<&str> = HashSet::new();
+        for (idx, h) in ensemble_hits.iter().enumerate() {
+            let primary_match = h
+                .char
+                .chars()
+                .next()
+                .map(|c| chars_equivalent(c, target))
+                .unwrap_or(false);
+            let alias_match = ensemble_alias_chars[idx]
+                .iter()
+                .any(|&ac| chars_equivalent(ac, target));
+            if primary_match || alias_match {
+                let raw_rank = idx + 1;
+                let distinct_char_rank = seen_distinct.len() + 1;
+                return Some(ExpectedRankInfo {
+                    char: h.char.clone(),
+                    codepoint: h.codepoint.clone(),
+                    rank: distinct_char_rank,
+                    raw_rank,
+                    distinct_char_rank,
+                    score: h.score,
+                    z_score: h.z_score,
+                    book_id: h.book_id.clone(),
+                    book_name: h.book_name.clone(),
+                    mirrored: h.mirrored,
+                    angle: h.angle,
+                });
+            }
+            seen_distinct.insert(h.char.as_str());
+        }
+        balanced_fallback_expected
+    });
+
+    let selected = select_final_index_hits(ensemble_hits, cfg);
 
     QueryIndexResult {
         query: pq.query_path.to_string_lossy().to_string(),
         query_name: pq.query_name.clone(),
-        duplicates_collapsed,
+        duplicates_collapsed: balanced_collapsed,
         expected_rank,
+        matches: selected,
+    }
+}
+
+fn execute_single_prepared_query(
+    pq: &PreparedIndexQuery,
+    index: &EpidxIndex,
+    active_indices: &[usize],
+    cfg: &QueryIndexConfig,
+    parallel_inner: bool,
+) -> QueryIndexResult {
+    if active_indices.is_empty() || pq.variants.is_empty() {
+        return QueryIndexResult {
+            query: pq.query_path.to_string_lossy().to_string(),
+            query_name: pq.query_name.clone(),
+            duplicates_collapsed: 0,
+            expected_rank: None,
+            matches: Vec::new(),
+        };
+    }
+
+    if cfg.mode == IndexQueryMode::Ensemble {
+        return execute_ensemble_query(pq, index, active_indices, cfg, parallel_inner);
+    }
+
+    let view_out = execute_single_view_pool(
+        pq,
+        index,
+        active_indices,
+        cfg,
+        cfg.mode,
+        cfg.top_k,
+        parallel_inner,
+    );
+    let selected = select_final_index_hits(view_out.deduped_hits, cfg);
+
+    QueryIndexResult {
+        query: pq.query_path.to_string_lossy().to_string(),
+        query_name: pq.query_name.clone(),
+        duplicates_collapsed: view_out.duplicates_collapsed,
+        expected_rank: view_out.expected_rank,
         matches: selected,
     }
 }
@@ -1861,16 +2487,57 @@ pub fn query_epidx_index_batch(
         (pre_indices, 0)
     };
 
-    // Prepare all query variants (angles x optional mirror)
+    // Prepare all query variants (binarize modes x angles x optional mirror x optional multi-aspect)
     let total_queries = query_paths.len();
     let mut prepared_queries: Vec<PreparedIndexQuery> = Vec::with_capacity(total_queries);
     for (q_idx, qp) in query_paths.iter().enumerate() {
-        let query_mask = extract_query_mask_from_path_with_preprocess(
-            qp,
-            cfg.color_query,
-            &cfg.binarize,
-            &cfg.preprocess,
-        )?;
+        let query_masks: Vec<(BinaryMask, &'static str)> = if cfg.dual_binarize {
+            let raw_pp = PreprocessConfig {
+                dog: false,
+                ..cfg.preprocess
+            };
+            let dog_pp = PreprocessConfig {
+                dog: true,
+                ..cfg.preprocess
+            };
+            let raw_res = extract_query_mask_from_path_with_preprocess(
+                qp,
+                cfg.color_query,
+                &cfg.binarize,
+                &raw_pp,
+            );
+            let dog_res = extract_query_mask_from_path_with_preprocess(
+                qp,
+                cfg.color_query,
+                &cfg.binarize,
+                &dog_pp,
+            );
+            let mut masks = Vec::with_capacity(2);
+            match (raw_res, dog_res) {
+                (Ok(rm), Ok(dm)) => {
+                    masks.push((rm, "raw"));
+                    masks.push((dm, "dog"));
+                }
+                (Ok(rm), Err(_)) => {
+                    masks.push((rm, "raw"));
+                }
+                (Err(_), Ok(dm)) => {
+                    masks.push((dm, "dog"));
+                }
+                (Err(e), Err(_)) => return Err(e),
+            }
+            masks
+        } else {
+            let query_mask = extract_query_mask_from_path_with_preprocess(
+                qp,
+                cfg.color_query,
+                &cfg.binarize,
+                &cfg.preprocess,
+            )?;
+            let mode_label = if cfg.preprocess.dog { "dog" } else { "raw" };
+            vec![(query_mask, mode_label)]
+        };
+
         let qname = qp
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1878,72 +2545,125 @@ pub fn query_epidx_index_batch(
             .to_string();
 
         if let Some(ref mask_base) = cfg.save_mask {
-            if let Some((norm_canvas, skel, _)) = prepare_topo_canvas_and_skeleton(&query_mask) {
+            if let Some((norm_canvas, skel, _)) =
+                prepare_topo_canvas_and_skeleton(&query_masks[0].0)
+            {
                 let target = resolve_query_sheet_path(mask_base, &qname, total_queries);
                 render_mask_skeleton_preview(&qname, &norm_canvas, &skel, &target)?;
             }
         }
 
         let aspect_mult = if cfg.multi_aspect { 2 } else { 1 };
-        let mut variants: Vec<PreparedQueryVariant> =
-            Vec::with_capacity(effective_angles.len() * if cfg.mirror { 2 } else { 1 } * aspect_mult);
+        let mut variants: Vec<PreparedQueryVariant> = Vec::with_capacity(
+            query_masks.len()
+                * effective_angles.len()
+                * if cfg.mirror { 2 } else { 1 }
+                * aspect_mult,
+        );
         let mirror_flags: &[bool] = if cfg.mirror { &[false, true] } else { &[false] };
 
-        for &mirrored in mirror_flags {
-            let base_mask = if mirrored {
-                query_mask.flip_horizontal()
-            } else {
-                query_mask.clone()
-            };
-            for &angle in &effective_angles {
-                let rot_mask = if angle.abs() < 1e-4 {
-                    base_mask.clone()
+        for (query_mask, binarize_mode) in &query_masks {
+            for &mirrored in mirror_flags {
+                let base_mask = if mirrored {
+                    query_mask.flip_horizontal()
                 } else {
-                    rotate_binary_mask(&base_mask, angle)
+                    query_mask.clone()
                 };
-                if let Some((canvas, skel, aspect)) = prepare_topo_canvas_and_skeleton(&rot_mask) {
-                    let sig =
-                        extract_topo_signature_from_prepared(&rot_mask, &canvas, &skel, aspect);
-                    let hog245_shifts = if cfg.no_hog245 {
-                        [[0.0f32; HOG245_DIM]; 5]
+                for &angle in &effective_angles {
+                    let rot_mask = if angle.abs() < 1e-4 {
+                        base_mask.clone()
                     } else {
-                        extract_hog245_shifts(&skel)
+                        rotate_binary_mask(&base_mask, angle)
                     };
-                    let graph = extract_stroke_graph_from_prepared(&canvas, &skel);
-                    let chamfer = ChamferGrid::from_mask(&unpack_skel32_bits(&sig.skel32_bits));
-                    variants.push(PreparedQueryVariant {
-                        sig,
-                        hog245_shifts,
-                        graph,
-                        chamfer,
-                        mirrored,
-                        angle,
-                        score_scale: 1.0,
-                    });
-                }
-                if cfg.multi_aspect {
-                    if let Some((canvas_s, skel_s, aspect_s)) =
-                        prepare_topo_canvas_and_skeleton_stretched(&rot_mask)
+                    let stretched_prep = prepare_topo_canvas_and_skeleton_stretched(&rot_mask);
+                    let hog245_shifts_st = if cfg.no_hog245 {
+                        None
+                    } else {
+                        stretched_prep
+                            .as_ref()
+                            .map(|(_, skel_s, _)| extract_hog245_shifts(skel_s))
+                    };
+                    if let Some((canvas, skel, aspect)) =
+                        prepare_topo_canvas_and_skeleton(&rot_mask)
                     {
-                        let sig = extract_topo_signature_from_prepared(
-                            &rot_mask, &canvas_s, &skel_s, aspect_s,
+                        let sig = extract_topo_signature_from_prepared_with_stretched(
+                            &rot_mask,
+                            &canvas,
+                            &skel,
+                            stretched_prep.as_ref().map(|(_, s, _)| s),
+                            aspect,
                         );
                         let hog245_shifts = if cfg.no_hog245 {
                             [[0.0f32; HOG245_DIM]; 5]
+                        } else if let Some(shifts) = hog245_shifts_st {
+                            shifts
                         } else {
-                            extract_hog245_shifts(&skel_s)
+                            extract_hog245_shifts(&skel)
                         };
-                        let graph = extract_stroke_graph_from_prepared(&canvas_s, &skel_s);
-                        let chamfer = ChamferGrid::from_mask(&unpack_skel32_bits(&sig.skel32_bits));
+                        let graph = extract_stroke_graph_from_prepared(&canvas, &skel);
+                        let graph_stretched = graph.tight_stretch();
+                        let skel32_lb = unpack_skel32_bits(&sig.skel32_bits);
+                        let chamfer = ChamferGrid::from_mask(&skel32_lb);
+                        let mut skel32_st = BinaryMask::zeros(SKEL32_SIZE, SKEL32_SIZE);
+                        stretch_mask_32x32(&skel32_lb, &mut skel32_st);
+                        let chamfer_stretched = ChamferGrid::from_mask(&skel32_st);
+                        let tight_quad = TightQuadChamfer::from_stretched_mask(&skel32_st);
+                        let skel32_mass = skel32_popcnt(&sig.skel32_bits);
                         variants.push(PreparedQueryVariant {
                             sig,
                             hog245_shifts,
                             graph,
+                            graph_stretched,
                             chamfer,
+                            chamfer_stretched,
+                            tight_quad,
+                            skel32_mass,
+                            binarize_mode,
                             mirrored,
                             angle,
-                            score_scale: MULTI_ASPECT_STRETCH_SCALE,
+                            score_scale: 1.0,
                         });
+                    }
+                    if cfg.multi_aspect {
+                        if let Some((canvas_s, skel_s, aspect_s)) = stretched_prep {
+                            let sig = extract_topo_signature_from_prepared_with_stretched(
+                                &rot_mask,
+                                &canvas_s,
+                                &skel_s,
+                                Some(&skel_s),
+                                aspect_s,
+                            );
+                            let hog245_shifts = if cfg.no_hog245 {
+                                [[0.0f32; HOG245_DIM]; 5]
+                            } else if let Some(shifts) = hog245_shifts_st {
+                                shifts
+                            } else {
+                                extract_hog245_shifts(&skel_s)
+                            };
+                            let graph = extract_stroke_graph_from_prepared(&canvas_s, &skel_s);
+                            let graph_stretched = graph.tight_stretch();
+                            let skel32_s = unpack_skel32_bits(&sig.skel32_bits);
+                            let chamfer = ChamferGrid::from_mask(&skel32_s);
+                            let mut skel32_st = BinaryMask::zeros(SKEL32_SIZE, SKEL32_SIZE);
+                            stretch_mask_32x32(&skel32_s, &mut skel32_st);
+                            let chamfer_stretched = ChamferGrid::from_mask(&skel32_st);
+                            let tight_quad = TightQuadChamfer::from_stretched_mask(&skel32_st);
+                            let skel32_mass = skel32_popcnt(&sig.skel32_bits);
+                            variants.push(PreparedQueryVariant {
+                                sig,
+                                hog245_shifts,
+                                graph,
+                                graph_stretched,
+                                chamfer,
+                                chamfer_stretched,
+                                tight_quad,
+                                skel32_mass,
+                                binarize_mode,
+                                mirrored,
+                                angle,
+                                score_scale: MULTI_ASPECT_STRETCH_SCALE,
+                            });
+                        }
                     }
                 }
             }
@@ -1984,16 +2704,21 @@ pub fn query_epidx_index_batch(
     Ok(IndexBatchQueryReport {
         engine: "rust".to_string(),
         index: index_path.to_string_lossy().to_string(),
+        mode: cfg.mode,
         mirror: cfg.mirror,
         multi_aspect: cfg.multi_aspect,
         dog: cfg.preprocess.dog,
+        dual_binarize: cfg.dual_binarize,
         drop_border_components: cfg.preprocess.drop_border_components,
         angles: effective_angles,
         no_hog245: cfg.no_hog245,
         no_topo: cfg.no_topo,
         no_quad: cfg.no_quad,
+        no_dual_pool: cfg.no_dual_pool,
         no_fgw: cfg.no_fgw,
         no_chamfer: cfg.no_chamfer,
+        no_elastic_quad: cfg.no_elastic_quad,
+        no_mass_guard: cfg.no_mass_guard,
         no_consensus: cfg.no_consensus,
         qe: cfg.qe,
         krec: cfg.krec,
@@ -2001,6 +2726,7 @@ pub fn query_epidx_index_batch(
         rerank_pool: cfg.rerank_pool,
         fgw_weight: cfg.fgw_weight,
         chamfer_weight: cfg.chamfer_weight,
+        elastic_quad_weight: cfg.elastic_quad_weight,
         consensus_weight: cfg.consensus_weight,
         krec_weight: cfg.krec_weight,
         dedup_identical: cfg.dedup_identical,
@@ -2053,16 +2779,21 @@ pub fn query_epidx_index(
         engine: batch.engine,
         index: batch.index,
         query: single.query,
+        mode: batch.mode,
         mirror: batch.mirror,
         multi_aspect: batch.multi_aspect,
         dog: batch.dog,
+        dual_binarize: batch.dual_binarize,
         drop_border_components: batch.drop_border_components,
         angles: batch.angles,
         no_hog245: batch.no_hog245,
         no_topo: batch.no_topo,
         no_quad: batch.no_quad,
+        no_dual_pool: batch.no_dual_pool,
         no_fgw: batch.no_fgw,
         no_chamfer: batch.no_chamfer,
+        no_elastic_quad: batch.no_elastic_quad,
+        no_mass_guard: batch.no_mass_guard,
         no_consensus: batch.no_consensus,
         qe: batch.qe,
         krec: batch.krec,
@@ -2070,6 +2801,7 @@ pub fn query_epidx_index(
         rerank_pool: batch.rerank_pool,
         fgw_weight: batch.fgw_weight,
         chamfer_weight: batch.chamfer_weight,
+        elastic_quad_weight: batch.elastic_quad_weight,
         consensus_weight: batch.consensus_weight,
         krec_weight: batch.krec_weight,
         dedup_identical: batch.dedup_identical,
@@ -2309,11 +3041,11 @@ mod tests {
 
         let idx_path = dir.path().join("corpus.epidx");
         let brep = build_epidx_index(&[zip_path], &idx_path, &BuildIndexConfig::default()).unwrap();
-        assert_eq!(brep.format, "EPIDX003");
+        assert_eq!(brep.format, "EPIDX004");
         assert_eq!(brep.valid_entries, 3);
         assert!(brep.index_bytes > 0);
         assert!(idx_path.exists());
-        assert_eq!(EpidxIndex::fixed_bytes_per_entry(), 973);
+        assert_eq!(EpidxIndex::fixed_bytes_per_entry(), 1029);
 
         let q_path = dir.path().join("q_window4.png");
         std::fs::write(&q_path, make_glyph_png("window4")).unwrap();
@@ -2330,15 +3062,22 @@ mod tests {
         assert!(!qrep.qe);
         assert!(!qrep.krec);
         assert_eq!(qrep.rerank_pool, 500);
-        assert!((qrep.fgw_weight - 0.35).abs() < 1e-6);
-        assert!((qrep.chamfer_weight - 0.25).abs() < 1e-6);
+        assert!((qrep.fgw_weight - 0.32).abs() < 1e-6);
+        assert!((qrep.chamfer_weight - 0.20).abs() < 1e-6);
+        assert!((qrep.elastic_quad_weight - 0.20).abs() < 1e-6);
         assert!((qrep.consensus_weight - 0.02).abs() < 1e-6);
+        assert!(!qrep.dual_binarize);
+        assert!(!qrep.no_dual_pool);
+        assert!(!qrep.no_elastic_quad);
+        assert!(!qrep.no_mass_guard);
         assert!(!qrep.matches.is_empty());
         assert_eq!(qrep.matches[0].char, "田");
         assert_eq!(qrep.matches[0].codepoint, "U+7530");
         assert!(qrep.matches[0].hog245_score.unwrap() > 0.90);
         assert!(qrep.matches[0].fgw_score.unwrap() > 0.90);
         assert!(qrep.matches[0].chamfer_score.unwrap() > 0.90);
+        assert!(qrep.matches[0].elastic_quad_score.unwrap() > 0.90);
+        assert_eq!(qrep.matches[0].binarize_mode.as_deref(), Some("raw"));
         assert!(qrep.matches[0].consensus_boost.is_some());
         assert!(qrep.matches[0].krec_score.is_none());
         assert_eq!(qrep.expected_rank.as_ref().unwrap().rank, 1);
@@ -2350,29 +3089,264 @@ mod tests {
             no_hog245: true,
             no_topo: true,
             no_quad: true,
+            no_dual_pool: true,
             no_fgw: true,
             no_chamfer: true,
+            no_elastic_quad: true,
+            no_mass_guard: true,
             no_consensus: true,
             ..Default::default()
         };
         let qrep_abl = query_epidx_index(&idx_path, &q_path, None, Some('田'), &qcfg_abl).unwrap();
         assert!(qrep_abl.no_hog245);
+        assert!(qrep_abl.no_dual_pool);
+        assert!(qrep_abl.no_elastic_quad);
+        assert!(qrep_abl.no_mass_guard);
         assert_eq!(qrep_abl.matches[0].char, "田");
         assert!(qrep_abl.matches[0].hog245_score.is_none());
         assert!(qrep_abl.matches[0].fgw_score.is_none());
         assert!(qrep_abl.matches[0].chamfer_score.is_none());
+        assert!(qrep_abl.matches[0].elastic_quad_score.is_none());
         assert!(qrep_abl.matches[0].consensus_boost.is_none());
         assert!(qrep_abl.matches[0].krec_score.is_none());
 
-        // Verify opt-in --qe and --krec still work for ablation comparisons
+        // Verify opt-in --dual-binarize, --qe and --krec work cleanly
         let qcfg_opt = QueryIndexConfig {
             top_k: 5,
+            dual_binarize: true,
             qe: true,
             krec: true,
             ..Default::default()
         };
         let qrep_opt = query_epidx_index(&idx_path, &q_path, None, Some('田'), &qcfg_opt).unwrap();
+        assert!(qrep_opt.dual_binarize);
         assert_eq!(qrep_opt.matches[0].char, "田");
+        assert!(matches!(
+            qrep_opt.matches[0].binarize_mode.as_deref(),
+            Some("raw") | Some("dog")
+        ));
         assert!(qrep_opt.matches[0].krec_score.is_some());
+    }
+
+    #[test]
+    fn test_epidx004_cross_aspect_narrow_woodblock_vs_square_query() {
+        // Index a narrow ~0.45-aspect woodblock 田 alongside square cross_x and i_bar distractors,
+        // then query with a square ~0.90-aspect 田 and verify Rank #1 with high dual-aspect Stage 1+2 scores.
+        let make_narrow_window4 = || -> Vec<u8> {
+            let mut img = RgbImage::from_pixel(64, 64, Rgb([245, 240, 232]));
+            let ink = Rgb([20, 20, 20]);
+            // Narrow 22x48 box (aspect ≈ 0.46) centered at x=21..43, y=8..56
+            for y in 8..56 {
+                for x in 21..24 {
+                    img.put_pixel(x, y, ink);
+                }
+                for x in 40..43 {
+                    img.put_pixel(x, y, ink);
+                }
+                for x in 30..33 {
+                    img.put_pixel(x, y, ink);
+                }
+            }
+            for x in 21..43 {
+                for y in 8..11 {
+                    img.put_pixel(x, y, ink);
+                }
+                for y in 30..33 {
+                    img.put_pixel(x, y, ink);
+                }
+                for y in 53..56 {
+                    img.put_pixel(x, y, ink);
+                }
+            }
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut Cursor::new(&mut bytes), ImageOutputFormat::Png)
+                .unwrap();
+            bytes
+        };
+
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("TE00004.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file("TE00004/characters/U+7530/001.png", opts)
+                .unwrap();
+            zw.write_all(&make_narrow_window4()).unwrap();
+            zw.start_file("TE00004/characters/U+4E42/002.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross_x")).unwrap();
+            zw.start_file("TE00004/characters/U+5DE5/003.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("i_bar")).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let idx_path = dir.path().join("narrow.epidx");
+        build_epidx_index(&[zip_path], &idx_path, &BuildIndexConfig::default()).unwrap();
+
+        let q_path = dir.path().join("q_square_window4.png");
+        std::fs::write(&q_path, make_glyph_png("window4")).unwrap();
+
+        let qcfg = QueryIndexConfig {
+            top_k: 3,
+            angles: vec![0.0],
+            multi_aspect: false, // Even single-pass dual-aspect Stage 1+2 must nail it!
+            ..Default::default()
+        };
+        let qrep = query_epidx_index(&idx_path, &q_path, None, Some('田'), &qcfg).unwrap();
+        assert_eq!(qrep.matches[0].char, "田");
+        assert_eq!(qrep.expected_rank.as_ref().unwrap().rank, 1);
+        assert!(
+            qrep.matches[0].hog245_score.unwrap() > 0.80,
+            "narrow woodblock vs square query hog245 must exceed 0.80, got {:?}",
+            qrep.matches[0].hog245_score
+        );
+        assert!(
+            qrep.matches[0].chamfer_score.unwrap() > 0.78,
+            "dual-aspect Stage 2 chamfer must exceed 0.78, got {:?}",
+            qrep.matches[0].chamfer_score
+        );
+        assert!(
+            qrep.matches[0].elastic_quad_score.unwrap() > 0.78,
+            "dual-aspect Stage 2 elastic quad chamfer must exceed 0.78, got {:?}",
+            qrep.matches[0].elastic_quad_score
+        );
+        assert!(
+            qrep.matches[0].fgw_score.unwrap() > 0.75,
+            "dual-aspect Stage 2 U-SG-FGW must exceed 0.75, got {:?}",
+            qrep.matches[0].fgw_score
+        );
+
+        // Verify --mode quad and --mode strip also rank 田 #1 with tight_quad Chamfer + FGW
+        let qcfg_quad = QueryIndexConfig {
+            mode: IndexQueryMode::Quad,
+            top_k: 3,
+            angles: vec![0.0],
+            multi_aspect: false,
+            ..Default::default()
+        };
+        let qrep_quad =
+            query_epidx_index(&idx_path, &q_path, None, Some('田'), &qcfg_quad).unwrap();
+        assert_eq!(qrep_quad.mode, IndexQueryMode::Quad);
+        assert_eq!(qrep_quad.matches[0].char, "田");
+        assert_eq!(qrep_quad.expected_rank.as_ref().unwrap().rank, 1);
+        assert!(qrep_quad.matches[0].chamfer_score.is_none());
+        assert!(
+            qrep_quad.matches[0].elastic_quad_score.unwrap() > 0.78,
+            "quad mode tight_quad_chamfer must exceed 0.78, got {:?}",
+            qrep_quad.matches[0].elastic_quad_score
+        );
+        assert!(qrep_quad.matches[0].fgw_score.unwrap() > 0.70);
+
+        let qcfg_strip = QueryIndexConfig {
+            mode: IndexQueryMode::Strip,
+            top_k: 3,
+            angles: vec![0.0],
+            multi_aspect: false,
+            ..Default::default()
+        };
+        let qrep_strip =
+            query_epidx_index(&idx_path, &q_path, None, Some('田'), &qcfg_strip).unwrap();
+        assert_eq!(qrep_strip.mode, IndexQueryMode::Strip);
+        assert_eq!(qrep_strip.matches[0].char, "田");
+        assert_eq!(qrep_strip.expected_rank.as_ref().unwrap().rank, 1);
+        assert!(qrep_strip.matches[0].chamfer_score.is_none());
+        assert!(qrep_strip.matches[0].elastic_quad_score.unwrap() > 0.78);
+        assert!(qrep_strip.matches[0].fgw_score.unwrap() > 0.70);
+
+        // Verify --mode ensemble fuses balanced + quad + strip in-memory via normalized RRF in (0, 1]
+        let qcfg_ens = QueryIndexConfig {
+            mode: IndexQueryMode::Ensemble,
+            top_k: 3,
+            max_per_char: 2,
+            angles: vec![0.0],
+            multi_aspect: false,
+            ..Default::default()
+        };
+        let qrep_ens =
+            query_epidx_index(&idx_path, &q_path, None, Some('田'), &qcfg_ens).unwrap();
+        assert_eq!(qrep_ens.mode, IndexQueryMode::Ensemble);
+        assert_eq!(qrep_ens.matches.len(), 3);
+        assert_eq!(qrep_ens.matches[0].char, "田");
+        assert_eq!(qrep_ens.expected_rank.as_ref().unwrap().rank, 1);
+        assert!(
+            (qrep_ens.matches[0].score - 1.0).abs() < 1e-4,
+            "rank-#1 across all 3 views must normalize to 1.0, got {}",
+            qrep_ens.matches[0].score
+        );
+        for h in &qrep_ens.matches {
+            assert!(h.score > 0.0 && h.score <= 1.0);
+            assert!(h.binarize_mode.is_some());
+        }
+        assert!(qrep_ens.matches[0].coarse_score > 0.5);
+        assert!(qrep_ens.matches[0].fgw_score.unwrap() > 0.75);
+        assert!(qrep_ens.matches[0].chamfer_score.unwrap() > 0.78);
+        assert!(qrep_ens.matches[0].elastic_quad_score.unwrap() > 0.78);
+        assert!(qrep_ens.matches[0].consensus_boost.is_some());
+    }
+
+    #[test]
+    fn test_epidx004_ensemble_rrf_multi_entry_and_max_per_char() {
+        // Index two books with 2 distinct entries per headword and verify --mode ensemble
+        // deduplicates entries across the 3 views, respects --max-per-char, and normalizes scores cleanly in (0, 1].
+        let dir = tempdir().unwrap();
+        let z1 = dir.path().join("TE00001.zip");
+        let z2 = dir.path().join("TE00005.zip");
+        for (zp, bid) in [(&z1, "TE00001"), (&z2, "TE00005")] {
+            let f = File::create(zp).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file(format!("{bid}/characters/U+7530/001.png"), opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("window4")).unwrap();
+            zw.start_file(format!("{bid}/characters/U+4E42/002.png"), opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross_x")).unwrap();
+            zw.start_file(format!("{bid}/characters/U+5DE5/003.png"), opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("i_bar")).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let idx_path = dir.path().join("multi_book.epidx");
+        build_epidx_index(&[z1, z2], &idx_path, &BuildIndexConfig::default()).unwrap();
+
+        let q_path = dir.path().join("q_window4.png");
+        std::fs::write(&q_path, make_glyph_png("window4")).unwrap();
+
+        // With dedup_identical = false and max_per_char = 2, each headword can contribute 2 distinct (book_id, member) entries.
+        let qcfg = QueryIndexConfig {
+            mode: IndexQueryMode::Ensemble,
+            top_k: 6,
+            max_per_char: 2,
+            dedup_identical: false,
+            angles: vec![0.0],
+            multi_aspect: false,
+            ..Default::default()
+        };
+        let rep = query_epidx_index(&idx_path, &q_path, None, Some('田'), &qcfg).unwrap();
+        assert_eq!(rep.mode, IndexQueryMode::Ensemble);
+        assert_eq!(rep.matches.len(), 6);
+        // Top 2 entries must be the two distinct book entries of 田, both carrying normalized RRF score 1.0
+        assert_eq!(rep.matches[0].char, "田");
+        assert_eq!(rep.matches[1].char, "田");
+        assert_ne!(rep.matches[0].book_id, rep.matches[1].book_id);
+        assert!((rep.matches[0].score - 1.0).abs() < 1e-4);
+        assert!((rep.matches[1].score - 1.0).abs() < 1e-4);
+        assert_eq!(rep.expected_rank.as_ref().unwrap().distinct_char_rank, 1);
+
+        // With max_per_char = 1, only 1 entry per headword is returned (3 distinct headwords total)
+        let qcfg_1 = QueryIndexConfig {
+            max_per_char: 1,
+            ..qcfg
+        };
+        let rep1 = query_epidx_index(&idx_path, &q_path, None, Some('田'), &qcfg_1).unwrap();
+        assert_eq!(rep1.matches.len(), 3);
+        let uniq_chars: HashSet<&str> = rep1.matches.iter().map(|m| m.char.as_str()).collect();
+        assert_eq!(uniq_chars.len(), 3);
+        assert_eq!(rep1.matches[0].char, "田");
+        assert!(rep1.matches[0].score > rep1.matches[1].score);
     }
 }

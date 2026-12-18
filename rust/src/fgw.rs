@@ -135,6 +135,125 @@ impl StrokeGraph {
             dist_upper,
         }
     }
+
+    /// Return a tight-stretched copy of this `StrokeGraph` whose node coordinates `[x_q, y_q]`,
+    /// stroke tangents `(cos 2θ, sin 2θ)`, and hybrid structural distance matrix `dist_upper`
+    /// are re-normalized independently along X and Y into `[-0.875, +0.875]^2` (matching a
+    /// full-canvas `64×64` pad-4 square glyph).
+    ///
+    /// Runs in ~200 nanoseconds on the stack with zero heap allocations, enabling aspect-aligned
+    /// Stage 2 `U-SG-FGW` matching across narrow woodblock columns and square seals at zero
+    /// extra index byte cost.
+    pub fn tight_stretch(&self) -> Self {
+        let n = (self.n as usize).min(MAX_FGW_NODES);
+        if n == 0 {
+            return Self::default();
+        }
+
+        let mut min_x = i8::MAX;
+        let mut max_x = i8::MIN;
+        let mut min_y = i8::MAX;
+        let mut max_y = i8::MIN;
+        for i in 0..n {
+            let x = self.nodes[i][0];
+            let y = self.nodes[i][1];
+            if x < min_x {
+                min_x = x;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+        }
+
+        // Target half-extent matches 64x64 pad=4 canvas: (32 - 4) / 32 * 127 = 111.125
+        const TARGET_HALF: f32 = 111.125;
+        const INV127: f32 = 1.0 / 127.0;
+
+        let span_x = (max_x as f32) - (min_x as f32);
+        let span_y = (max_y as f32) - (min_y as f32);
+        let mid_x = 0.5 * ((min_x as f32) + (max_x as f32));
+        let mid_y = 0.5 * ((min_y as f32) + (max_y as f32));
+        let sx = if span_x >= 16.0 {
+            (2.0 * TARGET_HALF) / span_x
+        } else {
+            1.0
+        };
+        let sy = if span_y >= 16.0 {
+            (2.0 * TARGET_HALF) / span_y
+        } else {
+            1.0
+        };
+
+        let mut out = Self {
+            n: n as u8,
+            nodes: self.nodes,
+            dist_upper: [0u8; FGW_DIST_PACKED_LEN],
+        };
+
+        let mut orig_xy = [(0.0f32, 0.0f32); MAX_FGW_NODES];
+        let mut st_xy = [(0.0f32, 0.0f32); MAX_FGW_NODES];
+        for i in 0..n {
+            let nd = self.nodes[i];
+            let ox = (nd[0] as f32) * INV127;
+            let oy = (nd[1] as f32) * INV127;
+            orig_xy[i] = (ox, oy);
+
+            let nx_q = (((nd[0] as f32) - mid_x) * sx)
+                .round()
+                .clamp(-127.0, 127.0) as i8;
+            let ny_q = (((nd[1] as f32) - mid_y) * sy)
+                .round()
+                .clamp(-127.0, 127.0) as i8;
+            st_xy[i] = ((nx_q as f32) * INV127, (ny_q as f32) * INV127);
+
+            let (c2_new, s2_new) = if nd[4] == ROLE_LOOP || (nd[2] == 0 && nd[3] == 0) {
+                (nd[2], nd[3])
+            } else {
+                let c2 = (nd[2] as f32) * INV127;
+                let s2 = (nd[3] as f32) * INV127;
+                let theta = 0.5 * s2.atan2(c2);
+                let tx = theta.cos() * sx;
+                let ty = theta.sin() * sy;
+                let theta_st = ty.atan2(tx);
+                let two_t = 2.0 * theta_st;
+                (
+                    (two_t.cos() * 127.0).round().clamp(-127.0, 127.0) as i8,
+                    (two_t.sin() * 127.0).round().clamp(-127.0, 127.0) as i8,
+                )
+            };
+
+            out.nodes[i] = [nx_q, ny_q, c2_new, s2_new, nd[4], nd[5]];
+        }
+
+        for i in 0..n {
+            let (oxi, oyi) = orig_xy[i];
+            let (sxi, syi) = st_xy[i];
+            let ci = self.nodes[i][5];
+            for j in (i + 1)..n {
+                let (oxj, oyj) = orig_xy[j];
+                let (sxj, syj) = st_xy[j];
+                let d_e_orig = (oxi - oxj).hypot(oyi - oyj) * 0.5;
+                let d_e_st = (sxi - sxj).hypot(syi - syj) * 0.5;
+
+                let c_st = if ci != self.nodes[j][5] {
+                    1.09 * d_e_st + 0.135
+                } else {
+                    let c_orig = self.dist(i, j);
+                    (c_orig + (d_e_st - d_e_orig)).clamp(0.0, 2.25)
+                };
+                let q = (c_st / FGW_DIST_STEP).clamp(0.0, 15.0).round() as u8;
+                out.set_dist_q(i, j, q);
+            }
+        }
+
+        out
+    }
 }
 
 /// Hyperparameters for the Unbalanced Stroke-Graph FGW (`U-SG-FGW`) solver.
@@ -160,7 +279,7 @@ pub struct FgwConfig {
 impl Default for FgwConfig {
     fn default() -> Self {
         Self {
-            alpha: 0.42,
+            alpha: 0.45,
             eps: 0.015,
             tau: 0.35,
             outer_iters: 4,
@@ -169,6 +288,17 @@ impl Default for FgwConfig {
             partial_query: false,
         }
     }
+}
+
+/// Smooth skeleton-complexity hubness guard computed from `32×32` skeleton `popcnt` mass ratio.
+///
+/// Applies zero penalty (`1.0`) for up to `±20%` stroke mass variation (`|ln(r)| <= 0.18`),
+/// and smoothly suppresses dense multi-stroke hubs matching sparse/open queries.
+#[inline]
+pub fn skel_mass_guard(mass_a: u32, mass_b: u32) -> f32 {
+    let r = (mass_a.max(1) as f32) / (mass_b.max(1) as f32);
+    let excess = (r.ln().abs() - 0.18).max(0.0);
+    (-0.50 * excess * excess).exp()
 }
 
 #[derive(Clone, Copy)]
@@ -748,7 +878,7 @@ pub fn usg_fgw_similarity(g1: &StrokeGraph, g2: &StrokeGraph, cfg: &FgwConfig) -
                 0.35
             };
 
-            *m_cell = 0.45 * d_xy + 0.35 * d_orient + 0.20 * d_role;
+            *m_cell = 0.36 * d_xy + 0.40 * d_orient + 0.24 * d_role;
         }
     }
 
@@ -1057,6 +1187,86 @@ mod tests {
         assert!(
             elapsed_ms < 2500.0,
             "300 U-SG-FGW pairs took {elapsed_ms:.2} ms in debug build"
+        );
+    }
+
+    #[test]
+    fn test_skel_mass_guard_thresholds_and_symmetry() {
+        // Ratio 1.15 -> |ln(1.15)| ≈ 0.1398 <= 0.18 -> exact 1.0
+        let g_near = skel_mass_guard(115, 100);
+        assert!(
+            (g_near - 1.0).abs() < 1e-6,
+            "ratio 1.15 must return 1.0, got {g_near:.6}"
+        );
+        assert!((g_near - skel_mass_guard(100, 115)).abs() < 1e-6);
+
+        // Ratio 2.5 -> strongly suppressed (< 0.80) and symmetric
+        let g_far = skel_mass_guard(250, 100);
+        assert!(
+            g_far < 0.80,
+            "ratio 2.5 must be < 0.80, got {g_far:.6}"
+        );
+        assert!((g_far - skel_mass_guard(100, 250)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_stroke_graph_tight_stretch_aligns_narrow_and_square_glyphs() {
+        // Build a square ~0.92-aspect 4-window glyph and a narrow ~0.46-aspect woodblock column
+        // version, then verify tight_stretch boosts U-SG-FGW alignment substantially.
+        let draw_box_cross = |w_box: usize, h_box: usize| -> BinaryMask {
+            let mut m = BinaryMask::zeros(64, 64);
+            let x0 = (64 - w_box) / 2;
+            let y0 = (64 - h_box) / 2;
+            let x1 = x0 + w_box;
+            let y1 = y0 + h_box;
+            let xm = (x0 + x1) / 2;
+            let ym = (y0 + y1) / 2;
+            for y in y0..y1 {
+                for x in x0..x0 + 3 {
+                    m.set(x, y, true);
+                }
+                for x in x1 - 3..x1 {
+                    m.set(x, y, true);
+                }
+                for x in xm - 1..xm + 2 {
+                    m.set(x, y, true);
+                }
+            }
+            for x in x0..x1 {
+                for y in y0..y0 + 3 {
+                    m.set(x, y, true);
+                }
+                for y in ym - 1..ym + 2 {
+                    m.set(x, y, true);
+                }
+                for y in y1 - 3..y1 {
+                    m.set(x, y, true);
+                }
+            }
+            m
+        };
+
+        let square = draw_box_cross(48, 52); // aspect ≈ 0.92
+        let narrow = draw_box_cross(24, 52); // aspect ≈ 0.46
+
+        let g_sq = extract_stroke_graph(&square).unwrap();
+        let g_na = extract_stroke_graph(&narrow).unwrap();
+        let cfg = FgwConfig::default();
+
+        let sim_lb = usg_fgw_similarity(&g_sq, &g_na, &cfg);
+        let g_sq_st = g_sq.tight_stretch();
+        let g_na_st = g_na.tight_stretch();
+        let sim_st = usg_fgw_similarity(&g_sq_st, &g_na_st, &cfg);
+
+        // Self-identity under tight_stretch remains very high
+        let self_st = usg_fgw_similarity(&g_sq, &g_sq_st, &cfg);
+        assert!(
+            self_st > 0.90,
+            "tight_stretch on already-square glyph should stay > 0.90, got {self_st:.4}"
+        );
+        assert!(
+            sim_st > sim_lb + 0.02 && sim_st > 0.85,
+            "tight_stretch must boost narrow-vs-square FGW alignment (st={sim_st:.4} vs lb={sim_lb:.4})"
         );
     }
 }

@@ -2600,7 +2600,10 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
     // Verify --help for build-index and query-index
     for &(subcmd, needle) in &[
         ("build-index", "entries_per_sec"),
-        ("query-index", "coarse_score, fgw_score, chamfer_score, consensus_boost"),
+        (
+            "query-index",
+            "coarse_score, fgw_score, chamfer_score, elastic_quad_score, consensus_boost",
+        ),
     ] {
         let out = Command::new(epigraphy_bin())
             .args([subcmd, "--help"])
@@ -2714,7 +2717,7 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
     );
     assert!(idx_path.exists());
     let bdata: Value = serde_json::from_str(&std::fs::read_to_string(&build_json).unwrap()).unwrap();
-    assert_eq!(bdata["format"], "EPIDX003");
+    assert_eq!(bdata["format"], "EPIDX004");
     assert_eq!(bdata["valid_entries"], 3);
 
     // 2. Single-query query-index with contact sheet + expected rank
@@ -2754,9 +2757,14 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
     let qdata: Value = serde_json::from_str(&std::fs::read_to_string(&q_json).unwrap()).unwrap();
     assert_eq!(qdata["multi_aspect"], true);
     assert_eq!(qdata["no_hog245"], false);
+    assert_eq!(qdata["dual_binarize"], false);
+    assert_eq!(qdata["no_dual_pool"], false);
+    assert_eq!(qdata["no_elastic_quad"], false);
+    assert_eq!(qdata["no_mass_guard"], false);
     assert_eq!(qdata["rerank_pool"], 500);
-    assert!((qdata["fgw_weight"].as_f64().unwrap() - 0.35).abs() < 1e-4);
-    assert!((qdata["chamfer_weight"].as_f64().unwrap() - 0.25).abs() < 1e-4);
+    assert!((qdata["fgw_weight"].as_f64().unwrap() - 0.32).abs() < 1e-4);
+    assert!((qdata["chamfer_weight"].as_f64().unwrap() - 0.20).abs() < 1e-4);
+    assert!((qdata["elastic_quad_weight"].as_f64().unwrap() - 0.20).abs() < 1e-4);
     assert!((qdata["consensus_weight"].as_f64().unwrap() - 0.02).abs() < 1e-4);
     assert_eq!(qdata["qe"], false);
     assert_eq!(qdata["krec"], false);
@@ -2766,6 +2774,8 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
     assert!(qdata["matches"][0]["hog245_score"].as_f64().unwrap() > 0.90);
     assert!(qdata["matches"][0]["fgw_score"].as_f64().unwrap() > 0.90);
     assert!(qdata["matches"][0]["chamfer_score"].as_f64().unwrap() > 0.90);
+    assert!(qdata["matches"][0]["elastic_quad_score"].as_f64().unwrap() > 0.90);
+    assert_eq!(qdata["matches"][0]["binarize_mode"], "raw");
     assert!(qdata["matches"][0]["consensus_boost"].is_number());
     assert!(qdata["matches"][0].get("krec_score").is_none());
     assert_eq!(qdata["expected_rank"]["rank"], 1);
@@ -2782,8 +2792,11 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
             q2.to_str().unwrap(),
             "--no-multi-aspect",
             "--no-hog245",
+            "--no-dual-pool",
             "--no-fgw",
             "--no-chamfer",
+            "--no-elastic-quad",
+            "--no-mass-guard",
             "--no-consensus",
             "--top",
             "3",
@@ -2800,6 +2813,9 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
     let bqdata: Value = serde_json::from_str(&std::fs::read_to_string(&bq_json).unwrap()).unwrap();
     assert_eq!(bqdata["multi_aspect"], false);
     assert_eq!(bqdata["no_hog245"], true);
+    assert_eq!(bqdata["no_dual_pool"], true);
+    assert_eq!(bqdata["no_elastic_quad"], true);
+    assert_eq!(bqdata["no_mass_guard"], true);
     let results = bqdata["results"].as_array().unwrap();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0]["matches"][0]["char"], "田");
@@ -2807,10 +2823,11 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
     assert!(results[0]["matches"][0].get("hog245_score").is_none());
     assert!(results[0]["matches"][0].get("fgw_score").is_none());
     assert!(results[0]["matches"][0].get("chamfer_score").is_none());
+    assert!(results[0]["matches"][0].get("elastic_quad_score").is_none());
     assert!(results[0]["matches"][0].get("consensus_boost").is_none());
     assert!(results[0]["matches"][0].get("krec_score").is_none());
 
-    // 4. Opt-in --qe and --krec ablation flags
+    // 4. Opt-in --dual-binarize, --qe, and --krec ablation flags
     let opt_json = dir.path().join("query_opt.json");
     let out_opt = Command::new(epigraphy_bin())
         .args([
@@ -2819,12 +2836,15 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
             idx_path.to_str().unwrap(),
             "--query",
             q1.to_str().unwrap(),
+            "--dual-binarize",
             "--qe",
             "--krec",
             "--chamfer-weight",
-            "0.22",
+            "0.20",
+            "--elastic-quad-weight",
+            "0.20",
             "--fgw-weight",
-            "0.38",
+            "0.35",
             "--consensus-weight",
             "0.055",
             "--top",
@@ -2836,12 +2856,94 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
         .unwrap();
     assert!(
         out_opt.status.success(),
-        "query-index opt-in qe/krec failed: {}",
+        "query-index opt-in dual-binarize/qe/krec failed: {}",
         String::from_utf8_lossy(&out_opt.stderr)
     );
     let optdata: Value = serde_json::from_str(&std::fs::read_to_string(&opt_json).unwrap()).unwrap();
+    assert_eq!(optdata["dual_binarize"], true);
     assert_eq!(optdata["qe"], true);
     assert_eq!(optdata["krec"], true);
     assert_eq!(optdata["matches"][0]["char"], "田");
+    assert!(matches!(
+        optdata["matches"][0]["binarize_mode"].as_str(),
+        Some("raw") | Some("dog")
+    ));
     assert!(optdata["matches"][0]["krec_score"].is_number());
+
+    // 5. Indexed elastic part modes: --mode quad and --mode strip
+    for mode_name in ["quad", "strip"] {
+        let mode_json = dir.path().join(format!("query_mode_{mode_name}.json"));
+        let out_mode = Command::new(epigraphy_bin())
+            .args([
+                "query-index",
+                "--index",
+                idx_path.to_str().unwrap(),
+                "--query",
+                q1.to_str().unwrap(),
+                "--mode",
+                mode_name,
+                "--angles",
+                "0",
+                "--top",
+                "3",
+                "--json-out",
+                mode_json.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_mode.status.success(),
+            "query-index --mode {mode_name} failed: {}",
+            String::from_utf8_lossy(&out_mode.stderr)
+        );
+        let mdata: Value =
+            serde_json::from_str(&std::fs::read_to_string(&mode_json).unwrap()).unwrap();
+        assert_eq!(mdata["mode"], mode_name);
+        assert_eq!(mdata["matches"][0]["char"], "田");
+        assert!(mdata["matches"][0].get("chamfer_score").is_none());
+        assert!(mdata["matches"][0]["elastic_quad_score"].is_number());
+        assert!(mdata["matches"][0]["fgw_score"].is_number());
+    }
+
+    // 6. Native in-memory tri-view RRF mode: --mode ensemble
+    let ens_json = dir.path().join("query_mode_ensemble.json");
+    let out_ens = Command::new(epigraphy_bin())
+        .args([
+            "query-index",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--query",
+            q1.to_str().unwrap(),
+            "--mode",
+            "ensemble",
+            "--expected",
+            "田",
+            "--angles",
+            "0",
+            "--top",
+            "3",
+            "--json-out",
+            ens_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ens.status.success(),
+        "query-index --mode ensemble failed: {}",
+        String::from_utf8_lossy(&out_ens.stderr)
+    );
+    let edata: Value = serde_json::from_str(&std::fs::read_to_string(&ens_json).unwrap()).unwrap();
+    assert_eq!(edata["mode"], "ensemble");
+    assert_eq!(edata["matches"][0]["char"], "田");
+    assert_eq!(edata["expected_rank"]["rank"], 1);
+    let ens_score = edata["matches"][0]["score"].as_f64().unwrap();
+    assert!(
+        (ens_score - 1.0).abs() < 1e-4,
+        "expected normalized RRF score 1.0 for unanimous #1, got {ens_score}"
+    );
+    assert!(edata["matches"][0]["fgw_score"].is_number());
+    assert!(edata["matches"][0]["chamfer_score"].is_number());
+    assert!(edata["matches"][0]["elastic_quad_score"].is_number());
+    assert!(edata["matches"][0]["consensus_boost"].is_number());
+    assert_eq!(edata["matches"][0]["binarize_mode"], "raw");
 }

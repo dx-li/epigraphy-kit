@@ -87,26 +87,35 @@ Full end-to-end per-glyph pipeline: local illumination background subtraction + 
 
 > At ~20,461 glyphs/sec, scoring all **123,000 CODH *Tensho* glyphs** requires ~6 seconds of compute time (vs. several minutes in Python).
 
-#### `EPIDX003` Training-Free Edge-Compute Index (`build-index` / `query-index`, v0.15.0+)
+#### `EPIDX004` Dual-Aspect Training-Free Edge-Compute Index (`build-index` / `query-index`, v0.16.0+)
 
-For interactive sub-second full-corpus retrieval with zero GPU and zero neural weights, **v0.15.0** introduces **`EPIDX003`**—a deflate-compressed binary index combining 4-bit quantized `5-shift HOG245`, pure-skeleton 8-orientation `TopoPyramid`, `72-d` `TopoInvariants` ($\beta_0/\beta_1$ holes, Rutovitz `CN` junctions, log-polar context), robust `Quad/Strip` sub-descriptors, `32×32` 4-orientation Chamfer, **`24`-node `4-bit` Unbalanced Stroke-Graph Fused Gromov-Wasserstein (`U-SG-FGW`)** optimal transport, and zero-drift **Cross-Edition Multi-Book Consensus**. See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full architecture math, ablations, and reproducible `EpiBench` scripts.
+For interactive sub-second full-corpus retrieval with zero GPU and zero neural weights, **v0.16.0** upgrades the edge index to **`EPIDX004`**—combining sublinear square-root scale-adaptive `--dog`, Dual-Aspect Stage 1 (`124 B` tight-stretched `5-shift HOG245` + `224 B` letterbox 8-orientation `TopoPyramid` + `36 B` `72-d` `TopoInvariants` + upgraded `5×3×3` tight-square `Quad`/`Strip` guarded by smooth `aspect_compat`), Dual-Pool Stage-1 Union (`Top-65% Global` $\cup$ `Top-45% Part+Topo`), zero-extra-byte Dual-Aspect Stage 2 (`Oriented Chamfer` + sliding `Elastic 2×2 Quad Chamfer` + drop-worst-1 `TightQuadChamfer` + `popcnt`-guarded dual-aspect **`U-SG-FGW`** optimal transport), zero-drift **Cross-Edition Multi-Book Consensus**, opt-in **`--dual-binarize`** (`RAW` + `DoG` single-pass fusion), and sub-second indexed elastic part / tri-view RRF modes (**`--mode balanced|quad|strip|ensemble`**). See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full architecture math, ablations, and reproducible `EpiBench` scripts.
 
-- **Edge Footprint:** **`86.52 MiB`** on disk for **`148,842`** disjoint ROIS-DS CODH glyphs (**`610 B/glyph`** compressed; **`973 B/entry`** fixed RAM) — smaller than `DINOv2-Small`'s neural weights alone (`88.2 MB`) while holding the entire 36-book corpus offline!
+- **Edge Footprint:** **`94.44 MiB`** on disk for **`148,842`** disjoint ROIS-DS CODH glyphs (**`~665 B/glyph`** compressed; **`1,029 B/entry`** fixed RAM) — holding the entire 36-book corpus offline with zero GPU and zero neural weights!
 - **Headline `EpiBench` Results (36 Disjoint CODH Books = `148,842` Glyphs; 3 Held-Out Query Books `TE00002`, `TE00004`, `TE00005`):**
-  - **`EpiBench-Sub120` Head-to-Head (`CrossBook-120`):** **`35.8% R@1` / `0.4118 MRR`** at **`126.3 ms/query`** vs. `DINOv2-S/14` (`15.8% R@1` / `0.2209 MRR` on an `8,664`-glyph subset — **`+20.0% R@1`**, $p = 0.0005$, **`+0.1909 MRR`**, $p = 0.0002$, despite a **`17.2×` larger gallery**) and **`11.5×` faster / `+4.2% R@1`** vs. `epigraphy-rs v0.14.0` (`1455.0 ms/query`).
-  - **Full `EpiBench-CrossBook-600` (`600` queries × `148,842` gallery):** **`37.8% R@1`**, **`53.0% R@5`**, **`58.5% R@10`**, **`63.3% R@20`**, **`0.4477 MRR`** at **`122.2 ms/query`** (`+9.0% R@1`, `+0.0804 MRR`, $p < 0.0001$ over `Coarse + Chamfer`).
-  - **Full `EpiBench-PhysDeg-300` (`300` physically degraded queries × `148,842` gallery):** **`13.3% R@1`**, **`21.7% R@5`**, **`32.7% R@20`**, **`0.1761 MRR`** at **`123.1 ms/query`** (`+4.3% R@1`, `+6.0% R@5`, `+0.0440 MRR`, $p = 0.0013$).
+  - **Full `EpiBench-CrossBook-600` (`600` queries × `148,842` gallery):** `EPIDX004 balanced` reaches **`40.5% R@1`**, **`57.7% R@5`**, **`64.2% R@10`**, **`69.7% R@20`**, **`0.4807 MRR`** (`141.9 ms`, `+0.0330 MRR`, $p = 0.0022$ vs. `v0.15.0`; Song *Hanjian* `TE00005` jumped `27.0% → 33.0% R@1`); with `TightQuad` (`v0.16.0` default): **`39.8% R@1`**, **`57.0% R@5`**, **`65.0% R@10`**, **`70.2% R@20`**, **`0.4797 MRR`** (`148.6 ms`, `+0.0319 MRR`, $p = 0.0046$).
+  - **Full `EpiBench-PhysDeg-300` (`300` realistic porcelain/rubbing degraded queries × `148,842` gallery):** `EPIDX004 + TightQuad` reaches **`16.0% R@1` / `26.7% R@5` / `32.0% R@10` / `40.3% R@20` / `0.2107 MRR`** with `--dog` (`150.2 ms`, $p = 0.0117$) and **`16.0% R@1` / `27.7% R@5` / `34.0% R@10` / `41.7% R@20` / `0.2179 MRR`** with `--dual-binarize` (`265.6 ms`, **`+23.7%` relative MRR**, **`+9.0% R@20`**, $p = 0.0061$ vs. `v0.15.0`).
+  - **`EpiBench-Sub120` Apples-to-Apples (`148,842` gallery vs. `DINOv2-S/14 224px` on `8,664` gallery & `v0.14.0`):** `CrossBook-120` reaches **`33.3% R@1` / `64.2% R@20` / `0.4168 MRR`** (`balanced`) and **`65.8% R@20`** (`ensemble`) vs. `DINOv2-S/14` (`15.8% R@1 / 45.0% R@20 / 0.2209 MRR`); `PhysDeg-120` reaches **`15.0% R@1` / `41.7% R@20` / `0.2034 MRR`** (`balanced`) and **`44.2% R@20` / `0.2188 MRR`** (`ensemble` — **`2.0×` higher `R@1`** and **`+61%` higher `MRR`** than `v0.14.0`!).
 
 ```bash
-# 1. Build the compact offline EPIDX003 index once (~86.5 MiB for 148k CODH glyphs)
+# 1. Build the compact offline EPIDX004 index once (~94.4 MiB for 148k CODH glyphs)
 epigraphy-rs build-index --zips ./codh/TE*.zip --out ./codh_full.epidx
 
-# 2. Sub-second multi-stage retrieval (5-shift HOG245 + TopoPyramid/Invariants + Quad/Strip + Chamfer + U-SG-FGW + Multi-Book Consensus)
+# 2. Sub-second dual-aspect + dual-binarize retrieval (--mode balanced|quad|strip|ensemble)
 epigraphy-rs query-index \
   --index ./codh_full.epidx \
   --query crops/glyph_1.png --query crops/glyph_2.png \
-  --angles -8,0,8 --zscore-books --dog --drop-border-components \
+  --mode balanced --dual-binarize --drop-border-components \
+  --angles -8,0,8 --zscore-books --min-book-freq 6 \
   --top 50 --json-out epidx_results.json --sheet-out epidx_sheet.png
+
+# 3. Single-command in-memory tri-view RRF ensemble (fuses balanced + quad + strip!)
+epigraphy-rs query-index \
+  --index ./codh_full.epidx \
+  --query crops/glyph_1.png \
+  --mode ensemble --dual-binarize --drop-border-components \
+  --angles -8,0,8 --zscore-books --top 50 \
+  --json-out epidx_ensemble.json --sheet-out epidx_ensemble.png
 ```
 
 ---
@@ -459,8 +468,8 @@ epigraphy-rs match-parts \
 
 | Subcommand | Top-Level Hit / Entry Path | Key Fields |
 | --- | --- | --- |
-| `build-index` | Top-level build summary | `format` (`EPIDX003`), `book_count`, `valid_entries`, `index_bytes`, `index_mb`, `entries_per_sec` |
-| `query-index` | Single `--query`: `matches[]`<br>Multi `--query`: `results[i].matches[]` | `char`, `codepoint`, `book_id`, `book_name`, `score`, `coarse_score`, `fgw_score`, `chamfer_score`, `consensus_boost`, `hog245_score`, `angle`, `mirrored` |
+| `build-index` | Top-level build summary | `format` (`EPIDX004`), `book_count`, `valid_entries`, `index_bytes`, `index_mb`, `entries_per_sec` |
+| `query-index` | Single `--query`: `matches[]`<br>Multi `--query`: `results[i].matches[]` | `mode` (`balanced\|quad\|strip\|ensemble`), `char`, `codepoint`, `book_id`, `book_name`, `score`, `coarse_score`, `fgw_score`, `chamfer_score`, `elastic_quad_score`, `consensus_boost`, `hog245_score`, `binarize_mode`, `angle`, `mirrored` |
 | `match-codh` | Single `--query`: `matches[]`<br>Multi `--query`: `results[i].matches[]` | `char`, `codepoint`, `book_id`, `book_name`, `score`, `z_score?`, `mirrored`, `angle` |
 | `match-parts` | Single `--query`: `matches[]`, `per_part_top[]`<br>Multi `--query`: `results[i].matches[]`, `results[i].per_part_top[]` | `parts_preset`, `parts`, `score`, `part_scores[]`, `mean_score`, `robust_score`, `min_score` |
 | `segment-scan` | `results[i].hits[]` | `page`, `headword?`, `x`, `y`, `w`, `h`, `score`, `fill_ratio`, `mirrored`, `angle` |
@@ -471,19 +480,35 @@ epigraphy-rs match-parts \
 
 When deciphering multi-character archaic inscriptions on ceramic, bronze, stone, woodblock, or seal artifacts against historical paleographic corpora, follow this battle-tested 5-stage workflow:
 
-1. **Stage 1 — Fast Indexed Global Sweep (`build-index` + `query-index` / `segment-scan` & `match-codh`):**
-   - **Recommended for CODH *Tensho* corpora (v0.15.0+):** Build a reusable `.epidx` index once (`epigraphy-rs build-index --zips ./codh/TE*.zip --out codh.epidx`) and run `epigraphy-rs query-index --index codh.epidx --query g1.png --query g2.png ... --angles -8,0,8 --zscore-books --save-mask mask.png` (or Python `build_rust_index` / `query_rust_index`) for ~122 ms/query multi-stage `EPIDX003` search (`11.5×` faster and significantly higher `R@1` / `MRR` than streaming `match-codh`, with built-in `U-SG-FGW` elastic OT and Cross-Edition Multi-Book Consensus). For ad-hoc unindexed ZIP scans, `match-codh --query g1.png ... --multi-aspect --zscore-books` remains available. **Avoid `--mirror` on the first pass** unless mirror-reversal (`反書`) is suspected, as enabling `--mirror` doubles the number of false-positive slots.
-   - On unsegmented woodblock dictionary corpora, run a single-pass multi-query `segment-scan --merge-vgap 10 --multi-aspect` with size and fill filters (`--min-width 24 --min-height 28 --max-fill 0.60`) so thick-cut woodblock entries are never accidentally dropped while small printed *kaishu* commentary and solid headword circles are rejected and vertically stacked radicals merge cleanly within columns. **Use `segment-scan` for full-book sweeps**, and reserve `window-scan` for targeted single-page verification or broken-component fallback.
-   - **Stage 1B — Pooled-Ink / Glaze De-Pooling & Border-Shadow Cleanup:** Always inspect `--save-mask`. If closely spaced parallel strokes fuse into solid blobs (common in underglaze porcelain, wet brush, or heavy stone rubbings), re-run with **`--dog`** (alias `--ridge`; tune `--dog-sigma-small` / `--dog-sigma-large` if needed). If dark frame/rim shadows touch the crop edge, add **`--drop-border-components`** (guarded so full-bleed glyphs are never erased). Pass **`--min-book-freq 6`** on `query-index` / `match-codh` / `match-parts` to suppress obscure single-book noise.
-2. **Stage 2 — Proportion-Warp Rescue (`match-parts`):**
-   - For glyphs with stylistic flourishes, damaged registers, or non-uniform top-vs-bottom proportion distortion, run (adding `--dog` / `--drop-border-components` as needed; switch `--parts-preset` from `strips3` to `quad` for complex 2-tier multi-column characters, `cols2` for left-right compounds, or `rows2` for top-bottom compounds):
+1. **Stage 1 — Fast Indexed Global Sweep (`build-index` + `query-index` / `segment-scan`):**
+   - **Recommended for CODH *Tensho* corpora (v0.16.0+):** Whenever a `.epidx` index is available (or built once via `epigraphy-rs build-index --zips ./codh/TE*.zip --out codh.epidx`), use **`query-index`** as your primary ultra-fast Stage 1 engine (`~148–265 ms/query`, `EPIDX004` dual-aspect Stage 1 + dual-pool union + `TightQuadChamfer` + `U-SG-FGW` + Multi-Book Consensus):
      ```bash
-     epigraphy-rs match-parts --zips ./codh/TE*.zip --query glyph.png \
-       --parts-preset quad --dog --drop-border-components --min-book-freq 6 \
-       --part-aspect multi --agg robust --drop-worst 1 \
-       --zscore-books --json-out parts.json --sheet-out parts.png
+     epigraphy-rs query-index --index codh.epidx \
+       --query g1.png --query g2.png \
+       --mode balanced --dual-binarize --drop-border-components --min-book-freq 6 \
+       --angles -8,0,8 --zscore-books --save-mask mask.png \
+       --json-out stage1.json --sheet-out stage1.png
      ```
-   - Inspect both overall `matches` and per-register `per_part_top` donor lists to pinpoint matching upper, middle, or lower components even when another register is altered.
+     (Python equivalent: `build_rust_index` / `query_rust_index(..., mode="balanced", dual_binarize=True, drop_border_components=True, min_book_freq=6)`.) `--dual-binarize` scores both standard `RAW` and scale-adaptive `DoG` in a single pass so pooled-ink and clean-ink queries are both handled automatically without stroke hollowing on high-res photos. For ad-hoc unindexed ZIP scans without a `.epidx` file, `match-codh --query g1.png ... --multi-aspect --zscore-books` remains available. **Avoid `--mirror` on the first pass** unless mirror-reversal (`反書`) is suspected, as enabling `--mirror` doubles the number of false-positive slots.
+   - On unsegmented woodblock dictionary corpora, run a single-pass multi-query `segment-scan --merge-vgap 10 --multi-aspect` with size and fill filters (`--min-width 24 --min-height 28 --max-fill 0.60`) so thick-cut woodblock entries are never accidentally dropped while small printed *kaishu* commentary and solid headword circles are rejected and vertically stacked radicals merge cleanly within columns. **Use `segment-scan` for full-book sweeps**, and reserve `window-scan` for targeted single-page verification or broken-component fallback.
+   - **Stage 1B — Mask Inspection & Border-Shadow Cleanup:** Always inspect `--save-mask`. If you ran single-mode `RAW` and closely spaced parallel strokes fused into solid blobs, switch to `--dual-binarize` or `--dog` (scale-adaptive since v0.16.0; tune `--dog-sigma-small` / `--dog-sigma-large` if needed). Keep `--drop-border-components` enabled whenever dark frame/rim shadows touch the crop edge, and `--min-book-freq 6` to suppress obscure single-book outliers.
+2. **Stage 2 — Sub-Second Indexed Elastic Part & Ensemble Rescue (`query-index --mode quad|strip|ensemble`, v0.16.0+):**
+   - For truncated, chipped, proportion-warped, or complex multi-tier *guwen* characters where one quadrant or horizontal register is damaged or stylized, run sub-second indexed elastic part modes directly on `.epidx`—replacing slow raw-ZIP `match-parts` sweeps:
+     ```bash
+     # Option A: Dedicated drop-worst-1 elastic quadrant & 3-strip views (~140 ms/query each)
+     epigraphy-rs query-index --index codh.epidx --query glyph.png \
+       --mode quad --dual-binarize --drop-border-components --min-book-freq 6 \
+       --angles -8,0,8 --zscore-books --json-out stage2_quad.json --sheet-out stage2_quad.png
+     epigraphy-rs query-index --index codh.epidx --query glyph.png \
+       --mode strip --dual-binarize --drop-border-components --min-book-freq 6 \
+       --angles -8,0,8 --zscore-books --json-out stage2_strip.json --sheet-out stage2_strip.png
+
+     # Option B: Single-command in-memory tri-view RRF ensemble (fuses balanced + quad + strip!)
+     epigraphy-rs query-index --index codh.epidx --query glyph.png \
+       --mode ensemble --dual-binarize --drop-border-components --min-book-freq 6 \
+       --angles -8,0,8 --zscore-books --json-out stage2_ens.json --sheet-out stage2_ens.png
+     ```
+   - Reserve raw-ZIP `match-parts` (`--parts-preset cols2|rows2|quad|strips3`, custom `--parts`, and independent `per_part_top` donor tables) for unindexed ZIP scans or when you specifically need per-part donor lists (`per_part_top`) or custom bounding boxes.
 3. **Stage 3 — Topological Radical Isolation & Sub-Glyph Matching (`components`):**
    - **Stage 3A — Component Mapping:** For nested, interlocking, or pooled-ink glyphs where horizontal Y-band slicing cuts strokes in half, run `epigraphy-rs components` (`--local-bg` is enabled by default so curved-vessel shadow gradients never merge into foreground ink; add `--dog` when ink pools between tight parallel strokes, `--drop-border-components` to remove dark rim shadows, and `--close-radius 1` or `2` to heal tiny 1–2px brushstroke grain gaps) to map connected components (`--map-out`). Sever accidental brush bridges with `--cut-line` and isolate each radical cleanly with `--keep` / `--keep-box` / `--erase` (`--drop`)—preserving original grayscale/RGB ink pixels while filling erased regions with the smooth local background.
    - **Stage 3B — Topological Sub-Glyph Matching:** For complex multi-tier archaic forms (*guwen* 古文 / *qizi* 奇字) that still resist full-glyph matching after `--dog`, isolate a distinctive **interior or lower sub-glyph** in one command using `--keep-box` (normalized `0..1` or pixel coordinates, optionally combined with `--keep` / `--drop`), e.g.:
@@ -634,11 +659,11 @@ print(cooc_pages[0].page, cooc_pages[0].total_score)
 rust/                                   # High-performance Rust compute engine (`epigraphy-rs` / `epigraphy_core`)
 ├── Cargo.toml                          # Zero-bloat Rust 1.78+ manifest (rayon, flate2, image, zip, clap, serde)
 ├── src/
-│   ├── epidx.rs                        # `EPIDX003` deflate-compressed edge index (`build-index` & 3-stage `query-index`)
-│   ├── topo.rs                         # 4-bit quantized 5-shift HOG245, 8-orient TopoPyramid, 72-d TopoInvariants & Quad/Strip
-│   ├── fgw.rs                          # 24-node 4-bit StrokeGraph & Unbalanced Fused Gromov-Wasserstein (`U-SG-FGW`) OT solver
+│   ├── epidx.rs                        # `EPIDX004` dual-aspect deflate-compressed edge index (`build-index` & `query-index --mode balanced|quad|strip|ensemble`)
+│   ├── topo.rs                         # 4-bit quantized tight-stretched 5-shift HOG245, letterbox TopoPyramid, 72-d TopoInvariants & 5×3×3 Quad/Strip
+│   ├── fgw.rs                          # 24-node 4-bit StrokeGraph & complexity-guarded dual-aspect Unbalanced FGW (`U-SG-FGW`) OT solver
 │   ├── rerank.rs                       # Cross-Edition Multi-Book Consensus + opt-in alpha-QE & k-Reciprocal Jaccard
-│   ├── preprocess.rs                   # min(R,G,B) vermilion ink, DoG de-pooling, border-drop, Zhang-Suen & Guo-Hall thinning
+│   ├── preprocess.rs                   # min(R,G,B) vermilion ink, scale-adaptive DoG de-pooling, border-drop, Zhang-Suen & Guo-Hall thinning
 │   ├── descriptor.rs                   # 4-orientation Sobel HOG + thinned density 5×7×7 (245-d) + mirror + row-weighted scoring
 │   ├── codh.rs                         # Parallel rayon CODH Tensho ZIP scanner, blob/sliver filter, mirror/weights & contact sheets
 │   ├── components.rs                   # Topological 8-connected ink-component inspection, bridge cuts, exact 2D EDT & Voronoi isolation
@@ -671,7 +696,7 @@ src/epigraphy_kit/
 
 ## Documentation
 
-- **`EPIDX003` Method & `EpiBench` Benchmarks:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+- **`EPIDX004` Method & `EpiBench` Benchmarks:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
 - **Practical Workflow & Tuning Guide:** [docs/guide.md](docs/guide.md) | [中文指南 (docs/guide.zh-CN.md)](docs/guide.zh-CN.md)
 - **Algorithms & Architecture:** [docs/architecture.md](docs/architecture.md) | [算法与架构说明 (docs/architecture.zh-CN.md)](docs/architecture.zh-CN.md)
 - **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) | [贡献指南 (CONTRIBUTING.zh-CN.md)](CONTRIBUTING.zh-CN.md)
@@ -686,7 +711,7 @@ All tests run 100% offline using purely synthetic generated artifact images, syn
 # Python test suite (66 tests, 100% offline)
 uv run --extra dev pytest -v
 
-# Rust unit & CLI integration test suite (90 tests, 100% offline)
+# Rust unit & CLI integration test suite (99 tests, 100% offline)
 cd rust && cargo test --release
 ```
 

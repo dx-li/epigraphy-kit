@@ -587,14 +587,17 @@ fn box_blur_v(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
     }
 }
 
-/// Difference-of-Gaussians (DoG) stroke ridge de-pooling.
+/// Difference-of-Gaussians (DoG) stroke ridge de-pooling with sublinear scale-adaptive sigma scaling.
 ///
 /// Inverts grayscale luminance (`ink = 255.0 - gray`) so dark ink strokes have higher values
-/// than bright background, computes separable Gaussian blurs at `sigma_small` and `sigma_large`,
-/// takes the positive ridge response `resp = (blur_small - blur_large).max(0.0)`, normalizes
-/// `[0, max_resp]` to `[0, 255]`, and inverts back to standard dark-ink-on-white grayscale
-/// (`255.0 - norm_resp`) so downstream Otsu/adaptive thresholding, skeletonization, and
-/// `--save-mask` operate seamlessly while suppressing broad pooled ink blobs and illumination gradients.
+/// than bright background, scales `(sigma_small, sigma_large)` sublinearly above the canonical
+/// `220px` reference resolution (`res_scale = (max(w, h) / 220.0).max(1.0).sqrt()`) so wide brush
+/// strokes in high-resolution macro photographs keep solid filled cores while keeping `sigma_small`
+/// crisp enough to separate tightly pooled parallel ink bars, takes the positive ridge response
+/// `resp = (blur_small - blur_large).max(0.0)`, normalizes `[0, max_resp]` to `[0, 255]`, and
+/// inverts back to standard dark-ink-on-white grayscale (`255.0 - norm_resp`) so downstream
+/// Otsu/adaptive thresholding, skeletonization, and `--save-mask` operate seamlessly while
+/// suppressing broad pooled ink blobs and illumination gradients.
 pub fn apply_dog_depool(lum: &GrayImageF32, sigma_small: f32, sigma_large: f32) -> GrayImageF32 {
     let w = lum.width;
     let h = lum.height;
@@ -603,13 +606,17 @@ pub fn apply_dog_depool(lum: &GrayImageF32, sigma_small: f32, sigma_large: f32) 
         return GrayImageF32::zeros(w, h);
     }
 
+    let res_scale = (w.max(h) as f32 / 220.0).max(1.0).sqrt();
+    let eff_small = sigma_small * res_scale;
+    let eff_large = sigma_large * res_scale;
+
     let inv = GrayImageF32 {
         width: w,
         height: h,
         data: lum.data.iter().map(|&v| 255.0 - v).collect(),
     };
-    let blur_small = gaussian_blur_f32(&inv, sigma_small);
-    let blur_large = gaussian_blur_f32(&inv, sigma_large);
+    let blur_small = gaussian_blur_f32(&inv, eff_small);
+    let blur_large = gaussian_blur_f32(&inv, eff_large);
 
     let mut resp = Vec::with_capacity(n);
     let mut max_resp = 0.0f32;
@@ -2102,6 +2109,93 @@ mod tests {
         let flat = GrayImageF32::from_vec(32, 32, vec![180.0; 32 * 32]);
         let flat_dog = apply_dog_depool(&flat, 1.2, 12.0);
         assert!(flat_dog.data.iter().all(|&v| (v - 255.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn test_scale_adaptive_dog_preserves_solid_cores_on_high_res_wide_strokes() {
+        // 480x480 macro-resolution image containing 30px-wide dark vertical and horizontal strokes
+        // (lum = 20) on a light ceramic background (lum = 230).
+        // Sublinear scale-adaptive DoG scales sigmas by sqrt(480/220) ≈ 1.48x to ~(1.77, 17.7),
+        // preserving solid filled cores while keeping sigma_small crisp on pooled parallel bars.
+        let w = 480usize;
+        let h = 480usize;
+        let mut lum = GrayImageF32::from_vec(w, h, vec![230.0; w * h]);
+        // 30px-wide vertical stem: x in 225..255, y in 80..400
+        for y in 80..400 {
+            for x in 225..255 {
+                lum.set(x, y, 20.0);
+            }
+        }
+        // 30px-wide horizontal crossbar: x in 100..380, y in 225..255
+        for y in 225..255 {
+            for x in 100..380 {
+                lum.set(x, y, 20.0);
+            }
+        }
+
+        let dog_lum = apply_dog_depool(&lum, 1.2, 12.0);
+        // Core of the 30px vertical stem (away from intersection, y=140) must be darker than its edges
+        let v_core = dog_lum.get(240, 140);
+        let v_edge_l = dog_lum.get(226, 140);
+        let v_edge_r = dog_lum.get(254, 140);
+        assert!(
+            v_core < 115.0 && v_core <= v_edge_l + 5.0 && v_core <= v_edge_r + 5.0,
+            "scale-adaptive DoG must keep 30px vertical stroke core solid (core={v_core:.1}, edges={v_edge_l:.1}/{v_edge_r:.1})"
+        );
+        // Core of the 30px horizontal crossbar (away from intersection, x=140) must also be solid
+        let h_core = dog_lum.get(140, 240);
+        let h_edge_t = dog_lum.get(140, 226);
+        let h_edge_b = dog_lum.get(140, 254);
+        assert!(
+            h_core < 115.0 && h_core <= h_edge_t + 5.0 && h_core <= h_edge_b + 5.0,
+            "scale-adaptive DoG must keep 30px horizontal stroke core solid (core={h_core:.1}, edges={h_edge_t:.1}/{h_edge_b:.1})"
+        );
+        assert!(
+            dog_lum.get(20, 20) > 240.0,
+            "far background must remain white, got {}",
+            dog_lum.get(20, 20)
+        );
+
+        // Verify downstream binarize_glyph and extract_artifact_mask with --dog keep solid cores
+        let bcfg = BinarizeConfig {
+            dog: true,
+            dog_sigma_small: 1.2,
+            dog_sigma_large: 12.0,
+            ..Default::default()
+        };
+        let bmask = binarize_glyph(&lum, &bcfg).unwrap();
+        for x in 230..250 {
+            assert!(
+                bmask.get(x, 140),
+                "binarize_glyph --dog hollowed vertical stroke core at x={x}"
+            );
+        }
+        for y in 230..250 {
+            assert!(
+                bmask.get(140, y),
+                "binarize_glyph --dog hollowed horizontal stroke core at y={y}"
+            );
+        }
+
+        let acfg = ArtifactExtractConfig {
+            dog: true,
+            dog_sigma_small: 1.2,
+            dog_sigma_large: 12.0,
+            ..Default::default()
+        };
+        let amask = extract_artifact_mask(&lum, &acfg);
+        for x in 230..250 {
+            assert!(
+                amask.get(x, 140),
+                "extract_artifact_mask --dog hollowed vertical stroke core at x={x}"
+            );
+        }
+        for y in 230..250 {
+            assert!(
+                amask.get(140, y),
+                "extract_artifact_mask --dog hollowed horizontal stroke core at y={y}"
+            );
+        }
     }
 
     #[test]

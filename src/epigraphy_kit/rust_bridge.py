@@ -954,12 +954,14 @@ def build_rust_index(
     json_out: PathLike[str] | str | None = None,
     rust_bin: PathLike[str] | str | None = None,
 ) -> dict[str, Any]:
-    """Build a deflate-compressed `.epidx` (`EPIDX003`) edge index via `epigraphy-rs build-index`.
+    """Build a deflate-compressed `.epidx` (`EPIDX004`) edge index via `epigraphy-rs build-index`.
 
     Encodes every valid CODH Tensho ZIP glyph in parallel into compact 4-bit quantized
-    multi-scale stroke descriptors (`496 B` Stage-1 coarse signature), a `128 B` `32x32`
-    skeleton bitmap for exact 4-orientation Chamfer, and a `283 B` 24-node stroke graph
-    for Unbalanced Stroke-Graph Fused Gromov-Wasserstein (`U-SG-FGW`) optimal transport.
+    dual-aspect stroke descriptors (`552 B` Stage-1 coarse signature: tight-stretched `hog245`
+    + letterbox `pyramid` + `topo` + `5x3x3` tight-square `quad`/`strip`), a `128 B` `32x32`
+    skeleton bitmap for exact dual-aspect 4-orientation Chamfer, and a `283 B` 24-node stroke
+    graph for dual-aspect Unbalanced Stroke-Graph Fused Gromov-Wasserstein (`U-SG-FGW`) optimal
+    transport.
     """
     zips = [str(z) for z in zip_paths]
     if not zips:
@@ -986,6 +988,7 @@ def query_rust_index(
     index_path: PathLike[str] | str,
     query_path: PathLike[str] | str | Sequence[PathLike[str] | str],
     *,
+    mode: str = "balanced",
     top: int | None = None,
     top_k: int | None = None,
     max_per_char: int = 2,
@@ -997,6 +1000,7 @@ def query_rust_index(
     expected: str | Sequence[str] | None = None,
     color_query: bool = False,
     dog: bool = False,
+    dual_binarize: bool = False,
     dog_sigma_small: float = 1.2,
     dog_sigma_large: float = 12.0,
     drop_border_components: bool = False,
@@ -1009,15 +1013,19 @@ def query_rust_index(
     no_hog245: bool = False,
     no_topo: bool = False,
     no_quad: bool = False,
+    no_dual_pool: bool = False,
     no_fgw: bool = False,
     no_chamfer: bool = False,
+    no_elastic_quad: bool = False,
+    no_mass_guard: bool = False,
     no_consensus: bool = False,
     qe: bool = False,
     krec: bool = False,
     partial_ot: bool = False,
     rerank_pool: int = 500,
-    fgw_weight: float = 0.35,
-    chamfer_weight: float = 0.25,
+    fgw_weight: float = 0.32,
+    chamfer_weight: float = 0.20,
+    elastic_quad_weight: float = 0.20,
     consensus_weight: float = 0.02,
     krec_weight: float = 0.20,
     threads: int = 0,
@@ -1027,13 +1035,18 @@ def query_rust_index(
     sheet_limit: int | None = None,
     rust_bin: PathLike[str] | str | None = None,
 ) -> dict[str, Any]:
-    """Query a prebuilt `.epidx` (`EPIDX003`) binary index via `epigraphy-rs query-index`.
+    """Query a prebuilt `.epidx` (`EPIDX004`) binary index via `epigraphy-rs query-index`.
 
     Accepts either a single query image path (returning the single-query JSON report with
     ``matches``) or a sequence of 2+ query paths (loading the index once and scoring all
     queries in parallel, returning a batch JSON report with ``results``).
     """
     bin_path = _require_rust_binary(rust_bin)
+    mode_norm = str(mode).strip().lower()
+    if mode_norm not in ("balanced", "quad", "strip", "ensemble"):
+        raise ValueError(
+            f"mode must be one of 'balanced', 'quad', 'strip', or 'ensemble', got {mode!r}"
+        )
     queries = _normalize_query_paths(query_path)
     expected_spec = _format_expected_spec(expected)
     angles_spec = _format_angles_spec(angles)
@@ -1045,6 +1058,8 @@ def query_rust_index(
             "query-index",
             "--index",
             str(index_path),
+            "--mode",
+            mode_norm,
         ]
         for q in queries:
             cmd.extend(["--query", q])
@@ -1059,6 +1074,8 @@ def query_rust_index(
                 str(float(fgw_weight)),
                 "--chamfer-weight",
                 str(float(chamfer_weight)),
+                "--elastic-quad-weight",
+                str(float(elastic_quad_weight)),
                 "--consensus-weight",
                 str(float(consensus_weight)),
                 "--krec-weight",
@@ -1097,6 +1114,17 @@ def query_rust_index(
                     str(float(dog_sigma_large)),
                 ]
             )
+        if dual_binarize:
+            cmd.append("--dual-binarize")
+            if not dog:
+                cmd.extend(
+                    [
+                        "--dog-sigma-small",
+                        str(float(dog_sigma_small)),
+                        "--dog-sigma-large",
+                        str(float(dog_sigma_large)),
+                    ]
+                )
         if drop_border_components:
             cmd.append("--drop-border-components")
         if mirror:
@@ -1117,10 +1145,16 @@ def query_rust_index(
             cmd.append("--no-topo")
         if no_quad:
             cmd.append("--no-quad")
+        if no_dual_pool:
+            cmd.append("--no-dual-pool")
         if no_fgw:
             cmd.append("--no-fgw")
         if no_chamfer:
             cmd.append("--no-chamfer")
+        if no_elastic_quad:
+            cmd.append("--no-elastic-quad")
+        if no_mass_guard:
+            cmd.append("--no-mass-guard")
         if no_consensus:
             cmd.append("--no-consensus")
         if qe:

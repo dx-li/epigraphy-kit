@@ -1732,7 +1732,7 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
     idx_path = tmp_path / "corpus_v015.epidx"
     build_rep = rust_bridge.build_rust_index([z1, z2], idx_path, threads=2)
     assert idx_path.is_file()
-    assert build_rep["format"] == "EPIDX003"
+    assert build_rep["format"] == "EPIDX004"
     assert build_rep["book_count"] == 2
     assert build_rep["valid_entries"] == 7
 
@@ -1743,7 +1743,7 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
     q_rim = tmp_path / "q_rim.png"
     q_rim.write_bytes(_draw_glyph_bytes("frame_cross", border_shadow=True))
 
-    # 1. Single-query full EPIDX003 search with sheet_out + save_mask + expected
+    # 1. Single-query full EPIDX004 search with sheet_out + save_mask + expected
     sheet_path = tmp_path / "epidx_sheet.png"
     mask_path = tmp_path / "epidx_mask.png"
     res = rust_bridge.query_rust_index(
@@ -1755,8 +1755,9 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
         angles="-8,0,8",
         multi_aspect=True,
         rerank_pool=50,
-        fgw_weight=0.35,
-        chamfer_weight=0.25,
+        fgw_weight=0.32,
+        chamfer_weight=0.20,
+        elastic_quad_weight=0.20,
         consensus_weight=0.02,
         zscore_books=True,
         save_mask=mask_path,
@@ -1767,20 +1768,24 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
     assert res["expected_rank"]["distinct_char_rank"] == 1
     assert res["matches"][0]["fgw_score"] is not None
     assert res["matches"][0]["chamfer_score"] is not None
+    assert res["matches"][0]["elastic_quad_score"] is not None
+    assert res["matches"][0]["binarize_mode"] == "raw"
     assert sheet_path.is_file()
     assert mask_path.is_file()
 
-    # 2. Peripheral --drop-border-components strips heavy rim shadow and still retrieves 田 #1
+    # 2. Peripheral --drop-border-components + --dual-binarize strips rim shadow and retrieves 田 #1
     res_rim = rust_bridge.query_rust_index(
         idx_path,
         q_rim,
         top=10,
         drop_border_components=True,
-        dog=True,
+        dual_binarize=True,
         angles="0",
         threads=2,
     )
+    assert res_rim["dual_binarize"] is True
     assert res_rim["matches"][0]["char"] == "田"
+    assert res_rim["matches"][0]["binarize_mode"] in {"raw", "dog"}
 
     # 3. Ablation flags, partial_ot, min_book_freq, chars + expand_variants + per_char
     res_abl = rust_bridge.query_rust_index(
@@ -1791,8 +1796,11 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
         no_hog245=True,
         no_topo=True,
         no_quad=True,
+        no_dual_pool=True,
         no_fgw=True,
         no_chamfer=True,
+        no_elastic_quad=True,
+        no_mass_guard=True,
         no_consensus=True,
         multi_aspect=False,
         angles="0",
@@ -1800,8 +1808,11 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
     )
     assert res_abl["min_book_freq"] == 2
     assert res_abl["no_hog245"] is True
+    assert res_abl["no_dual_pool"] is True
     assert res_abl["no_fgw"] is True
     assert res_abl["no_chamfer"] is True
+    assert res_abl["no_elastic_quad"] is True
+    assert res_abl["no_mass_guard"] is True
     assert res_abl["no_consensus"] is True
     assert res_abl["multi_aspect"] is False
     assert all(m["char"] in {"田", "王"} for m in res_abl["matches"])
@@ -1833,6 +1844,60 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
     assert len(batch_res["results"]) == 2
     assert batch_res["results"][0]["matches"][0]["char"] == "田"
     assert batch_res["results"][1]["matches"][0]["char"] == "王"
+
+    # 5. Indexed elastic part modes: quad and strip (plus invalid mode guard)
+    res_quad = rust_bridge.query_rust_index(
+        idx_path,
+        q_clean,
+        mode="quad",
+        top=5,
+        angles="0",
+        threads=2,
+    )
+    assert res_quad["mode"] == "quad"
+    assert res_quad["matches"][0]["char"] == "田"
+    assert res_quad["matches"][0].get("chamfer_score") is None
+    assert res_quad["matches"][0]["elastic_quad_score"] is not None
+    assert res_quad["matches"][0]["fgw_score"] is not None
+
+    res_strip = rust_bridge.query_rust_index(
+        idx_path,
+        q_bars,
+        mode="strip",
+        top=5,
+        angles="0",
+        threads=2,
+    )
+    assert res_strip["mode"] == "strip"
+    assert res_strip["matches"][0]["char"] == "王"
+    assert res_strip["matches"][0].get("chamfer_score") is None
+    assert res_strip["matches"][0]["elastic_quad_score"] is not None
+
+    # 6. Native in-memory tri-view RRF mode: ensemble (with max_per_char=2 & dual_binarize)
+    res_ens = rust_bridge.query_rust_index(
+        idx_path,
+        q_clean,
+        mode="ensemble",
+        dual_binarize=True,
+        max_per_char=2,
+        top=5,
+        expected="田",
+        angles="0",
+        threads=2,
+    )
+    assert res_ens["mode"] == "ensemble"
+    assert res_ens["dual_binarize"] is True
+    assert res_ens["matches"][0]["char"] == "田"
+    assert res_ens["expected_rank"]["distinct_char_rank"] == 1
+    assert 0.999 <= res_ens["matches"][0]["score"] <= 1.0
+    assert res_ens["matches"][0]["fgw_score"] is not None
+    assert res_ens["matches"][0]["chamfer_score"] is not None
+    assert res_ens["matches"][0]["elastic_quad_score"] is not None
+    assert res_ens["matches"][0]["consensus_boost"] is not None
+    assert res_ens["matches"][0]["binarize_mode"] in {"raw", "dog"}
+
+    with pytest.raises(ValueError, match="mode must be one of"):
+        rust_bridge.query_rust_index(idx_path, q_clean, mode="invalid")
 
 
 

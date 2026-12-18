@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "epigraphy-kit"
-version = "0.15.0"
+version = "0.16.0"
 description = "High-performance Rust + Python epigraphy toolkit: parallel Rayon CODH Tensho ZIP scanner, pure-Rust Zhang-Suen/Guo-Hall skeletonization, 245-d 4-orientation Sobel HOG & 8-orientation seal matching, FFT ZNCC woodblock scanning, native-pixel ink forensics, red-on-cyan stroke overlays, Wikimedia Commons HD plate fetcher, and CJK IDS structural search."
 readme = "README.md"
 license = { file = "LICENSE" }

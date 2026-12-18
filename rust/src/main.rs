@@ -15,8 +15,9 @@ use epigraphy_core::descriptor::{
 };
 use epigraphy_core::epidx::{
     build_epidx_index, query_epidx_index, query_epidx_index_batch, render_index_contact_sheet,
-    render_index_contact_sheets, BuildIndexConfig, QueryIndexConfig, DEFAULT_CHAMFER_WEIGHT,
-    DEFAULT_CONSENSUS_WEIGHT, DEFAULT_FGW_WEIGHT, DEFAULT_KREC_WEIGHT, DEFAULT_RERANK_POOL,
+    render_index_contact_sheets, BuildIndexConfig, IndexQueryMode, QueryIndexConfig,
+    DEFAULT_CHAMFER_WEIGHT, DEFAULT_CONSENSUS_WEIGHT, DEFAULT_ELASTIC_QUAD_WEIGHT,
+    DEFAULT_FGW_WEIGHT, DEFAULT_KREC_WEIGHT, DEFAULT_RERANK_POOL,
 };
 use epigraphy_core::features::{format_angle_tag, parse_angles};
 use epigraphy_core::ink_trace::{
@@ -731,7 +732,7 @@ enum Commands {
         iso_out: Option<PathBuf>,
     },
 
-    /// Build a deflate-compressed edge-ready `.epidx` index (`EPIDX003`) from one or more CODH Tensho ZIP archives.
+    /// Build a deflate-compressed edge-ready `.epidx` index (`EPIDX004`) from one or more CODH Tensho ZIP archives.
     #[command(
         after_help = "JSON output schema (--json-out):\n  { engine, format, out_path, zip_count, book_count, scanned_entries, valid_entries, filtered_out, elapsed_ms, entries_per_sec, index_bytes, index_mb }"
     )]
@@ -750,9 +751,9 @@ enum Commands {
         json_out: Option<PathBuf>,
     },
 
-    /// Multi-stage training-free query against a `.epidx` binary index (5-shift u4 HOG245 + i4 TopoSignature + 24-node U-SG-FGW + 32x32 Chamfer + Multi-Book Consensus).
+    /// Multi-stage training-free query against a `.epidx` binary index (5-shift u4 HOG245 + i4 TopoSignature + dual-pool union + 24-node U-SG-FGW + rigid & elastic quad Chamfer + Multi-Book Consensus).
     #[command(
-        after_help = "JSON output schema (--json-out):\n  Single --query: { matches: [{ char, codepoint, book_id, book_name, score, coarse_score, fgw_score, chamfer_score, consensus_boost, hog245_score, angle, mirrored, ... }], expected_rank, ... }\n  Multi  --query: { results: [{ query, query_name, matches: [...], expected_rank, ... }], ... }"
+        after_help = "JSON output schema (--json-out):\n  Single --query: { matches: [{ char, codepoint, book_id, book_name, score, coarse_score, fgw_score, chamfer_score, elastic_quad_score, consensus_boost, hog245_score, binarize_mode, angle, mirrored, ... }], expected_rank, ... }\n  Multi  --query: { results: [{ query, query_name, matches: [...], expected_rank, ... }], ... }"
     )]
     QueryIndex {
         /// Path to the prebuilt `.epidx` binary index.
@@ -761,6 +762,9 @@ enum Commands {
         /// One or more query glyph image paths (repeatable: `--query Q1 --query Q2` or `--query Q1 Q2`).
         #[arg(long, num_args = 1.., required = true)]
         query: Vec<PathBuf>,
+        /// Indexed retrieval mode (`balanced` = full EPIDX004 pipeline, `quad` = drop-worst-1 elastic quadrant mode, `strip` = drop-worst-1 horizontal 3-strip mode, `ensemble` = in-memory tri-view RRF fusion of balanced + quad + strip).
+        #[arg(long, value_enum, default_value_t = IndexQueryMode::Balanced)]
+        mode: IndexQueryMode,
         /// Number of top matches to return (default: 50, or all matched_chars * --per-char when --per-char > 0 with --chars).
         #[arg(long)]
         top: Option<usize>,
@@ -791,6 +795,9 @@ enum Commands {
         /// Apply Difference-of-Gaussians (DoG) stroke ridge de-pooling to query before thresholding.
         #[arg(long, alias = "ridge")]
         dog: bool,
+        /// Extract and score against BOTH standard RAW (Otsu/local-bg) and DoG de-pooled query variants in a single index pass.
+        #[arg(long)]
+        dual_binarize: bool,
         /// Small Gaussian sigma for DoG stroke de-pooling (default: 1.2).
         #[arg(long, default_value_t = 1.2)]
         dog_sigma_small: f32,
@@ -833,12 +840,21 @@ enum Commands {
         /// Ablation: disable elastic quadrant & horizontal strip sub-part scores.
         #[arg(long)]
         no_quad: bool,
+        /// Ablation: disable Stage 1 dual-pool (`global ∪ part`) recall union.
+        #[arg(long)]
+        no_dual_pool: bool,
         /// Ablation: skip Stage 2 U-SG-FGW structural reranking.
         #[arg(long)]
         no_fgw: bool,
-        /// Ablation: skip Stage 2 32×32 4-orientation Chamfer contour reranking.
+        /// Ablation: skip Stage 2 rigid 32×32 4-orientation Chamfer contour reranking.
         #[arg(long)]
         no_chamfer: bool,
+        /// Ablation: skip Stage 2 elastic sliding 2×2 quadrant Chamfer reranking.
+        #[arg(long)]
+        no_elastic_quad: bool,
+        /// Ablation: disable skeleton-complexity (`popcnt`) hubness guard on Stage 2 U-SG-FGW.
+        #[arg(long)]
+        no_mass_guard: bool,
         /// Ablation: skip Stage 3 Cross-Edition Multi-Book Consensus.
         #[arg(long)]
         no_consensus: bool,
@@ -860,12 +876,15 @@ enum Commands {
         /// Top-M candidate pool size forwarded from Stage 1 to Stage 2 & Stage 3 reranking (default: 500).
         #[arg(long, default_value_t = DEFAULT_RERANK_POOL)]
         rerank_pool: usize,
-        /// Blend weight in `[0.0, 1.0]` for Stage 2 U-SG-FGW structural similarity (default: 0.35).
+        /// Blend weight in `[0.0, 1.0]` for Stage 2 U-SG-FGW structural similarity (default: 0.32).
         #[arg(long, default_value_t = DEFAULT_FGW_WEIGHT)]
         fgw_weight: f32,
-        /// Blend weight in `[0.0, 1.0]` for Stage 2 4-orientation Chamfer similarity (default: 0.25).
+        /// Blend weight in `[0.0, 1.0]` for Stage 2 rigid 4-orientation Chamfer similarity (default: 0.20).
         #[arg(long, default_value_t = DEFAULT_CHAMFER_WEIGHT)]
         chamfer_weight: f32,
+        /// Blend weight in `[0.0, 1.0]` for Stage 2 elastic sliding 2×2 quadrant Chamfer similarity (default: 0.20).
+        #[arg(long, default_value_t = DEFAULT_ELASTIC_QUAD_WEIGHT)]
+        elastic_quad_weight: f32,
         /// Weight in `[0.0, 1.0]` for Stage 3 Cross-Edition Multi-Book Consensus boost (default: 0.02).
         #[arg(long, default_value_t = DEFAULT_CONSENSUS_WEIGHT)]
         consensus_weight: f32,
@@ -2353,6 +2372,7 @@ fn main() -> Result<()> {
         Commands::QueryIndex {
             index,
             query,
+            mode,
             top,
             max_per_char,
             per_char,
@@ -2363,6 +2383,7 @@ fn main() -> Result<()> {
             expected,
             color_query,
             dog,
+            dual_binarize,
             dog_sigma_small,
             dog_sigma_large,
             drop_border_components,
@@ -2377,8 +2398,11 @@ fn main() -> Result<()> {
             no_hog245,
             no_topo,
             no_quad,
+            no_dual_pool,
             no_fgw,
             no_chamfer,
+            no_elastic_quad,
+            no_mass_guard,
             no_consensus,
             qe,
             no_qe,
@@ -2388,6 +2412,7 @@ fn main() -> Result<()> {
             rerank_pool,
             fgw_weight,
             chamfer_weight,
+            elastic_quad_weight,
             consensus_weight,
             krec_weight,
             threads,
@@ -2411,6 +2436,7 @@ fn main() -> Result<()> {
                 None => 48,
             };
             let cfg = QueryIndexConfig {
+                mode,
                 top_k: effective_top,
                 max_per_char,
                 per_char,
@@ -2422,11 +2448,15 @@ fn main() -> Result<()> {
                 dedup_identical: !no_dedup,
                 zscore_books,
                 save_mask,
+                dual_binarize,
                 no_hog245,
                 no_topo,
                 no_quad,
+                no_dual_pool,
                 no_fgw,
                 no_chamfer,
+                no_elastic_quad,
+                no_mass_guard,
                 no_consensus,
                 qe,
                 krec,
@@ -2434,6 +2464,7 @@ fn main() -> Result<()> {
                 rerank_pool,
                 fgw_weight,
                 chamfer_weight,
+                elastic_quad_weight,
                 consensus_weight,
                 krec_weight,
                 preprocess: PreprocessConfig {
@@ -2460,16 +2491,23 @@ fn main() -> Result<()> {
                     );
                 }
                 println!(
-                    "Queried {}/{} indexed glyphs in {:.2} ms (load {:.1} ms, total {:.1} ms) [multi_aspect={}, hog245={}, fgw={}, chamfer={}, consensus={}, qe={}, krec={}, topo={}, quad={}, partial_ot={}, pool={}]",
+                    "Queried {}/{} indexed glyphs in {:.2} ms (load {:.1} ms, total {:.1} ms) [mode={}, multi_aspect={}, dual_bin={}, dual_pool={}, hog245={}, fgw={}, mass_guard={}, chamfer={}, equad={}, consensus={}, qe={}, krec={}, topo={}, quad={}, partial_ot={}, pool={}]",
                     report.active_entries,
                     report.indexed_entries,
                     report.query_ms,
                     report.load_ms,
                     report.elapsed_ms,
+                    report.mode.as_str(),
                     report.multi_aspect,
+                    report.dual_binarize,
+                    matches!(report.mode, IndexQueryMode::Balanced | IndexQueryMode::Ensemble)
+                        && !report.no_dual_pool
+                        && !report.no_quad,
                     !report.no_hog245,
                     !report.no_fgw,
+                    !report.no_mass_guard,
                     !report.no_chamfer,
+                    !report.no_elastic_quad,
                     !report.no_consensus,
                     report.qe,
                     report.krec,
@@ -2481,6 +2519,14 @@ fn main() -> Result<()> {
                 for (rank, h) in report.matches.iter().take(12).enumerate() {
                     let mir_tag = if h.mirrored { " [M]" } else { "" };
                     let ang_tag = format_angle_tag(h.angle);
+                    let bin_tag = if report.dual_binarize {
+                        h.binarize_mode
+                            .as_deref()
+                            .map(|m| format!(" [{m}]"))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     let fgw_tag = h
                         .fgw_score
                         .map(|v| format!(" fgw={v:.3}"))
@@ -2488,6 +2534,10 @@ fn main() -> Result<()> {
                     let cham_tag = h
                         .chamfer_score
                         .map(|v| format!(" cham={v:.3}"))
+                        .unwrap_or_default();
+                    let equad_tag = h
+                        .elastic_quad_score
+                        .map(|v| format!(" equad={v:.3}"))
                         .unwrap_or_default();
                     let cons_tag = h
                         .consensus_boost
@@ -2498,7 +2548,7 @@ fn main() -> Result<()> {
                         .map(|v| format!(" krec={v:.3}"))
                         .unwrap_or_default();
                     println!(
-                        "  #{:2} {} ({}) [{}] score={:.4}{}{} (coarse={:.3}{}{}{}{})",
+                        "  #{:2} {} ({}) [{}] score={:.4}{}{}{} (coarse={:.3}{}{}{}{}{})",
                         rank + 1,
                         h.char,
                         h.codepoint,
@@ -2506,9 +2556,11 @@ fn main() -> Result<()> {
                         h.score,
                         mir_tag,
                         ang_tag,
+                        bin_tag,
                         h.coarse_score,
                         fgw_tag,
                         cham_tag,
+                        equad_tag,
                         cons_tag,
                         krec_tag
                     );

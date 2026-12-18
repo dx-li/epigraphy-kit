@@ -21,15 +21,21 @@ pub const ORIENT_BINS: usize = 8;
 pub const PYRAMID_DIM: usize = (2 * 2 + 4 * 4 + 6 * 6) * ORIENT_BINS;
 /// Explicit topological + log-polar shape context + global geometry dimensionality (`16 + 20 + 32 + 4 = 72`).
 pub const TOPO_DIM: usize = 72;
-/// Sub-part descriptor dimensionality (`2*2 * 8 = 32`).
-pub const PART_DESC_DIM: usize = 2 * 2 * ORIENT_BINS;
+/// Spatial grid side length (`3×3 = 9` cells) for tight-square quadrant & strip sub-parts.
+pub const PART_GRID: usize = 3;
+/// Number of sub-part channels (`1` thinned density + `4` Sobel orientation bins).
+pub const PART_CHANNELS: usize = 5;
+/// Sub-part spatial cell count (`3 * 3 = 9`).
+pub const PART_CELLS: usize = PART_GRID * PART_GRID;
+/// Sub-part descriptor dimensionality (`5 * 3 * 3 = 45`: `0.45` density + `0.55` 4-orient).
+pub const PART_DESC_DIM: usize = PART_CHANNELS * PART_CELLS;
 /// Number of overlapping quadrant sub-parts.
 pub const QUAD_PARTS: usize = 4;
-/// Concatenated quadrant descriptor dimensionality (`4 * 32 = 128`).
+/// Concatenated quadrant descriptor dimensionality (`4 * 45 = 180`).
 pub const QUAD_DIM: usize = QUAD_PARTS * PART_DESC_DIM;
 /// Number of overlapping horizontal strip sub-parts.
 pub const STRIP_PARTS: usize = 3;
-/// Concatenated horizontal strip descriptor dimensionality (`3 * 32 = 96`).
+/// Concatenated horizontal strip descriptor dimensionality (`3 * 45 = 135`).
 pub const STRIP_DIM: usize = STRIP_PARTS * PART_DESC_DIM;
 /// Width/height of the compact `32×32` 1-bit packed skeleton bitmap for Stage 2 Chamfer reranking.
 pub const SKEL32_SIZE: usize = 32;
@@ -39,20 +45,35 @@ pub const SKEL32_BYTES: usize = (SKEL32_SIZE * SKEL32_SIZE) / 8;
 pub const PYRAMID_I4_BYTES: usize = PYRAMID_DIM / 2;
 /// Packed `4-bit` (`i4`, 2 values/byte) byte length of `topo` (`72 / 2 = 36` bytes).
 pub const TOPO_I4_BYTES: usize = TOPO_DIM / 2;
-/// Packed `4-bit` (`i4`, 2 values/byte) byte length of a single sub-part descriptor (`32 / 2 = 16` bytes).
-pub const PART_DESC_I4_BYTES: usize = PART_DESC_DIM / 2;
-/// Packed `4-bit` (`i4`, 2 values/byte) byte length of `quad` (`128 / 2 = 64` bytes).
-pub const QUAD_I4_BYTES: usize = QUAD_DIM / 2;
-/// Packed `4-bit` (`i4`, 2 values/byte) byte length of `strip` (`96 / 2 = 48` bytes).
-pub const STRIP_I4_BYTES: usize = STRIP_DIM / 2;
+/// Packed `4-bit` (`u4`, 2 values/byte) byte length of a single `45-d` sub-part descriptor
+/// (`(45 + 1) / 2 = 23`, padded to `24` bytes for 4-byte alignment; last 3 nibbles zero-padded).
+pub const PART_DESC_I4_BYTES: usize = 24;
+/// Packed `4-bit` (`u4`) byte length of `quad` (`4 * 24 = 96` bytes).
+pub const QUAD_I4_BYTES: usize = QUAD_PARTS * PART_DESC_I4_BYTES;
+/// Packed `4-bit` (`u4`) byte length of `strip` (`3 * 24 = 72` bytes).
+pub const STRIP_I4_BYTES: usize = STRIP_PARTS * PART_DESC_I4_BYTES;
 /// Shift-tolerant `5×7×7` thinned-density + 4-orientation Sobel HOG dimensionality (`245`).
 pub const HOG245_DIM: usize = crate::descriptor::DESC_DIM;
 /// Packed `4-bit` (`u4`, 2 values/byte) byte length of `hog245` (`(245 + 1) / 2 = 123`, padded to
 /// `124` bytes for 4-byte alignment; the last 3 nibbles are zero-padded).
 pub const HOG245_U4_BYTES: usize = 124;
-/// Total packed `4-bit` coarse descriptor bytes (`224 + 36 + 64 + 48 + 124 = 496` bytes).
+/// Total packed `4-bit` coarse descriptor bytes (`224 + 36 + 96 + 72 + 124 = 552` bytes).
 pub const COARSE_I4_TOTAL_BYTES: usize =
     PYRAMID_I4_BYTES + TOPO_I4_BYTES + QUAD_I4_BYTES + STRIP_I4_BYTES + HOG245_U4_BYTES;
+
+/// Gentle aspect-ratio compatibility factor guarding tight-stretched descriptors and Stage 2
+/// dual-aspect matching:
+/// `exp(-0.18 * max(|ln(a_q / a_c)| - 0.72, 0.0)^2)`.
+///
+/// Zero penalty (`1.0`) up to `exp(0.72) ≈ 2.05×` aspect difference (e.g., narrow `0.45`-aspect
+/// woodblock column vs square `0.85`-aspect seal), while cleanly rejecting extreme `一` vs `丨`
+/// aspect mismatches.
+#[inline]
+pub fn aspect_compat(a_q: f32, a_c: f32) -> f32 {
+    let r = a_q.max(0.05) / a_c.max(0.05);
+    let excess = (r.ln().abs() - 0.72).max(0.0);
+    (-0.18 * excess * excess).exp()
+}
 
 const MIN_HOLE_AREA: usize = 4;
 const PART_CANVAS_SIZE: usize = 32;
@@ -73,17 +94,17 @@ pub struct HoleInfo {
 /// Complete training-free topological + multi-scale oriented stroke-field glyph signature.
 #[derive(Clone, Debug)]
 pub struct TopoSignature {
-    /// Unit-L2 8-orientation soft-binned spatial pyramid (`2×2 + 4×4 + 6×6 = 448-d`).
+    /// Unit-L2 8-orientation soft-binned spatial pyramid (`2×2 + 4×4 + 6×6 = 448-d`, letterbox).
     pub pyramid: [f32; PYRAMID_DIM],
-    /// Unit-L2 zero-mean `5×7×7` thinned-density (`0.45`) + 4-orientation Sobel HOG (`0.55`, `245-d`).
+    /// Unit-L2 zero-mean `5×7×7` thinned-density (`0.45`) + 4-orientation Sobel HOG (`0.55`, `245-d`, tight-stretched).
     pub hog245: [f32; HOG245_DIM],
-    /// Unit-L2 topological + log-polar radial shape context descriptor (`72-d`).
+    /// Unit-L2 topological + log-polar radial shape context descriptor (`72-d`, letterbox).
     pub topo: [f32; TOPO_DIM],
-    /// 4 overlapping quadrant `2×2 × 8`-orientation unit descriptors (`128-d`).
+    /// 4 overlapping quadrant `5×3×3` zero-mean unit descriptors (`180-d`, tight-stretched `32×32`).
     pub quad: [f32; QUAD_DIM],
     /// Bitmask (`bits 0..3`) of non-empty quadrants.
     pub quad_mask: u8,
-    /// 3 overlapping horizontal strip `2×2 × 8`-orientation unit descriptors (`96-d`).
+    /// 3 overlapping horizontal strip `5×3×3` zero-mean unit descriptors (`135-d`, tight-stretched `32×32`).
     pub strip: [f32; STRIP_DIM],
     /// Bitmask (`bits 0..2`) of non-empty horizontal strips.
     pub strip_mask: u8,
@@ -113,8 +134,9 @@ pub struct QuantizedTopoSignature {
     pub mask_hash: u64,
 }
 
-/// Compact `4-bit` packed quantized `TopoSignature` (`496` B coarse descriptors including `124` B
-/// `u4` `hog245` + `128` B `32×32` skeleton bitmap) for edge-ready `EPIDX003` storage.
+/// Compact `4-bit` packed quantized `TopoSignature` (`552` B coarse descriptors including `124` B
+/// `u4` tight-stretched `hog245` + `96` B `quad` + `72` B `strip` + `128` B `32×32` skeleton bitmap)
+/// for edge-ready `EPIDX004` storage.
 #[derive(Clone, Debug)]
 pub struct QuantizedTopoSignatureI4 {
     pub pyramid_q: [u8; PYRAMID_I4_BYTES],
@@ -636,12 +658,36 @@ fn compute_oriented_pyramid(field: &GrayImageF32, density: &GrayImageF32) -> [f3
     out
 }
 
-/// Compute a 32-d (`2×2 × 8`-orientation) pure-skeleton soft-binned oriented descriptor on a 32×32 sub-part.
-fn compute_part_oriented_32(sub_mask: &BinaryMask) -> Option<[f32; PART_DESC_DIM]> {
+/// Zero-mean & L2-normalize a contiguous block to target L2 weight (matching `descriptor.rs`).
+#[inline]
+fn normalize_zero_mean_block(slice: &mut [f32], weight: f32) {
+    if slice.is_empty() {
+        return;
+    }
+    let mean = slice.iter().copied().sum::<f32>() / slice.len() as f32;
+    let mut sq = 0.0f32;
+    for v in slice.iter_mut() {
+        *v -= mean;
+        sq += *v * *v;
+    }
+    let norm = sq.sqrt();
+    if norm > 1e-6 {
+        let scale = weight / norm;
+        for v in slice.iter_mut() {
+            *v *= scale;
+        }
+    } else {
+        slice.fill(0.0);
+    }
+}
+
+/// Compute a zero-mean unit-L2 `5 × 3×3 = 45-d` (`0.45 * thinned_density + 0.55 * 4-orient`)
+/// sub-part descriptor on a `32×32` tight-stretched canvas (`normalize_square_stretch`).
+fn compute_part_hog_45(sub_mask: &BinaryMask) -> Option<[f32; PART_DESC_DIM]> {
     if sub_mask.count_ones() < MIN_PART_PIXELS {
         return None;
     }
-    let (canvas, _) = normalize_square_letterbox(
+    let (canvas, _) = normalize_square_stretch(
         sub_mask,
         PART_CANVAS_SIZE,
         PART_CANVAS_PAD,
@@ -652,58 +698,83 @@ fn compute_part_oriented_32(sub_mask: &BinaryMask) -> Option<[f32; PART_DESC_DIM
     if skel.count_ones() < MIN_PART_PIXELS {
         skel = canvas.clone();
     }
-    let skel_f = skel.to_f32();
-    let field = gaussian_blur_f32(&skel_f, 0.95);
-    let density = gaussian_blur_f32(&skel_f, 1.15);
-    let w = field.width;
-    let h = field.height;
-    let mut hist = [0.0f32; PART_DESC_DIM];
-    let scale_bin = ORIENT_BINS as f32 / PI;
-    let dens_per_bin_scale = 0.50f32 / ORIENT_BINS as f32;
-    let sample = |ix: isize, iy: isize| -> f32 {
-        let cx = ix.clamp(0, w as isize - 1) as usize;
-        let cy = iy.clamp(0, h as isize - 1) as usize;
-        field.data[cy * w + cx]
-    };
+    let blurred = gaussian_blur_f32(&skel.to_f32(), 1.0);
+    let w = blurred.width;
+    let h = blurred.height;
+    if w < 3 || h < 3 {
+        return None;
+    }
+
+    let mut out = [0.0f32; PART_DESC_DIM];
+    let mut cell_counts = [0.0f32; PART_CELLS];
+    let inv_quarter_pi = 4.0f32 / PI;
 
     for y in 0..h {
-        let yi = y as isize;
-        let row = y * w;
+        let cy = (y * PART_GRID) / h;
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        let row_m = &blurred.data[ym * w..(ym + 1) * w];
+        let row_c = &blurred.data[y * w..(y + 1) * w];
+        let row_p = &blurred.data[yp * w..(yp + 1) * w];
+
         for x in 0..w {
-            let xi = x as isize;
-            let tl = sample(xi - 1, yi - 1);
-            let tc = sample(xi, yi - 1);
-            let tr = sample(xi + 1, yi - 1);
-            let ml = sample(xi - 1, yi);
-            let mr = sample(xi + 1, yi);
-            let bl = sample(xi - 1, yi + 1);
-            let bc = sample(xi, yi + 1);
-            let br = sample(xi + 1, yi + 1);
+            let cx = (x * PART_GRID) / w;
+            let cell = cy * PART_GRID + cx;
+            cell_counts[cell] += 1.0;
 
-            let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
-            let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
+            out[cell] += row_c[x];
+
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+
+            let gx = (row_m[xp] + 2.0 * row_c[xp] + row_p[xp])
+                - (row_m[xm] + 2.0 * row_c[xm] + row_p[xm]);
+            let gy = (row_p[xm] + 2.0 * row_p[x] + row_p[xp])
+                - (row_m[xm] + 2.0 * row_m[x] + row_m[xp]);
+
             let mag = gx.hypot(gy);
-            if mag >= 1e-6 {
-                let theta = (gy.atan2(gx) + FRAC_PI_2).rem_euclid(PI);
-                let bin_f = theta * scale_bin;
-                let b_floor = bin_f.floor();
-                let b0 = (b_floor as usize) % ORIENT_BINS;
-                let b1 = (b0 + 1) % ORIENT_BINS;
-                let w1 = bin_f - b_floor;
-                let w0 = 1.0 - w1;
-
-                accumulate_bilinear_grid(&mut hist, 2, x, y, w, h, mag, b0, b1, w0, w1);
-            }
-
-            let d = density.data[row + x];
-            if d >= 1e-4 {
-                accumulate_bilinear_uniform(&mut hist, 2, x, y, w, h, d * dens_per_bin_scale);
+            if mag > 1e-6 {
+                let mut ang = gy.atan2(gx);
+                if ang < 0.0 {
+                    ang += PI;
+                }
+                if ang >= PI {
+                    ang -= PI;
+                }
+                let bin_f = ang * inv_quarter_pi;
+                let b0 = (bin_f.floor() as usize) & 3;
+                let b1 = (b0 + 1) & 3;
+                let frac = bin_f - bin_f.floor();
+                out[(1 + b0) * PART_CELLS + cell] += (1.0 - frac) * mag;
+                out[(1 + b1) * PART_CELLS + cell] += frac * mag;
             }
         }
     }
 
-    l2_normalize_in_place(&mut hist);
-    Some(hist)
+    for cell in 0..PART_CELLS {
+        let inv_c = if cell_counts[cell] > 0.0 {
+            1.0 / cell_counts[cell]
+        } else {
+            0.0
+        };
+        for ch in 0..PART_CHANNELS {
+            out[ch * PART_CELLS + cell] *= inv_c;
+        }
+    }
+
+    normalize_zero_mean_block(&mut out[0..PART_CELLS], 0.45);
+    normalize_zero_mean_block(&mut out[PART_CELLS..PART_DESC_DIM], 0.55);
+
+    let norm_sq: f32 = out.iter().map(|&v| v * v).sum();
+    let norm = norm_sq.sqrt();
+    if norm <= 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / norm;
+    for v in &mut out {
+        *v *= inv;
+    }
+    Some(out)
 }
 
 /// Crop a fractional `[x0..x1] × [y0..y1]` sub-region from a tight-cropped glyph mask.
@@ -944,19 +1015,30 @@ fn compute_topo_invariants(canvas: &BinaryMask, skel: &BinaryMask, aspect: f32) 
     out
 }
 
-/// Extract a complete `TopoSignature` from a pre-normalized `64×64` `(canvas, skel, aspect)`
-/// plus the raw mask (used for tight-cropped elastic quadrant & strip sub-parts).
-pub fn extract_topo_signature_from_prepared(
+/// Extract a complete `TopoSignature` from a pre-normalized `64×64` letterbox `(canvas, skel, aspect)`,
+/// an optional pre-computed tight-stretched `64×64` skeleton (`skel_stretched`, used for aspect-normalized
+/// `hog245`), and the raw mask (used for tight-cropped `5×3×3` tight-square quadrant & strip sub-parts).
+pub fn extract_topo_signature_from_prepared_with_stretched(
     raw_mask: &BinaryMask,
     canvas: &BinaryMask,
     skel: &BinaryMask,
+    skel_stretched: Option<&BinaryMask>,
     aspect: f32,
 ) -> TopoSignature {
     let skel_f = skel.to_f32();
     let field = gaussian_blur_f32(&skel_f, 1.15);
     let density = gaussian_blur_f32(&skel_f, 1.3);
     let pyramid = compute_oriented_pyramid(&field, &density);
-    let hog245 = crate::descriptor::compute_245_from_skeleton(skel);
+    let hog245 = if let Some(st) = skel_stretched {
+        crate::descriptor::compute_245_from_skeleton(st)
+    } else if (aspect - 1.0).abs() <= 1e-4 {
+        crate::descriptor::compute_245_from_skeleton(skel)
+    } else {
+        match prepare_topo_canvas_and_skeleton_stretched(raw_mask) {
+            Some((_, skel_st, _)) => crate::descriptor::compute_245_from_skeleton(&skel_st),
+            None => crate::descriptor::compute_245_from_skeleton(skel),
+        }
+    };
     let topo = compute_topo_invariants(canvas, skel, aspect);
     let skel32_bits = pack_skel64_to_32_bits(skel);
     let mask_hash = mask_hash_fnv1a(canvas);
@@ -966,7 +1048,7 @@ pub fn extract_topo_signature_from_prepared(
         None => canvas.clone(),
     };
 
-    // 4 overlapping quadrants
+    // 4 overlapping quadrants (5 × 3×3 = 45-d tight-stretched)
     const QUAD_BOXES: [(f32, f32, f32, f32); QUAD_PARTS] = [
         (0.00, 0.00, 0.55, 0.55),
         (0.45, 0.00, 1.00, 0.55),
@@ -977,20 +1059,20 @@ pub fn extract_topo_signature_from_prepared(
     let mut quad_mask = 0u8;
     for (idx, &(x0, y0, x1, y1)) in QUAD_BOXES.iter().enumerate() {
         let sub = crop_fractional(&tight, x0, y0, x1, y1);
-        if let Some(desc) = compute_part_oriented_32(&sub) {
+        if let Some(desc) = compute_part_hog_45(&sub) {
             let start = idx * PART_DESC_DIM;
             quad[start..start + PART_DESC_DIM].copy_from_slice(&desc);
             quad_mask |= 1u8 << idx;
         }
     }
 
-    // 3 overlapping horizontal strips
+    // 3 overlapping horizontal strips (5 × 3×3 = 45-d tight-stretched)
     const STRIP_BOXES: [(f32, f32); STRIP_PARTS] = [(0.00, 0.42), (0.29, 0.71), (0.58, 1.00)];
     let mut strip = [0.0f32; STRIP_DIM];
     let mut strip_mask = 0u8;
     for (idx, &(y0, y1)) in STRIP_BOXES.iter().enumerate() {
         let sub = crop_fractional(&tight, 0.0, y0, 1.0, y1);
-        if let Some(desc) = compute_part_oriented_32(&sub) {
+        if let Some(desc) = compute_part_hog_45(&sub) {
             let start = idx * PART_DESC_DIM;
             strip[start..start + PART_DESC_DIM].copy_from_slice(&desc);
             strip_mask |= 1u8 << idx;
@@ -1009,6 +1091,17 @@ pub fn extract_topo_signature_from_prepared(
         aspect,
         mask_hash,
     }
+}
+
+/// Extract a complete `TopoSignature` from a pre-normalized `64×64` `(canvas, skel, aspect)`
+/// plus the raw mask (computes stretched `hog245` and tight-stretched `5×3×3` sub-parts).
+pub fn extract_topo_signature_from_prepared(
+    raw_mask: &BinaryMask,
+    canvas: &BinaryMask,
+    skel: &BinaryMask,
+    aspect: f32,
+) -> TopoSignature {
+    extract_topo_signature_from_prepared_with_stretched(raw_mask, canvas, skel, None, aspect)
 }
 
 /// Extract the 5 shift-tolerant (`DEFAULT_SHIFTS = [(0,0), (-2,0), (2,0), (0,-2), (0,2)]`)
@@ -1321,16 +1414,20 @@ pub fn dequantize_u4_packed_into(packed: &[u8], scale: f32, dst: &mut [f32]) {
     }
 }
 
-/// Affine unsigned `4-bit` (`u4`, `[0..=15]`) quantization of a zero-mean unit-L2 `245-d`
-/// `hog245` descriptor into `124` bytes (last 3 nibbles padded with `0`).
+/// Generic affine unsigned `4-bit` (`u4`, `[0..=15]`) quantization of a zero-mean unit-L2 vector
+/// into packed `u4` bytes (`dst.len() >= (src.len() + 1) / 2`), zero-padding any trailing nibbles
+/// and padding bytes.
 ///
-/// Because every `hog245` query vector is zero-mean (`sum(q[0..245]) == 0`), the affine lower
-/// offset cancels identically in dot products (`dot(q, lo + s * u) = s * dot(q, u)`), allowing
-/// all 16 unsigned levels `[0..=15]` to span `[min, max]` with a single `f32` scale factor.
-pub fn quantize_hog245_to_u4_packed(
-    src: &[f32; HOG245_DIM],
-    dst: &mut [u8; HOG245_U4_BYTES],
-) -> f32 {
+/// Because every query vector is zero-mean (`sum(q) == 0`), the affine lower offset cancels
+/// identically in dot products (`dot(q, lo + s * u) = s * dot(q, u)`), allowing all 16 unsigned
+/// levels `[0..=15]` to span `[min, max]` with a single `f32` scale factor.
+pub fn quantize_zero_mean_f32_to_u4_packed(src: &[f32], dst: &mut [u8]) -> f32 {
+    debug_assert!(dst.len() * 2 >= src.len());
+    dst.fill(0);
+    if src.is_empty() {
+        return 0.0;
+    }
+
     let mut min_val = f32::INFINITY;
     let mut max_val = f32::NEG_INFINITY;
     let mut sum_v = 0.0f64;
@@ -1348,13 +1445,12 @@ pub fn quantize_hog245_to_u4_packed(
     }
     let span = max_val - min_val;
     if span < 1e-9 || src_norm_sq < 1e-18 {
-        dst.fill(0);
         return 0.0;
     }
 
     const LO_SHIFTS: [f32; 2] = [0.00, 0.04];
     const HI_RATIOS: [f32; 5] = [1.00, 0.90, 0.80, 0.70, 0.60];
-    let n_f = HOG245_DIM as f64;
+    let n_f = src.len() as f64;
 
     let mut best_cos = f64::NEG_INFINITY;
     let mut best_lo = min_val;
@@ -1395,20 +1491,77 @@ pub fn quantize_hog245_to_u4_packed(
     }
 
     if best_q_norm <= 0.0 {
-        dst.fill(0);
         return 0.0;
     }
 
-    for (i, pair) in src[..244].chunks_exact(2).enumerate() {
+    let pairs = src.len() / 2;
+    for (i, pair) in src[..pairs * 2].chunks_exact(2).enumerate() {
         let v0 = ((pair[0] - best_lo) * best_inv).round().clamp(0.0, 15.0) as u8;
         let v1 = ((pair[1] - best_lo) * best_inv).round().clamp(0.0, 15.0) as u8;
         dst[i] = (v0 & 0x0F) | ((v1 & 0x0F) << 4);
     }
-    let v244 = ((src[244] - best_lo) * best_inv).round().clamp(0.0, 15.0) as u8;
-    dst[122] = v244 & 0x0F;
-    dst[123] = 0;
+    if src.len() % 2 == 1 {
+        let last = ((src[src.len() - 1] - best_lo) * best_inv)
+            .round()
+            .clamp(0.0, 15.0) as u8;
+        dst[pairs] = last & 0x0F;
+    }
 
     (src_norm_sq.sqrt() / best_q_norm) as f32
+}
+
+/// Affine unsigned `4-bit` (`u4`, `[0..=15]`) quantization of a zero-mean unit-L2 `245-d`
+/// `hog245` descriptor into `124` bytes (last 3 nibbles padded with `0`).
+pub fn quantize_hog245_to_u4_packed(
+    src: &[f32; HOG245_DIM],
+    dst: &mut [u8; HOG245_U4_BYTES],
+) -> f32 {
+    quantize_zero_mean_f32_to_u4_packed(src, dst)
+}
+
+/// Affine unsigned `4-bit` (`u4`, `[0..=15]`) quantization of a zero-mean unit-L2 `45-d`
+/// `5 × 3×3` sub-part descriptor into `24` bytes (last 3 nibbles padded with `0`).
+pub fn quantize_part45_to_u4_packed(src: &[f32], dst: &mut [u8]) -> f32 {
+    debug_assert_eq!(src.len(), PART_DESC_DIM);
+    debug_assert_eq!(dst.len(), PART_DESC_I4_BYTES);
+    quantize_zero_mean_f32_to_u4_packed(src, dst)
+}
+
+/// Fast unrolled dot product between a `24`-byte `u4`-packed `45-d` sub-part descriptor
+/// (last 3 nibbles zero-padded) and a zero-mean `45-d` `f32` query vector, scaled by `scale`.
+#[inline]
+pub fn dot_u4_packed_45_f32(packed: &[u8], scale: f32, query: &[f32]) -> f32 {
+    debug_assert_eq!(packed.len(), PART_DESC_I4_BYTES);
+    debug_assert_eq!(query.len(), PART_DESC_DIM);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let mut acc = [0.0f32; 8];
+    for (pb, q) in packed[..20].chunks_exact(4).zip(query[..40].chunks_exact(8)) {
+        let b0 = pb[0];
+        let b1 = pb[1];
+        let b2 = pb[2];
+        let b3 = pb[3];
+        acc[0] += (b0 & 0x0F) as f32 * q[0];
+        acc[1] += (b0 >> 4) as f32 * q[1];
+        acc[2] += (b1 & 0x0F) as f32 * q[2];
+        acc[3] += (b1 >> 4) as f32 * q[3];
+        acc[4] += (b2 & 0x0F) as f32 * q[4];
+        acc[5] += (b2 >> 4) as f32 * q[5];
+        acc[6] += (b3 & 0x0F) as f32 * q[6];
+        acc[7] += (b3 >> 4) as f32 * q[7];
+    }
+    let mut sum =
+        (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
+    let b20 = packed[20];
+    let b21 = packed[21];
+    let b22 = packed[22];
+    sum += (b20 & 0x0F) as f32 * query[40]
+        + (b20 >> 4) as f32 * query[41]
+        + (b21 & 0x0F) as f32 * query[42]
+        + (b21 >> 4) as f32 * query[43]
+        + (b22 & 0x0F) as f32 * query[44];
+    sum * scale
 }
 
 /// Unpack a `124`-byte `u4`-packed `245-d` candidate descriptor ONCE into a stack `[f32; 248]`
@@ -1459,7 +1612,7 @@ pub fn max_dot_u4_shifts_245(
     best_raw * scale
 }
 
-/// Quantize a full `TopoSignature` into compact `4-bit` packed blocks (`496` bytes coarse:
+/// Quantize a full `TopoSignature` into compact `4-bit` packed blocks (`552` bytes coarse:
 /// unsigned `u4` for `pyramid`/`hog245`/`quad`/`strip`, signed `i4` for `topo`) plus
 /// the `128`-byte `32×32` skeleton bitmap.
 pub fn quantize_topo_signature_i4(sig: &TopoSignature) -> QuantizedTopoSignatureI4 {
@@ -1478,7 +1631,7 @@ pub fn quantize_topo_signature_i4(sig: &TopoSignature) -> QuantizedTopoSignature
         if sig.quad_mask & (1u8 << p) != 0 {
             let src_off = p * PART_DESC_DIM;
             let dst_off = p * PART_DESC_I4_BYTES;
-            *scale_slot = quantize_nonneg_f32_to_u4_packed(
+            *scale_slot = quantize_part45_to_u4_packed(
                 &sig.quad[src_off..src_off + PART_DESC_DIM],
                 &mut quad_q[dst_off..dst_off + PART_DESC_I4_BYTES],
             );
@@ -1491,7 +1644,7 @@ pub fn quantize_topo_signature_i4(sig: &TopoSignature) -> QuantizedTopoSignature
         if sig.strip_mask & (1u8 << p) != 0 {
             let src_off = p * PART_DESC_DIM;
             let dst_off = p * PART_DESC_I4_BYTES;
-            *scale_slot = quantize_nonneg_f32_to_u4_packed(
+            *scale_slot = quantize_part45_to_u4_packed(
                 &sig.strip[src_off..src_off + PART_DESC_DIM],
                 &mut strip_q[dst_off..dst_off + PART_DESC_I4_BYTES],
             );
@@ -1726,7 +1879,7 @@ pub fn robust_part_score_i4_f32(
         let s = if q_has && c_has {
             let q_off = p * PART_DESC_DIM;
             let c_off = p * PART_DESC_I4_BYTES;
-            dot_u4_packed_f32(
+            dot_u4_packed_45_f32(
                 &c_u4[c_off..c_off + PART_DESC_I4_BYTES],
                 c_scale,
                 &q_f32[q_off..q_off + PART_DESC_DIM],
@@ -1911,7 +2064,11 @@ mod tests {
 
     #[test]
     fn test_i4_packed_quantization_cosine_accuracy_on_random_unit_vectors() {
-        assert_eq!(COARSE_I4_TOTAL_BYTES, 496);
+        assert_eq!(PART_DESC_DIM, 45);
+        assert_eq!(PART_DESC_I4_BYTES, 24);
+        assert_eq!(QUAD_I4_BYTES, 96);
+        assert_eq!(STRIP_I4_BYTES, 72);
+        assert_eq!(COARSE_I4_TOTAL_BYTES, 552);
 
         // Deterministic xorshift64 PRNG (zero extra dependencies)
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
@@ -2134,5 +2291,115 @@ mod tests {
             "hog245 u4 self-dot drift too high: approx={approx_self:.5} vs exact={exact_self:.5}"
         );
         let _ = skel_cross;
+    }
+
+    #[test]
+    fn test_dual_aspect_hog245_part45_and_aspect_compat() {
+        // 1. aspect_compat: neutral (1.0) up to ~2.05x (0.45 vs 0.85 -> 1.89x), penalizes extreme 一 vs 丨
+        assert!((aspect_compat(0.45, 0.85) - 1.0).abs() < 1e-6);
+        assert!((aspect_compat(0.85, 0.45) - 1.0).abs() < 1e-6);
+        assert!((aspect_compat(1.0, 2.0) - 1.0).abs() < 1e-6);
+        assert!(
+            aspect_compat(4.5, 0.22) < 0.45,
+            "extreme horizontal vs vertical aspect mismatch must be penalized, got {}",
+            aspect_compat(4.5, 0.22)
+        );
+
+        // 2. Narrow 0.45-aspect glyph (26x58) vs square 0.90-aspect glyph (52x58) of same 4-window structure
+        let draw_rect_grid = |w_box: usize, h_box: usize| -> BinaryMask {
+            let mut m = BinaryMask::zeros(72, 72);
+            let x0 = (72 - w_box) / 2;
+            let y0 = (72 - h_box) / 2;
+            let x1 = x0 + w_box;
+            let y1 = y0 + h_box;
+            let xm = (x0 + x1) / 2;
+            let ym = (y0 + y1) / 2;
+            for y in y0..y1 {
+                for x in x0..x0 + 3 {
+                    m.set(x, y, true);
+                }
+                for x in x1 - 3..x1 {
+                    m.set(x, y, true);
+                }
+                for x in xm - 1..xm + 2 {
+                    m.set(x, y, true);
+                }
+            }
+            for x in x0..x1 {
+                for y in y0..y0 + 3 {
+                    m.set(x, y, true);
+                }
+                for y in ym - 1..ym + 2 {
+                    m.set(x, y, true);
+                }
+                for y in y1 - 3..y1 {
+                    m.set(x, y, true);
+                }
+            }
+            m
+        };
+
+        let narrow = draw_rect_grid(26, 58); // aspect ≈ 0.45
+        let square = draw_rect_grid(52, 58); // aspect ≈ 0.90
+        let sig_n = extract_topo_signature(&narrow).unwrap();
+        let sig_s = extract_topo_signature(&square).unwrap();
+        let q4_n = quantize_topo_signature_i4(&sig_n);
+        let q4_s = quantize_topo_signature_i4(&sig_s);
+
+        // Verify last 3 nibbles of each 24-byte part45 block are zero-padded
+        for p in 0..QUAD_PARTS {
+            let off = p * PART_DESC_I4_BYTES;
+            assert_eq!(q4_s.quad_q[off + 22] >> 4, 0);
+            assert_eq!(q4_s.quad_q[off + 23], 0);
+        }
+        for p in 0..STRIP_PARTS {
+            let off = p * PART_DESC_I4_BYTES;
+            assert_eq!(q4_s.strip_q[off + 22] >> 4, 0);
+            assert_eq!(q4_s.strip_q[off + 23], 0);
+        }
+
+        // Stretched HOG245 must align narrow 0.45 and square 0.90 closely
+        let (_, skel_s_st, _) = prepare_topo_canvas_and_skeleton_stretched(&square).unwrap();
+        let q_shifts = extract_hog245_shifts(&skel_s_st);
+        let hog_sim = max_dot_u4_shifts_245(&q_shifts, &q4_n.hog245_u4, q4_n.hog245_scale);
+        assert!(
+            hog_sim > 0.85,
+            "stretched hog245 must align narrow 0.45 and square 0.90 (>0.85), got {hog_sim:.4}"
+        );
+
+        // Tight-square 45-d quad & strip must also align closely and quantize with drift < 0.015
+        let exact_q = robust_quad_score(&sig_s, &sig_n);
+        let approx_q = robust_quad_score_i4_f32(
+            &sig_s.quad,
+            sig_s.quad_mask,
+            &q4_n.quad_q,
+            &q4_n.quad_scales,
+            q4_n.quad_mask,
+        );
+        assert!(
+            exact_q > 0.85,
+            "tight-square 45-d quad must align narrow vs square (>0.85), got {exact_q:.4}"
+        );
+        assert!(
+            (approx_q - exact_q).abs() < 0.015,
+            "45-d quad u4 quantization drift too high: approx={approx_q:.5} vs exact={exact_q:.5}"
+        );
+
+        let exact_st = robust_strip_score(&sig_s, &sig_n);
+        let approx_st = robust_strip_score_i4_f32(
+            &sig_s.strip,
+            sig_s.strip_mask,
+            &q4_n.strip_q,
+            &q4_n.strip_scales,
+            q4_n.strip_mask,
+        );
+        assert!(
+            exact_st > 0.85,
+            "tight-square 45-d strip must align narrow vs square (>0.85), got {exact_st:.4}"
+        );
+        assert!(
+            (approx_st - exact_st).abs() < 0.015,
+            "45-d strip u4 quantization drift too high: approx={approx_st:.5} vs exact={exact_st:.5}"
+        );
     }
 }
