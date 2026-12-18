@@ -4,7 +4,8 @@
 //! (e.g. `為↔爲↔为`, `舉↔擧↔举`, `寶↔寳↔宝`, `德↔悳`, `眞↔真`) so `--expected` rank checks never
 //! miss a corpus entry encoded under a distinct Unicode variant codepoint.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// Equivalence groups of CJK paleographic / traditional / orthodox / simplified variants.
 pub const VARIANT_GROUPS: &[&str] = &[
@@ -351,18 +352,36 @@ pub fn chars_equivalent(a: char, b: char) -> bool {
     false
 }
 
+fn canonical_cp_map() -> &'static HashMap<u32, u32> {
+    static MAP: OnceLock<HashMap<u32, u32>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::new();
+        for &group in VARIANT_GROUPS {
+            let mut chars = group.chars();
+            if let Some(first) = chars.next() {
+                let first_cp = first as u32;
+                map.entry(first_cp).or_insert(first_cp);
+                for c in chars {
+                    map.entry(c as u32).or_insert(first_cp);
+                }
+            }
+        }
+        map
+    })
+}
+
+/// Return the canonical Unicode scalar codepoint (`u32`) for `cp`'s orthographic variant group
+/// in [`VARIANT_GROUPS`] (the first codepoint of its group), or `cp` unchanged if not in any group.
+#[inline]
+pub fn canonical_variant_codepoint(cp: u32) -> u32 {
+    canonical_cp_map().get(&cp).copied().unwrap_or(cp)
+}
+
 /// Return a deterministic canonical representative character for `ch`'s variant group
 /// (or `ch` itself if not in any group).
 #[inline]
 pub fn canonical_variant(ch: char) -> char {
-    for &group in VARIANT_GROUPS {
-        if group.contains(ch) {
-            if let Some(first) = group.chars().next() {
-                return first;
-            }
-        }
-    }
-    ch
+    char::from_u32(canonical_variant_codepoint(ch as u32)).unwrap_or(ch)
 }
 
 /// Expand an ordered list of CJK characters with all orthographic/Kangxi/traditional/simplified
@@ -461,5 +480,38 @@ mod tests {
         for expected in ['雞', '鷄', '鶏', '鸡', '德', '悳', '惪'] {
             assert!(set_out.contains(&expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn test_canonical_variant_codepoint() {
+        // Every member of each orthographic variant group maps to the first canonical codepoint
+        assert_eq!(canonical_variant_codepoint('寶' as u32), '寶' as u32);
+        assert_eq!(canonical_variant_codepoint('寳' as u32), '寶' as u32);
+        assert_eq!(canonical_variant_codepoint('宝' as u32), '寶' as u32);
+
+        assert_eq!(canonical_variant_codepoint('為' as u32), '為' as u32);
+        assert_eq!(canonical_variant_codepoint('爲' as u32), '為' as u32);
+        assert_eq!(canonical_variant_codepoint('为' as u32), '為' as u32);
+
+        assert_eq!(canonical_variant_codepoint('作' as u32), '作' as u32);
+        assert_eq!(canonical_variant_codepoint('乍' as u32), '作' as u32);
+
+        assert_eq!(canonical_variant_codepoint('舉' as u32), '舉' as u32);
+        assert_eq!(canonical_variant_codepoint('擧' as u32), '舉' as u32);
+        assert_eq!(canonical_variant_codepoint('举' as u32), '舉' as u32);
+
+        assert_eq!(canonical_variant_codepoint('雞' as u32), '雞' as u32);
+        assert_eq!(canonical_variant_codepoint('鷄' as u32), '雞' as u32);
+        assert_eq!(canonical_variant_codepoint('鶏' as u32), '雞' as u32);
+        assert_eq!(canonical_variant_codepoint('鸡' as u32), '雞' as u32);
+
+        assert_eq!(canonical_variant_codepoint('德' as u32), '德' as u32);
+        assert_eq!(canonical_variant_codepoint('悳' as u32), '德' as u32);
+        assert_eq!(canonical_variant_codepoint('惪' as u32), '德' as u32);
+
+        // Characters not in VARIANT_GROUPS return their codepoint unchanged
+        assert_eq!(canonical_variant_codepoint('木' as u32), '木' as u32);
+        assert_eq!(canonical_variant_codepoint('田' as u32), '田' as u32);
+        assert_eq!(canonical_variant_codepoint(0x1F600), 0x1F600);
     }
 }

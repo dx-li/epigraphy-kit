@@ -34,9 +34,9 @@ use crate::rerank::{
     DEFAULT_KREC_K2, DEFAULT_KREC_TEMP, DEFAULT_QE_ALPHA, DEFAULT_QE_K,
 };
 use crate::sheet::{
-    draw_ascii_text, paste_tile_card, render_mask_skeleton_preview, resolve_query_sheet_path,
-    COLOR_BG, COLOR_MIRROR_BORDER, COLOR_ORIG_BORDER, COLOR_QUERY_ACCENT, COLOR_QUERY_BORDER,
-    COLOR_TEXT,
+    draw_ascii_text, fit_tail_label, paste_tile_card, render_dual_mask_skeleton_preview,
+    render_mask_skeleton_preview, resolve_query_sheet_path, COLOR_BG, COLOR_MIRROR_BORDER,
+    COLOR_ORIG_BORDER, COLOR_QUERY_ACCENT, COLOR_QUERY_BORDER, COLOR_TEXT,
 };
 use crate::topo::{
     aspect_compat, dequantize_i4_packed_into, dequantize_u4_packed_into, dot_i4_packed_f32,
@@ -49,7 +49,7 @@ use crate::topo::{
     PYRAMID_DIM, PYRAMID_I4_BYTES, QUAD_I4_BYTES, QUAD_PARTS, SKEL32_BYTES, SKEL32_SIZE,
     STRIP_I4_BYTES, STRIP_PARTS, TOPO_DIM, TOPO_I4_BYTES,
 };
-use crate::variants::chars_equivalent;
+use crate::variants::{canonical_variant_codepoint, chars_equivalent};
 use anyhow::{anyhow, Context, Result};
 use clap::ValueEnum;
 use flate2::read::DeflateDecoder;
@@ -939,6 +939,10 @@ pub struct QueryIndexConfig {
     pub max_per_char: usize,
     pub per_char: usize,
     pub min_book_freq: usize,
+    /// Merge orthographic/Kangxi/traditional/simplified CJK variant groups into a single canonical
+    /// headword for `--min-book-freq`, Stage 3 consensus, `--max-per-char`/`--per-char`, and
+    /// `--mode ensemble` grouping while preserving exact source-book citations (default: `false`).
+    pub merge_variants: bool,
     pub color_query: bool,
     pub mirror: bool,
     /// Evaluate both letterbox and aspect-stretched (`0.96×`) query variants (default: `true`).
@@ -997,6 +1001,7 @@ impl Default for QueryIndexConfig {
             max_per_char: 2,
             per_char: 0,
             min_book_freq: 0,
+            merge_variants: false,
             color_query: false,
             mirror: false,
             multi_aspect: true,
@@ -1160,6 +1165,8 @@ pub struct IndexQueryReport {
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub per_char: usize,
     #[serde(default)]
+    pub merge_variants: bool,
+    #[serde(default)]
     pub duplicates_collapsed: usize,
     pub indexed_entries: usize,
     pub active_entries: usize,
@@ -1211,6 +1218,8 @@ pub struct IndexBatchQueryReport {
     pub headwords_kept: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub per_char: usize,
+    #[serde(default)]
+    pub merge_variants: bool,
     pub indexed_entries: usize,
     pub active_entries: usize,
     pub load_ms: f64,
@@ -1493,10 +1502,31 @@ fn deduplicate_identical_index_hits(hits: Vec<IndexHit>) -> (Vec<IndexHit>, Vec<
     (kept, alias_chars, collapsed)
 }
 
+#[inline]
+fn headword_group_cp(cp: u32, merge_variants: bool) -> u32 {
+    if merge_variants {
+        canonical_variant_codepoint(cp)
+    } else {
+        cp
+    }
+}
+
+#[inline]
+fn hit_group_key(hit: &IndexHit, merge_variants: bool) -> u32 {
+    if let Some(ch) = hit.char.chars().next() {
+        headword_group_cp(ch as u32, merge_variants)
+    } else {
+        u32::from_str_radix(hit.codepoint.trim_start_matches("U+"), 16)
+            .map(|cp| headword_group_cp(cp, merge_variants))
+            .unwrap_or(0)
+    }
+}
+
 fn select_balanced_per_char_index_hits(
     hits: Vec<IndexHit>,
     per_char: usize,
     top_k: usize,
+    merge_variants: bool,
 ) -> Vec<IndexHit> {
     if per_char == 0 || hits.is_empty() {
         return if top_k > 0 {
@@ -1506,27 +1536,27 @@ fn select_balanced_per_char_index_hits(
         };
     }
 
-    let mut char_order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, Vec<IndexHit>> = HashMap::new();
+    let mut char_order: Vec<u32> = Vec::new();
+    let mut groups: HashMap<u32, Vec<IndexHit>> = HashMap::new();
     for hit in hits {
-        let ch = hit.char.clone();
-        if let Some(bucket) = groups.get_mut(&ch) {
+        let key = hit_group_key(&hit, merge_variants);
+        if let Some(bucket) = groups.get_mut(&key) {
             if bucket.len() < per_char {
                 bucket.push(hit);
             }
         } else {
-            char_order.push(ch.clone());
+            char_order.push(key);
             let mut bucket = Vec::with_capacity(per_char);
             bucket.push(hit);
-            groups.insert(ch, bucket);
+            groups.insert(key, bucket);
         }
     }
 
     let total_est = char_order.len().saturating_mul(per_char);
     let cap = if top_k > 0 { top_k.min(total_est) } else { total_est };
     let mut out = Vec::with_capacity(cap);
-    for ch in char_order {
-        if let Some(bucket) = groups.remove(&ch) {
+    for key in char_order {
+        if let Some(bucket) = groups.remove(&key) {
             for hit in bucket {
                 out.push(hit);
                 if top_k > 0 && out.len() >= top_k {
@@ -1552,10 +1582,37 @@ const ENSEMBLE_VIEWS: [(IndexQueryMode, f32); 3] = [
 ];
 const ENSEMBLE_RRF_K: f32 = 12.0;
 const ENSEMBLE_VIEW_MIN_TOP: usize = 200;
+const ENSEMBLE_STANDOUT_MAX_RANK: usize = 20;
+const ENSEMBLE_STANDOUT_SCALE: f32 = 0.52;
+const ENSEMBLE_STANDOUT_BLEND: f32 = 0.15;
+
+/// Fuse normalized multi-view RRF score with a smooth top-K single-view standout floor so a
+/// specialist hit ranked in Top-20 of one view (e.g., `quad` or `strip`) is not buried by generic
+/// `#30–#50` 3-view noise, while unanimous `#1` hits still normalize cleanly to `1.00`.
+#[inline]
+fn compute_ensemble_fused_score(rrf_sum: f32, max_rrf: f32, best_rank: usize) -> f32 {
+    if max_rrf <= 0.0 {
+        return 0.0;
+    }
+    let rrf_norm = (rrf_sum / max_rrf).clamp(0.0, 1.0);
+    let standout = if best_rank > 0 && best_rank <= ENSEMBLE_STANDOUT_MAX_RANK {
+        ENSEMBLE_STANDOUT_SCALE * ((ENSEMBLE_RRF_K + 1.0) / (ENSEMBLE_RRF_K + best_rank as f32))
+    } else {
+        0.0
+    };
+    let max_fused = 1.0 + ENSEMBLE_STANDOUT_BLEND * ENSEMBLE_STANDOUT_SCALE;
+    let fused = rrf_norm.max(standout) + ENSEMBLE_STANDOUT_BLEND * rrf_norm.min(standout);
+    (fused / max_fused).clamp(0.0, 1.0)
+}
 
 fn select_final_index_hits(deduped_hits: Vec<IndexHit>, cfg: &QueryIndexConfig) -> Vec<IndexHit> {
     if cfg.per_char > 0 {
-        select_balanced_per_char_index_hits(deduped_hits, cfg.per_char, cfg.top_k)
+        select_balanced_per_char_index_hits(
+            deduped_hits,
+            cfg.per_char,
+            cfg.top_k,
+            cfg.merge_variants,
+        )
     } else {
         let cap = if cfg.top_k > 0 {
             cfg.top_k.min(deduped_hits.len())
@@ -1563,10 +1620,11 @@ fn select_final_index_hits(deduped_hits: Vec<IndexHit>, cfg: &QueryIndexConfig) 
             deduped_hits.len()
         };
         let mut out = Vec::with_capacity(cap);
-        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut counts: HashMap<u32, usize> = HashMap::new();
         for hit in deduped_hits {
             if cfg.max_per_char > 0 {
-                let cnt = counts.entry(hit.char.clone()).or_insert(0);
+                let key = hit_group_key(&hit, cfg.merge_variants);
+                let cnt = counts.entry(key).or_insert(0);
                 if *cnt >= cfg.max_per_char {
                     continue;
                 }
@@ -2010,7 +2068,7 @@ fn execute_single_view_pool(
         }
 
         stage2_scores.push(s_s2);
-        pool_cps.push(index.codepoint[eidx]);
+        pool_cps.push(headword_group_cp(index.codepoint[eidx], cfg.merge_variants));
         pool_books.push(index.book_idx[eidx]);
     }
 
@@ -2098,7 +2156,7 @@ fn execute_single_view_pool(
 
     // Compute expected calibration rank (checking Top-M reranked pool first, then full active corpus if outside Top-M)
     let expected_rank = pq.expected.and_then(|target| {
-        let mut seen_distinct: HashSet<&str> = HashSet::new();
+        let mut seen_distinct: HashSet<u32> = HashSet::new();
         for (idx, h) in deduped_hits.iter().enumerate() {
             let primary_match = h
                 .char
@@ -2126,7 +2184,7 @@ fn execute_single_view_pool(
                     angle: h.angle,
                 });
             }
-            seen_distinct.insert(h.char.as_str());
+            seen_distinct.insert(hit_group_key(h, cfg.merge_variants));
         }
 
         // Fallback: find best matching target outside Top-M in Stage 1 coarse scan
@@ -2144,7 +2202,7 @@ fn execute_single_view_pool(
             for (p2, &e2) in active_indices.iter().enumerate() {
                 if cal_scores[p2] > best_s {
                     ahead_raw += 1;
-                    ahead_chars.insert(index.codepoint[e2]);
+                    ahead_chars.insert(headword_group_cp(index.codepoint[e2], cfg.merge_variants));
                 }
             }
             let eidx = active_indices[pos];
@@ -2194,6 +2252,7 @@ fn execute_ensemble_query(
 
     struct EnsembleHeadword {
         rrf_sum: f32,
+        best_rank: usize,
         best_view_score: f32,
         entries: HashMap<(String, String), EnsembleEntry>,
     }
@@ -2229,28 +2288,30 @@ fn execute_ensemble_query(
     let weight_sum: f32 = ENSEMBLE_VIEWS.iter().map(|&(_, w)| w).sum();
     let max_rrf = weight_sum / (ENSEMBLE_RRF_K + 1.0);
 
-    let mut headwords: HashMap<String, EnsembleHeadword> = HashMap::new();
+    let mut headwords: HashMap<u32, EnsembleHeadword> = HashMap::new();
 
     for (weight, vout) in view_outputs {
-        let mut cp_rank_in_view: HashMap<String, usize> = HashMap::new();
+        let mut hw_rank_in_view: HashMap<u32, usize> = HashMap::new();
         for (hit_idx, (hit, achars)) in vout
             .deduped_hits
             .into_iter()
             .zip(vout.alias_char_lists.into_iter())
             .enumerate()
         {
-            let cp = hit.codepoint.clone();
-            let admitted = if cp_rank_in_view.contains_key(&cp) {
+            let hw_key = hit_group_key(&hit, cfg.merge_variants);
+            let admitted = if hw_rank_in_view.contains_key(&hw_key) {
                 true
-            } else if cp_rank_in_view.len() < view_top {
-                let rank_m = cp_rank_in_view.len() + 1;
-                cp_rank_in_view.insert(cp.clone(), rank_m);
-                let hw = headwords.entry(cp.clone()).or_insert_with(|| EnsembleHeadword {
+            } else if hw_rank_in_view.len() < view_top {
+                let rank_m = hw_rank_in_view.len() + 1;
+                hw_rank_in_view.insert(hw_key, rank_m);
+                let hw = headwords.entry(hw_key).or_insert_with(|| EnsembleHeadword {
                     rrf_sum: 0.0,
+                    best_rank: usize::MAX,
                     best_view_score: f32::NEG_INFINITY,
                     entries: HashMap::new(),
                 });
                 hw.rrf_sum += weight / (ENSEMBLE_RRF_K + rank_m as f32);
+                hw.best_rank = hw.best_rank.min(rank_m);
                 true
             } else {
                 false
@@ -2261,8 +2322,8 @@ fn execute_ensemble_query(
             }
 
             let hw = headwords
-                .get_mut(&cp)
-                .expect("admitted codepoint must exist in headwords map");
+                .get_mut(&hw_key)
+                .expect("admitted headword key must exist in headwords map");
             let weighted_s = weight * hit.score;
             if weighted_s > hw.best_view_score {
                 hw.best_view_score = weighted_s;
@@ -2305,14 +2366,10 @@ fn execute_ensemble_query(
         }
     }
 
-    let mut ranked_hws: Vec<(String, f32, f32, Vec<EnsembleEntry>)> = headwords
+    let mut ranked_hws: Vec<(u32, f32, f32, Vec<EnsembleEntry>)> = headwords
         .into_iter()
-        .map(|(cp, hw)| {
-            let norm_score = if max_rrf > 0.0 {
-                (hw.rrf_sum / max_rrf).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+        .map(|(hw_key, hw)| {
+            let norm_score = compute_ensemble_fused_score(hw.rrf_sum, max_rrf, hw.best_rank);
             let mut entries: Vec<EnsembleEntry> = hw.entries.into_values().collect();
             entries.sort_by(|a, b| {
                 b.entry_rrf
@@ -2321,7 +2378,7 @@ fn execute_ensemble_query(
                     .then_with(|| a.hit.book_id.cmp(&b.hit.book_id))
                     .then_with(|| a.hit.member.cmp(&b.hit.member))
             });
-            (cp, norm_score, hw.best_view_score, entries)
+            (hw_key, norm_score, hw.best_view_score, entries)
         })
         .collect();
 
@@ -2333,7 +2390,7 @@ fn execute_ensemble_query(
 
     let mut ensemble_hits: Vec<IndexHit> = Vec::new();
     let mut ensemble_alias_chars: Vec<Vec<char>> = Vec::new();
-    for (_cp, norm_score, _best_vs, entries) in ranked_hws {
+    for (_hw_key, norm_score, _best_vs, entries) in ranked_hws {
         let rounded_score = (norm_score * 10000.0).round() / 10000.0;
         for mut entry in entries {
             entry.hit.score = rounded_score;
@@ -2343,7 +2400,7 @@ fn execute_ensemble_query(
     }
 
     let expected_rank = pq.expected.and_then(|target| {
-        let mut seen_distinct: HashSet<&str> = HashSet::new();
+        let mut seen_distinct: HashSet<u32> = HashSet::new();
         for (idx, h) in ensemble_hits.iter().enumerate() {
             let primary_match = h
                 .char
@@ -2371,7 +2428,7 @@ fn execute_ensemble_query(
                     angle: h.angle,
                 });
             }
-            seen_distinct.insert(h.char.as_str());
+            seen_distinct.insert(hit_group_key(h, cfg.merge_variants));
         }
         balanced_fallback_expected
     });
@@ -2468,10 +2525,8 @@ pub fn query_epidx_index_batch(
     let (active_indices, headwords_kept): (Vec<usize>, usize) = if cfg.min_book_freq > 1 {
         let mut cp_books: HashMap<u32, HashSet<u16>> = HashMap::new();
         for &i in &pre_indices {
-            cp_books
-                .entry(index.codepoint[i])
-                .or_default()
-                .insert(index.book_idx[i]);
+            let key = headword_group_cp(index.codepoint[i], cfg.merge_variants);
+            cp_books.entry(key).or_default().insert(index.book_idx[i]);
         }
         let kept_cps: HashSet<u32> = cp_books
             .into_iter()
@@ -2480,7 +2535,7 @@ pub fn query_epidx_index_batch(
         let hw_kept = kept_cps.len();
         let filtered: Vec<usize> = pre_indices
             .into_iter()
-            .filter(|&i| kept_cps.contains(&index.codepoint[i]))
+            .filter(|&i| kept_cps.contains(&headword_group_cp(index.codepoint[i], cfg.merge_variants)))
             .collect();
         (filtered, hw_kept)
     } else {
@@ -2545,10 +2600,27 @@ pub fn query_epidx_index_batch(
             .to_string();
 
         if let Some(ref mask_base) = cfg.save_mask {
-            if let Some((norm_canvas, skel, _)) =
+            let target = resolve_query_sheet_path(mask_base, &qname, total_queries);
+            if cfg.dual_binarize {
+                let raw_prep = query_masks
+                    .iter()
+                    .find(|(_, m)| *m == "raw")
+                    .and_then(|(mask, _)| prepare_topo_canvas_and_skeleton(mask));
+                let dog_prep = query_masks
+                    .iter()
+                    .find(|(_, m)| *m == "dog")
+                    .and_then(|(mask, _)| prepare_topo_canvas_and_skeleton(mask));
+                if raw_prep.is_some() || dog_prep.is_some() {
+                    render_dual_mask_skeleton_preview(
+                        &qname,
+                        raw_prep.as_ref().map(|(c, s, _)| (c, s)),
+                        dog_prep.as_ref().map(|(c, s, _)| (c, s)),
+                        &target,
+                    )?;
+                }
+            } else if let Some((norm_canvas, skel, _)) =
                 prepare_topo_canvas_and_skeleton(&query_masks[0].0)
             {
-                let target = resolve_query_sheet_path(mask_base, &qname, total_queries);
                 render_mask_skeleton_preview(&qname, &norm_canvas, &skel, &target)?;
             }
         }
@@ -2747,6 +2819,7 @@ pub fn query_epidx_index_batch(
             0
         },
         per_char: cfg.per_char,
+        merge_variants: cfg.merge_variants,
         indexed_entries: index.len(),
         active_entries: active_indices.len(),
         load_ms: (load_ms * 100.0).round() / 100.0,
@@ -2810,6 +2883,7 @@ pub fn query_epidx_index(
         entries_before_freq_filter: batch.entries_before_freq_filter,
         headwords_kept: batch.headwords_kept,
         per_char: batch.per_char,
+        merge_variants: batch.merge_variants,
         duplicates_collapsed: single.duplicates_collapsed,
         indexed_entries: batch.indexed_entries,
         active_entries: batch.active_entries,
@@ -2821,6 +2895,19 @@ pub fn query_epidx_index(
     })
 }
 
+/// Format compact second-line provenance annotation for a `query-index` contact-sheet tile,
+/// showing `[raw]`/`[dog]` when dual-binarize is active alongside the short `book_id`
+/// (e.g., `[raw] TE00002` or `TE00002`).
+pub(crate) fn format_index_tile_provenance(hit: &IndexHit, show_binarize: bool) -> String {
+    if show_binarize {
+        if let Some(bm) = hit.binarize_mode.as_deref() {
+            let short_book = fit_tail_label(&hit.book_id, 14);
+            return format!("[{bm}] {short_book}");
+        }
+    }
+    fit_tail_label(&hit.book_id, 20)
+}
+
 /// Render a visual contact-sheet PNG directly in Rust for `query-index` matches.
 pub fn render_index_contact_sheet(
     query_path: &Path,
@@ -2828,9 +2915,23 @@ pub fn render_index_contact_sheet(
     out_path: &Path,
     cols: usize,
 ) -> Result<()> {
+    let has_raw = hits.iter().any(|h| h.binarize_mode.as_deref() == Some("raw"));
+    let has_dog = hits.iter().any(|h| h.binarize_mode.as_deref() == Some("dog"));
+    render_index_contact_sheet_with_options(query_path, hits, out_path, cols, has_raw && has_dog)
+}
+
+/// Render a visual contact-sheet PNG directly in Rust for `query-index` matches, with explicit
+/// provenance tags (`book_id`, plus `[raw]`/`[dog]` when `dual_binarize` is active).
+pub fn render_index_contact_sheet_with_options(
+    query_path: &Path,
+    hits: &[IndexHit],
+    out_path: &Path,
+    cols: usize,
+    dual_binarize: bool,
+) -> Result<()> {
     let cols = cols.max(2);
-    let tile_w = 136u32;
-    let tile_h = 166u32;
+    let tile_w = 148u32;
+    let tile_h = 180u32;
     let pad = 12u32;
     let header_h = 34u32;
 
@@ -2841,14 +2942,22 @@ pub fn render_index_contact_sheet(
 
     let mut canvas = RgbImage::from_pixel(sheet_w, sheet_h, COLOR_BG);
     let any_mirrored = hits.iter().any(|h| h.mirrored);
-    let header = if any_mirrored {
-        format!("EPIGRAPHY-RS EPIDX ({} HITS) [B=ORIG R=MIR]", hits.len())
-    } else {
-        format!("EPIGRAPHY-RS EPIDX MATCH ({} HITS)", hits.len())
+    let header = match (any_mirrored, dual_binarize) {
+        (true, true) => format!(
+            "EPIGRAPHY-RS EPIDX ({} HITS) [DUAL RAW+DOG] [B=ORIG R=MIR]",
+            hits.len()
+        ),
+        (true, false) => format!("EPIGRAPHY-RS EPIDX ({} HITS) [B=ORIG R=MIR]", hits.len()),
+        (false, true) => format!("EPIGRAPHY-RS EPIDX ({} HITS) [DUAL RAW+DOG]", hits.len()),
+        (false, false) => format!("EPIGRAPHY-RS EPIDX MATCH ({} HITS)", hits.len()),
     };
     draw_ascii_text(&mut canvas, pad, 10, &header, COLOR_TEXT, 2);
 
     let q_img = load_image_path(query_path)?;
+    let q_stem = query_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("QUERY");
     paste_tile_card(
         &mut canvas,
         pad,
@@ -2857,7 +2966,7 @@ pub fn render_index_contact_sheet(
         tile_h,
         &q_img.to_rgb8(),
         "QUERY",
-        None,
+        Some(&fit_tail_label(q_stem, 20)),
         1.0,
         COLOR_QUERY_BORDER,
         COLOR_QUERY_ACCENT,
@@ -2896,6 +3005,7 @@ pub fn render_index_contact_sheet(
             (true, false) => format!("#{} {} {:.2} M {}", idx + 1, hit.codepoint, hit.score, ang_s),
             (false, false) => format!("#{} {} {:.2} {}", idx + 1, hit.codepoint, hit.score, ang_s),
         };
+        let prov = format_index_tile_provenance(hit, dual_binarize);
         let accent = if hit.mirrored {
             COLOR_MIRROR_BORDER
         } else {
@@ -2909,7 +3019,7 @@ pub fn render_index_contact_sheet(
             tile_h,
             &thumb,
             &label,
-            None,
+            Some(&prov),
             hit.score.clamp(0.0, 1.0),
             accent,
             accent,
@@ -2943,7 +3053,13 @@ pub fn render_index_contact_sheets(
         } else {
             &qr.matches[..]
         };
-        render_index_contact_sheet(Path::new(&qr.query), slice, &target, cols)?;
+        render_index_contact_sheet_with_options(
+            Path::new(&qr.query),
+            slice,
+            &target,
+            cols,
+            report.dual_binarize,
+        )?;
         written.push(target);
     }
     Ok(written)
@@ -3348,5 +3464,289 @@ mod tests {
         assert_eq!(uniq_chars.len(), 3);
         assert_eq!(rep1.matches[0].char, "田");
         assert!(rep1.matches[0].score > rep1.matches[1].score);
+    }
+
+    #[test]
+    fn test_ensemble_single_view_standout_beats_3view_distractor() {
+        let weight_sum: f32 = ENSEMBLE_VIEWS.iter().map(|&(_, w)| w).sum();
+        let max_rrf = weight_sum / (ENSEMBLE_RRF_K + 1.0);
+
+        // Unanimous #1 across all 3 views still normalizes to exactly 1.0
+        let unanimous_1 = compute_ensemble_fused_score(max_rrf, max_rrf, 1);
+        assert!(
+            (unanimous_1 - 1.0).abs() < 1e-5,
+            "unanimous #1 must normalize to 1.0, got {unanimous_1}"
+        );
+
+        // #3 3-view consensus
+        let consensus_3_rrf = weight_sum / (ENSEMBLE_RRF_K + 3.0);
+        let consensus_3 = compute_ensemble_fused_score(consensus_3_rrf, max_rrf, 3);
+
+        // #8 single-view standout in the lightest view (`strip`, weight 0.65) and absent from balanced & quad
+        let strip_w = ENSEMBLE_VIEWS[2].1;
+        let standout_8_rrf = strip_w / (ENSEMBLE_RRF_K + 8.0);
+        let standout_8 = compute_ensemble_fused_score(standout_8_rrf, max_rrf, 8);
+
+        // #12 single-view standout in `strip` (weight 0.65)
+        let standout_12_rrf = strip_w / (ENSEMBLE_RRF_K + 12.0);
+        let standout_12 = compute_ensemble_fused_score(standout_12_rrf, max_rrf, 12);
+
+        // #45 generic distractor across all 3 views
+        let distractor_45_rrf = weight_sum / (ENSEMBLE_RRF_K + 45.0);
+        let distractor_45 = compute_ensemble_fused_score(distractor_45_rrf, max_rrf, 45);
+
+        // #40 generic distractor across all 3 views
+        let distractor_40_rrf = weight_sum / (ENSEMBLE_RRF_K + 40.0);
+        let distractor_40 = compute_ensemble_fused_score(distractor_40_rrf, max_rrf, 40);
+
+        assert!(
+            consensus_3 > standout_8,
+            "#3 3-view consensus ({consensus_3:.4}) must beat #8 single-view standout ({standout_8:.4})"
+        );
+        assert!(
+            standout_8 > distractor_45,
+            "#8 single-view standout ({standout_8:.4}) must beat #45 3-view distractor ({distractor_45:.4})"
+        );
+        assert!(
+            standout_12 > distractor_40,
+            "#12 single-view standout ({standout_12:.4}) must beat #40 3-view distractor ({distractor_40:.4})"
+        );
+        assert!(standout_8 > 0.0 && standout_8 <= 1.0);
+        assert!(consensus_3 > 0.0 && consensus_3 <= 1.0);
+    }
+
+    #[test]
+    fn test_merge_variants_consensus_freq_and_max_per_char() {
+        // Book 1 encodes 寶 (U+5BF6), Book 2 encodes orthographic variant 寳 (U+5BF3) with a
+        // slightly perturbed shape (distinct mask_hash) so dedup_identical doesn't collapse them.
+        let make_perturbed_window4 = || -> Vec<u8> {
+            let mut img = RgbImage::from_pixel(64, 64, Rgb([245, 240, 232]));
+            let ink = Rgb([20, 20, 20]);
+            for y in 9..55 {
+                for x in 11..15 {
+                    img.put_pixel(x, y, ink);
+                }
+                for x in 49..53 {
+                    img.put_pixel(x, y, ink);
+                }
+                for x in 30..34 {
+                    img.put_pixel(x, y, ink);
+                }
+            }
+            for x in 11..53 {
+                for y in 9..13 {
+                    img.put_pixel(x, y, ink);
+                }
+                for y in 30..34 {
+                    img.put_pixel(x, y, ink);
+                }
+                for y in 51..55 {
+                    img.put_pixel(x, y, ink);
+                }
+            }
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut Cursor::new(&mut bytes), ImageOutputFormat::Png)
+                .unwrap();
+            bytes
+        };
+
+        let dir = tempdir().unwrap();
+        let z1 = dir.path().join("TE00001.zip");
+        let z2 = dir.path().join("TE00005.zip");
+        {
+            let f = File::create(&z1).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file("TE00001/characters/U+5BF6/001.png", opts) // 寶
+                .unwrap();
+            zw.write_all(&make_glyph_png("window4")).unwrap();
+            zw.start_file("TE00001/characters/U+4E42/002.png", opts) // 乂
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross_x")).unwrap();
+            zw.start_file("TE00001/characters/U+5DE5/003.png", opts) // 工
+                .unwrap();
+            zw.write_all(&make_glyph_png("i_bar")).unwrap();
+            zw.finish().unwrap();
+        }
+        {
+            let f = File::create(&z2).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file("TE00005/characters/U+5BF3/001.png", opts) // 寳 (orthographic variant of 寶)
+                .unwrap();
+            zw.write_all(&make_perturbed_window4()).unwrap();
+            zw.start_file("TE00005/characters/U+4E42/002.png", opts) // 乂
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross_x")).unwrap();
+            zw.start_file("TE00005/characters/U+5DE5/003.png", opts) // 工
+                .unwrap();
+            zw.write_all(&make_glyph_png("i_bar")).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let idx_path = dir.path().join("variants.epidx");
+        build_epidx_index(&[z1, z2], &idx_path, &BuildIndexConfig::default()).unwrap();
+
+        let q_path = dir.path().join("q_window4.png");
+        std::fs::write(&q_path, make_glyph_png("window4")).unwrap();
+
+        // 1. Without --merge-variants: 寶 and 寳 are treated as separate headwords ->
+        //    no cross-book consensus between them, and max_per_char=1 emits BOTH 寶 and 寳.
+        let cfg_off = QueryIndexConfig {
+            top_k: 6,
+            max_per_char: 1,
+            merge_variants: false,
+            dedup_identical: false,
+            angles: vec![0.0],
+            multi_aspect: false,
+            ..Default::default()
+        };
+        let rep_off = query_epidx_index(&idx_path, &q_path, None, Some('寶'), &cfg_off).unwrap();
+        assert!(!rep_off.merge_variants);
+        assert_eq!(rep_off.matches[0].char, "寶");
+        assert_eq!(rep_off.matches[1].char, "寳");
+        assert!(
+            rep_off.matches[0].consensus_boost.unwrap_or(0.0).abs() < 1e-6,
+            "without --merge-variants, split 寶/寳 should not corroborate each other"
+        );
+
+        // 2. With --merge-variants: 寶 (Book 1) and 寳 (Book 2) corroborate each other in Stage 3
+        //    consensus AND max_per_char=1 collapses them to 1 slot while preserving exact citation.
+        let cfg_on = QueryIndexConfig {
+            merge_variants: true,
+            ..cfg_off.clone()
+        };
+        let rep_on = query_epidx_index(&idx_path, &q_path, None, Some('寶'), &cfg_on).unwrap();
+        assert!(rep_on.merge_variants);
+        assert_eq!(rep_on.matches[0].char, "寶");
+        assert_eq!(rep_on.matches[0].codepoint, "U+5BF6");
+        assert!(
+            rep_on.matches[0].consensus_boost.unwrap_or(0.0) > 0.0,
+            "with --merge-variants, 寶 and 寳 across distinct books must yield positive consensus boost"
+        );
+        // Second match must NOT be 寳 because max_per_char=1 groups 寶 and 寳 together!
+        assert_ne!(rep_on.matches[1].char, "寳");
+
+        // 3. With --merge-variants + max_per_char=2: both entries are returned with their exact
+        //    original source-book char & codepoint citations preserved (寶 U+5BF6 & 寳 U+5BF3)!
+        let cfg_on_2 = QueryIndexConfig {
+            max_per_char: 2,
+            ..cfg_on.clone()
+        };
+        let rep_on_2 = query_epidx_index(&idx_path, &q_path, None, Some('寶'), &cfg_on_2).unwrap();
+        let top2_pairs: HashSet<(&str, &str)> = rep_on_2
+            .matches
+            .iter()
+            .take(2)
+            .map(|h| (h.char.as_str(), h.codepoint.as_str()))
+            .collect();
+        assert!(top2_pairs.contains(&("寶", "U+5BF6")));
+        assert!(top2_pairs.contains(&("寳", "U+5BF3")));
+
+        // 4. --min-book-freq 2: without --merge-variants, 寶/寳 are dropped (1 book each);
+        //    with --merge-variants, their combined book count is 2 so both survive!
+        let cfg_freq_off = QueryIndexConfig {
+            min_book_freq: 2,
+            merge_variants: false,
+            ..cfg_off.clone()
+        };
+        let rep_freq_off =
+            query_epidx_index(&idx_path, &q_path, None, None, &cfg_freq_off).unwrap();
+        assert!(rep_freq_off
+            .matches
+            .iter()
+            .all(|h| h.char != "寶" && h.char != "寳"));
+
+        let cfg_freq_on = QueryIndexConfig {
+            min_book_freq: 2,
+            merge_variants: true,
+            ..cfg_off.clone()
+        };
+        let rep_freq_on = query_epidx_index(&idx_path, &q_path, None, None, &cfg_freq_on).unwrap();
+        assert_eq!(rep_freq_on.matches[0].char, "寶");
+        assert_eq!(rep_freq_on.headwords_kept, 3);
+
+        // 5. --mode ensemble + --merge-variants + max_per_char=1 groups 寶/寳 under one headword
+        let cfg_ens = QueryIndexConfig {
+            mode: IndexQueryMode::Ensemble,
+            max_per_char: 1,
+            merge_variants: true,
+            ..cfg_off
+        };
+        let rep_ens = query_epidx_index(&idx_path, &q_path, None, Some('寶'), &cfg_ens).unwrap();
+        assert_eq!(rep_ens.matches[0].char, "寶");
+        assert!(rep_ens.matches.iter().all(|h| h.char != "寳"));
+    }
+
+    #[test]
+    fn test_dual_binarize_save_mask_and_contact_sheet_provenance() {
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("TE00002.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file("TE00002/characters/U+4F5C/001.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("window4")).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let idx_path = dir.path().join("prov.epidx");
+        build_epidx_index(&[zip_path], &idx_path, &BuildIndexConfig::default()).unwrap();
+
+        let q_path = dir.path().join("q_zuo.png");
+        std::fs::write(&q_path, make_glyph_png("window4")).unwrap();
+
+        let single_mask = dir.path().join("mask_single.png");
+        let dual_mask = dir.path().join("mask_dual.png");
+        let sheet_path = dir.path().join("sheet_dual.png");
+
+        let cfg_single = QueryIndexConfig {
+            angles: vec![0.0],
+            multi_aspect: false,
+            dual_binarize: false,
+            save_mask: Some(single_mask.clone()),
+            ..Default::default()
+        };
+        query_epidx_index(&idx_path, &q_path, None, None, &cfg_single).unwrap();
+
+        let cfg_dual = QueryIndexConfig {
+            angles: vec![0.0],
+            multi_aspect: false,
+            dual_binarize: true,
+            save_mask: Some(dual_mask.clone()),
+            ..Default::default()
+        };
+        let rep_dual = query_epidx_index(&idx_path, &q_path, None, None, &cfg_dual).unwrap();
+
+        let im_single = image::open(&single_mask).unwrap().to_rgb8();
+        let im_dual = image::open(&dual_mask).unwrap().to_rgb8();
+        assert_eq!(im_dual.width(), im_single.width());
+        assert!(
+            im_dual.height() > im_single.height() + 240,
+            "dual-binarize --save-mask must render a 2-row 4-panel preview ({} vs {})",
+            im_dual.height(),
+            im_single.height()
+        );
+
+        let hit = &rep_dual.matches[0];
+        assert_eq!(format_index_tile_provenance(hit, false), "TE00002");
+        let dual_tag = format_index_tile_provenance(hit, true);
+        assert!(
+            dual_tag == "[raw] TE00002" || dual_tag == "[dog] TE00002",
+            "expected [raw]/[dog] TE00002 provenance tag, got {dual_tag}"
+        );
+
+        render_index_contact_sheet_with_options(
+            &q_path,
+            &rep_dual.matches,
+            &sheet_path,
+            4,
+            rep_dual.dual_binarize,
+        )
+        .unwrap();
+        assert!(sheet_path.exists());
     }
 }

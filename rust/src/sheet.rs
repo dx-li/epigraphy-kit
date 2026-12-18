@@ -74,7 +74,7 @@ pub fn resolve_query_sheet_path(base_out: &Path, query_name: &str, total_queries
 }
 
 /// Truncate a page label so it fits within `max_chars` while keeping the trailing page number visible.
-fn fit_tail_label(text: &str, max_chars: usize) -> String {
+pub(crate) fn fit_tail_label(text: &str, max_chars: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars {
         return text.to_string();
@@ -391,61 +391,22 @@ fn ascii_glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-/// Render a side-by-side diagnostic PNG of a preprocessed normalized binary mask and its 1px thinned skeleton.
-///
-/// Used by `--save-mask <PATH>` on `match-codh` and `segment-scan` so counter collapse or broken
-/// skeletons can never hide silently.
-pub fn render_mask_skeleton_preview(
-    label: &str,
-    norm_mask: &BinaryMask,
-    skeleton: &BinaryMask,
-    out_path: &Path,
-) -> Result<()> {
-    let scale: u32 = 4;
-    let mw = (norm_mask.width as u32).max(1) * scale;
-    let mh = (norm_mask.height as u32).max(1) * scale;
-    let sw = (skeleton.width as u32).max(1) * scale;
-    let sh = (skeleton.height as u32).max(1) * scale;
-    let panel_w = mw.max(sw).max(192);
-    let panel_h = mh.max(sh).max(192);
-
-    let pad = 16u32;
-    let header_h = 34u32;
-    let sub_h = 22u32;
-    let total_w = pad * 3 + panel_w * 2;
-    let total_h = header_h + sub_h + panel_h + pad * 2;
-
-    let mut canvas = RgbImage::from_pixel(total_w, total_h, COLOR_BG);
-    let header = format!(
-        "MASK/SKEL: {} ({}x{} INK={} SKEL={})",
-        label,
-        norm_mask.width,
-        norm_mask.height,
-        norm_mask.count_ones(),
-        skeleton.count_ones()
-    );
-    draw_ascii_text(&mut canvas, pad, 12, &header, COLOR_TEXT, 1);
-
-    let left_x = pad;
-    let right_x = pad * 2 + panel_w;
-    let img_y = header_h + sub_h;
-
-    draw_ascii_text(
-        &mut canvas,
-        left_x,
-        header_h + 4,
-        "NORMALIZED MASK",
-        COLOR_SUBTEXT,
-        1,
-    );
-    draw_ascii_text(
-        &mut canvas,
-        right_x,
-        header_h + 4,
-        "1PX SKELETON",
-        COLOR_SUBTEXT,
-        1,
-    );
+#[allow(clippy::too_many_arguments)]
+fn draw_mask_skeleton_row(
+    canvas: &mut RgbImage,
+    left_x: u32,
+    right_x: u32,
+    sub_y: u32,
+    img_y: u32,
+    panel_w: u32,
+    panel_h: u32,
+    scale: u32,
+    left_title: &str,
+    right_title: &str,
+    pair: Option<(&BinaryMask, &BinaryMask)>,
+) {
+    draw_ascii_text(canvas, left_x, sub_y, left_title, COLOR_SUBTEXT, 1);
+    draw_ascii_text(canvas, right_x, sub_y, right_title, COLOR_SUBTEXT, 1);
 
     // Draw panel backgrounds + borders
     for &(px, border_col) in &[(left_x, COLOR_ORIG_BORDER), (right_x, COLOR_QUERY_ACCENT)] {
@@ -459,6 +420,17 @@ pub fn render_mask_skeleton_preview(
             }
         }
     }
+
+    let Some((norm_mask, skeleton)) = pair else {
+        draw_ascii_text(canvas, left_x + 12, img_y + panel_h / 2, "(EMPTY)", COLOR_SUBTEXT, 1);
+        draw_ascii_text(canvas, right_x + 12, img_y + panel_h / 2, "(EMPTY)", COLOR_SUBTEXT, 1);
+        return;
+    };
+
+    let mw = (norm_mask.width as u32).max(1) * scale;
+    let mh = (norm_mask.height as u32).max(1) * scale;
+    let sw = (skeleton.width as u32).max(1) * scale;
+    let sh = (skeleton.height as u32).max(1) * scale;
 
     // Blit normalized mask (black ink on white)
     let ox_m = left_x + (panel_w.saturating_sub(mw)) / 2;
@@ -509,6 +481,60 @@ pub fn render_mask_skeleton_preview(
             }
         }
     }
+}
+
+/// Render a side-by-side diagnostic PNG of a preprocessed normalized binary mask and its 1px thinned skeleton.
+///
+/// Used by `--save-mask <PATH>` on `match-codh`, `query-index`, and `segment-scan` so counter collapse
+/// or broken skeletons can never hide silently.
+pub fn render_mask_skeleton_preview(
+    label: &str,
+    norm_mask: &BinaryMask,
+    skeleton: &BinaryMask,
+    out_path: &Path,
+) -> Result<()> {
+    let scale: u32 = 4;
+    let mw = (norm_mask.width as u32).max(1) * scale;
+    let mh = (norm_mask.height as u32).max(1) * scale;
+    let sw = (skeleton.width as u32).max(1) * scale;
+    let sh = (skeleton.height as u32).max(1) * scale;
+    let panel_w = mw.max(sw).max(192);
+    let panel_h = mh.max(sh).max(192);
+
+    let pad = 16u32;
+    let header_h = 34u32;
+    let sub_h = 22u32;
+    let total_w = pad * 3 + panel_w * 2;
+    let total_h = header_h + sub_h + panel_h + pad * 2;
+
+    let mut canvas = RgbImage::from_pixel(total_w, total_h, COLOR_BG);
+    let header = format!(
+        "MASK/SKEL: {} ({}x{} INK={} SKEL={})",
+        label,
+        norm_mask.width,
+        norm_mask.height,
+        norm_mask.count_ones(),
+        skeleton.count_ones()
+    );
+    draw_ascii_text(&mut canvas, pad, 12, &header, COLOR_TEXT, 1);
+
+    let left_x = pad;
+    let right_x = pad * 2 + panel_w;
+    let img_y = header_h + sub_h;
+
+    draw_mask_skeleton_row(
+        &mut canvas,
+        left_x,
+        right_x,
+        header_h + 4,
+        img_y,
+        panel_w,
+        panel_h,
+        scale,
+        "NORMALIZED MASK",
+        "1PX SKELETON",
+        Some((norm_mask, skeleton)),
+    );
 
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -518,6 +544,103 @@ pub fn render_mask_skeleton_preview(
     canvas
         .save(out_path)
         .with_context(|| format!("failed to save mask preview: {}", out_path.display()))?;
+    Ok(())
+}
+
+/// Render a 2-row (4-panel) side-by-side diagnostic PNG showing BOTH the `RAW` normalized mask +
+/// 1px thinned skeleton (top row) and the `DoG` normalized mask + 1px thinned skeleton (bottom row).
+///
+/// Used when `--dual-binarize` and `--save-mask <PATH>` are both passed on `query-index`.
+pub fn render_dual_mask_skeleton_preview(
+    label: &str,
+    raw_pair: Option<(&BinaryMask, &BinaryMask)>,
+    dog_pair: Option<(&BinaryMask, &BinaryMask)>,
+    out_path: &Path,
+) -> Result<()> {
+    let scale: u32 = 4;
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
+    for (m, s) in [raw_pair, dog_pair].into_iter().flatten() {
+        max_w = max_w.max((m.width as u32).max(s.width as u32) * scale);
+        max_h = max_h.max((m.height as u32).max(s.height as u32) * scale);
+    }
+    let panel_w = max_w.max(192);
+    let panel_h = max_h.max(192);
+
+    let pad = 16u32;
+    let header_h = 34u32;
+    let sub_h = 22u32;
+    let row_gap = 16u32;
+    let total_w = pad * 3 + panel_w * 2;
+    let total_h = header_h + (sub_h + panel_h) * 2 + row_gap + pad;
+
+    let mut canvas = RgbImage::from_pixel(total_w, total_h, COLOR_BG);
+    let short_label = fit_tail_label(label, 28);
+    let header = format!("DUAL MASK/SKEL: {} (RAW + DOG)", short_label);
+    draw_ascii_text(&mut canvas, pad, 12, &header, COLOR_TEXT, 1);
+
+    let left_x = pad;
+    let right_x = pad * 2 + panel_w;
+
+    // Row 0: RAW MASK / 1PX SKEL
+    let raw_left_title = match raw_pair {
+        Some((m, _)) => format!("RAW MASK / 1PX SKEL (INK={})", m.count_ones()),
+        None => "RAW MASK / 1PX SKEL (EMPTY)".to_string(),
+    };
+    let raw_right_title = match raw_pair {
+        Some((_, s)) => format!("RAW 1PX SKEL (PX={})", s.count_ones()),
+        None => "RAW 1PX SKEL (EMPTY)".to_string(),
+    };
+    let row0_sub_y = header_h + 4;
+    let row0_img_y = header_h + sub_h;
+    draw_mask_skeleton_row(
+        &mut canvas,
+        left_x,
+        right_x,
+        row0_sub_y,
+        row0_img_y,
+        panel_w,
+        panel_h,
+        scale,
+        &raw_left_title,
+        &raw_right_title,
+        raw_pair,
+    );
+
+    // Row 1: DOG MASK / 1PX SKEL
+    let dog_left_title = match dog_pair {
+        Some((m, _)) => format!("DOG MASK / 1PX SKEL (INK={})", m.count_ones()),
+        None => "DOG MASK / 1PX SKEL (EMPTY)".to_string(),
+    };
+    let dog_right_title = match dog_pair {
+        Some((_, s)) => format!("DOG 1PX SKEL (PX={})", s.count_ones()),
+        None => "DOG 1PX SKEL (EMPTY)".to_string(),
+    };
+    let row1_top = row0_img_y + panel_h + row_gap;
+    let row1_sub_y = row1_top + 4;
+    let row1_img_y = row1_top + sub_h;
+    draw_mask_skeleton_row(
+        &mut canvas,
+        left_x,
+        right_x,
+        row1_sub_y,
+        row1_img_y,
+        panel_w,
+        panel_h,
+        scale,
+        &dog_left_title,
+        &dog_right_title,
+        dog_pair,
+    );
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    canvas
+        .save(out_path)
+        .with_context(|| format!("failed to save dual mask preview: {}", out_path.display()))?;
     Ok(())
 }
 
@@ -608,5 +731,45 @@ mod tests {
         let ty = header_h + pad;
         assert_eq!(*rendered.get_pixel(t1_x, ty), COLOR_ORIG_BORDER);
         assert_eq!(*rendered.get_pixel(t2_x, ty), COLOR_MIRROR_BORDER);
+    }
+
+    #[test]
+    fn test_render_dual_mask_skeleton_preview_4panel_layout() {
+        let dir = tempdir().unwrap();
+        let single_path = dir.path().join("single_mask.png");
+        let dual_path = dir.path().join("dual_mask.png");
+
+        let mut raw_m = BinaryMask::zeros(64, 64);
+        let mut raw_s = BinaryMask::zeros(64, 64);
+        let mut dog_m = BinaryMask::zeros(64, 64);
+        let mut dog_s = BinaryMask::zeros(64, 64);
+        for y in 16..48 {
+            raw_m.set(30, y, true);
+            raw_m.set(31, y, true);
+            raw_s.set(31, y, true);
+            dog_m.set(20, y, true);
+            dog_m.set(44, y, true);
+            dog_s.set(20, y, true);
+            dog_s.set(44, y, true);
+        }
+
+        render_mask_skeleton_preview("q_test", &raw_m, &raw_s, &single_path).unwrap();
+        render_dual_mask_skeleton_preview(
+            "q_test",
+            Some((&raw_m, &raw_s)),
+            Some((&dog_m, &dog_s)),
+            &dual_path,
+        )
+        .unwrap();
+
+        let single_im = image::open(&single_path).unwrap().to_rgb8();
+        let dual_im = image::open(&dual_path).unwrap().to_rgb8();
+        assert_eq!(dual_im.width(), single_im.width());
+        assert!(
+            dual_im.height() > single_im.height() + 240,
+            "dual 2-row 4-panel preview must be ~2x taller than single-row preview ({} vs {})",
+            dual_im.height(),
+            single_im.height()
+        );
     }
 }

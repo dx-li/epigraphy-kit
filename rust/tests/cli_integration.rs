@@ -2946,4 +2946,45 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
     assert!(edata["matches"][0]["elastic_quad_score"].is_number());
     assert!(edata["matches"][0]["consensus_boost"].is_number());
     assert_eq!(edata["matches"][0]["binarize_mode"], "raw");
+    assert_eq!(edata["merge_variants"], false);
+
+    // 7. --merge-variants + --dual-binarize --save-mask + --sheet-out CLI smoke check
+    let mv_json = dir.path().join("query_merge_variants.json");
+    let mv_mask = dir.path().join("query_dual_mask.png");
+    let mv_sheet = dir.path().join("query_dual_sheet.png");
+    let out_mv = Command::new(epigraphy_bin())
+        .args([
+            "query-index",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--query",
+            q1.to_str().unwrap(),
+            "--mode",
+            "ensemble",
+            "--dual-binarize",
+            "--merge-variants",
+            "--angles",
+            "0",
+            "--top",
+            "3",
+            "--save-mask",
+            mv_mask.to_str().unwrap(),
+            "--sheet-out",
+            mv_sheet.to_str().unwrap(),
+            "--json-out",
+            mv_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_mv.status.success(),
+        "query-index --merge-variants --dual-binarize failed: {}",
+        String::from_utf8_lossy(&out_mv.stderr)
+    );
+    let mvdata: Value = serde_json::from_str(&std::fs::read_to_string(&mv_json).unwrap()).unwrap();
+    assert_eq!(mvdata["merge_variants"], true);
+    assert_eq!(mvdata["dual_binarize"], true);
+    assert_eq!(mvdata["matches"][0]["char"], "田");
+    assert!(mv_mask.exists());
+    assert!(mv_sheet.exists());
 }

@@ -9,6 +9,13 @@
 [![Rust 1.78+](https://img.shields.io/badge/rust-1.78+-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
+<p align="center">
+  <img src="docs/assets/demo_epidx004.gif" alt="EPIDX004 training-free cross-book retrieval demo" width="880" />
+</p>
+<p align="center">
+  <em>Live <code>EPIDX004</code> cross-book match: held-out Edo woodblock <b>龍</b> (<code>U+9F8D</code>, aspect 1.17) matched in <b>141 ms</b> on 4 CPU threads against 148,842 disjoint glyphs (94.4 MiB offline index, zero GPU / zero neural weights) &rarr; Rank #1 Ming woodblock (aspect 0.65). Sample glyphs: ROIS-DS CODH Tensho Dataset (CC BY-SA 4.0).</em>
+</p>
+
 ---
 
 ## Motivation
@@ -102,19 +109,24 @@ For interactive sub-second full-corpus retrieval with zero GPU and zero neural w
 epigraphy-rs build-index --zips ./codh/TE*.zip --out ./codh_full.epidx
 
 # 2. Sub-second dual-aspect + dual-binarize retrieval (--mode balanced|quad|strip|ensemble)
+#    Add --merge-variants to unify split orthographic variants (寶/寳/宝, 為/爲/为, 作/乍, etc.)
+#    across --min-book-freq, Multi-Book Consensus, --max-per-char/--per-char & ensemble grouping
+#    while keeping exact source-book citations in JSON & provenance tags on --sheet-out.
 epigraphy-rs query-index \
   --index ./codh_full.epidx \
   --query crops/glyph_1.png --query crops/glyph_2.png \
   --mode balanced --dual-binarize --drop-border-components \
-  --angles -8,0,8 --zscore-books --min-book-freq 6 \
-  --top 50 --json-out epidx_results.json --sheet-out epidx_sheet.png
+  --angles -8,0,8 --zscore-books --min-book-freq 6 --merge-variants \
+  --top 50 --save-mask epidx_mask.png \
+  --json-out epidx_results.json --sheet-out epidx_sheet.png
 
-# 3. Single-command in-memory tri-view RRF ensemble (fuses balanced + quad + strip!)
+# 3. Single-command in-memory tri-view RRF ensemble (fuses balanced + quad + strip with
+#    top-20 single-view standout preservation!)
 epigraphy-rs query-index \
   --index ./codh_full.epidx \
   --query crops/glyph_1.png \
   --mode ensemble --dual-binarize --drop-border-components \
-  --angles -8,0,8 --zscore-books --top 50 \
+  --angles -8,0,8 --zscore-books --merge-variants --top 50 \
   --json-out epidx_ensemble.json --sheet-out epidx_ensemble.png
 ```
 
@@ -469,7 +481,7 @@ epigraphy-rs match-parts \
 | Subcommand | Top-Level Hit / Entry Path | Key Fields |
 | --- | --- | --- |
 | `build-index` | Top-level build summary | `format` (`EPIDX004`), `book_count`, `valid_entries`, `index_bytes`, `index_mb`, `entries_per_sec` |
-| `query-index` | Single `--query`: `matches[]`<br>Multi `--query`: `results[i].matches[]` | `mode` (`balanced\|quad\|strip\|ensemble`), `char`, `codepoint`, `book_id`, `book_name`, `score`, `coarse_score`, `fgw_score`, `chamfer_score`, `elastic_quad_score`, `consensus_boost`, `hog245_score`, `binarize_mode`, `angle`, `mirrored` |
+| `query-index` | Single `--query`: `matches[]`<br>Multi `--query`: `results[i].matches[]` | `mode` (`balanced\|quad\|strip\|ensemble`), `merge_variants`, `char`, `codepoint`, `book_id`, `book_name`, `score`, `coarse_score`, `fgw_score`, `chamfer_score`, `elastic_quad_score`, `consensus_boost`, `hog245_score`, `binarize_mode`, `angle`, `mirrored` |
 | `match-codh` | Single `--query`: `matches[]`<br>Multi `--query`: `results[i].matches[]` | `char`, `codepoint`, `book_id`, `book_name`, `score`, `z_score?`, `mirrored`, `angle` |
 | `match-parts` | Single `--query`: `matches[]`, `per_part_top[]`<br>Multi `--query`: `results[i].matches[]`, `results[i].per_part_top[]` | `parts_preset`, `parts`, `score`, `part_scores[]`, `mean_score`, `robust_score`, `min_score` |
 | `segment-scan` | `results[i].hits[]` | `page`, `headword?`, `x`, `y`, `w`, `h`, `score`, `fill_ratio`, `mirrored`, `angle` |
@@ -485,11 +497,12 @@ When deciphering multi-character archaic inscriptions on ceramic, bronze, stone,
      ```bash
      epigraphy-rs query-index --index codh.epidx \
        --query g1.png --query g2.png \
-       --mode balanced --dual-binarize --drop-border-components --min-book-freq 6 \
+       --mode balanced --dual-binarize --drop-border-components \
+       --min-book-freq 6 --merge-variants \
        --angles -8,0,8 --zscore-books --save-mask mask.png \
        --json-out stage1.json --sheet-out stage1.png
      ```
-     (Python equivalent: `build_rust_index` / `query_rust_index(..., mode="balanced", dual_binarize=True, drop_border_components=True, min_book_freq=6)`.) `--dual-binarize` scores both standard `RAW` and scale-adaptive `DoG` in a single pass so pooled-ink and clean-ink queries are both handled automatically without stroke hollowing on high-res photos. For ad-hoc unindexed ZIP scans without a `.epidx` file, `match-codh --query g1.png ... --multi-aspect --zscore-books` remains available. **Avoid `--mirror` on the first pass** unless mirror-reversal (`反書`) is suspected, as enabling `--mirror` doubles the number of false-positive slots.
+     (Python equivalent: `build_rust_index` / `query_rust_index(..., mode="balanced", dual_binarize=True, drop_border_components=True, min_book_freq=6, merge_variants=True)`.) `--dual-binarize` scores both standard `RAW` and scale-adaptive `DoG` in a single pass so pooled-ink and clean-ink queries are both handled automatically without stroke hollowing on high-res photos, writes a 2-row 4-panel `RAW` + `DoG` diagnostic mask/skeleton preview when `--save-mask` is passed, and annotates each `--sheet-out` tile with its `[raw]`/`[dog]` mode and short `book_id`. Pass **`--merge-variants`** to unify split orthographic variants (`寶`/`寳`/`宝`, `為`/`爲`/`为`, `作`/`乍`, `舉`/`擧`/`举`, `雞`/`鷄`/`鶏`/`鸡`, `德`/`悳`/`惪`, etc.) across `--min-book-freq`, Multi-Book Consensus, `--max-per-char`/`--per-char`, and `--mode ensemble` grouping while keeping each source book's exact `char`/`codepoint` citation intact. For ad-hoc unindexed ZIP scans without a `.epidx` file, `match-codh --query g1.png ... --multi-aspect --zscore-books` remains available. **Avoid `--mirror` on the first pass** unless mirror-reversal (`反書`) is suspected, as enabling `--mirror` doubles the number of false-positive slots.
    - On unsegmented woodblock dictionary corpora, run a single-pass multi-query `segment-scan --merge-vgap 10 --multi-aspect` with size and fill filters (`--min-width 24 --min-height 28 --max-fill 0.60`) so thick-cut woodblock entries are never accidentally dropped while small printed *kaishu* commentary and solid headword circles are rejected and vertically stacked radicals merge cleanly within columns. **Use `segment-scan` for full-book sweeps**, and reserve `window-scan` for targeted single-page verification or broken-component fallback.
    - **Stage 1B — Mask Inspection & Border-Shadow Cleanup:** Always inspect `--save-mask`. If you ran single-mode `RAW` and closely spaced parallel strokes fused into solid blobs, switch to `--dual-binarize` or `--dog` (scale-adaptive since v0.16.0; tune `--dog-sigma-small` / `--dog-sigma-large` if needed). Keep `--drop-border-components` enabled whenever dark frame/rim shadows touch the crop edge, and `--min-book-freq 6` to suppress obscure single-book outliers.
 2. **Stage 2 — Sub-Second Indexed Elastic Part & Ensemble Rescue (`query-index --mode quad|strip|ensemble`, v0.16.0+):**
@@ -531,8 +544,14 @@ When deciphering multi-character archaic inscriptions on ceramic, bronze, stone,
 
 4. **Stage 4 — Balanced Multi-Variant Candidate Verification (DO NOT SKIP!):**
    - **Never accept or reject a candidate character from a single `--max-per-char 1` thumbnail**, and do not let one noisy candidate with dozens of variants crowd out the rest of your shortlist.
-   - Always generate a **balanced character-grouped multi-variant gallery** with **`--per-char <K> --expand-variants`** (or keep `--chars` to 1–4 characters per call) so every shortlisted character gets equal slots and Unicode traditional/variant splits (`為` vs. `爲`, `寶` vs. `宝`, `雞` vs. `鷄`/`鶏`, etc.) are never missed:
+   - Always generate a **balanced character-grouped multi-variant gallery** with **`--per-char <K> --expand-variants --no-dedup`** (or keep `--chars` to 1–4 characters per call) so every shortlisted character gets equal slots and Unicode traditional/variant splits (`為` vs. `爲`, `寶` vs. `宝`, `雞` vs. `鷄`/`鶏`, etc.) are never missed. When an `.epidx` index exists, run sub-second `query-index` directly (add `--merge-variants` to group orthographic variants together under one slot quota while keeping exact source-book citations):
      ```bash
+     # Recommended (sub-second when corpus.epidx exists):
+     epigraphy-rs query-index --index corpus.epidx --query glyph.png \
+       --chars "<SHORTLIST>" --expand-variants --per-char 6 --no-dedup \
+       --dual-binarize --sheet-out verify_variants.png
+
+     # Index-free raw-ZIP fallback:
      epigraphy-rs match-codh --zips ./codh/TE*.zip --query glyph.png \
        --chars "<SHORTLIST>" --expand-variants --per-char 6 --no-dedup \
        --multi-aspect --sheet-out verify_variants.png
@@ -637,9 +656,14 @@ ov_hits = rank_overlay_folder(
     config=OverlayConfig(split_ratio=0.45, rank_by="band_mean"),
 )
 
-# 5. Fetch a single 2400px HD woodblock page from Wikimedia Commons without downloading the full PDF
+# 5. Inspect Wikimedia Commons categories/volumes & fetch a single 2400px HD woodblock page
+#    Methods: list_category_volumes(category, pdf_only=True, limit=50, include_metadata=False),
+#             get_volume_info(file_title) -> WikimediaVolume(title, page_count, width, height, ...),
+#             fetch_page(file_title, page, output_path, width=2400, overwrite=False)
 wiki = WikimediaCommonsClient()
-plate = wiki.fetch_page("File:NLC416-12jh007124-40905 篆字彙.pdf", page=12, output_path="plates/p12.jpg", width=2400)
+vols = wiki.list_category_volumes("Zhuanshu_dictionaries", pdf_only=True, limit=20)
+info = wiki.get_volume_info("File:NLC416-12jh007124-40905 篆字彙.pdf")
+plate = wiki.fetch_page(info.title, page=12, output_path="plates/p12.jpg", width=2400)
 
 # 6. Multi-glyph page co-occurrence scan across a woodblock rubbing compendium
 cfg = ScanConfig(heights=(30, 42, 54), max_ink_mass_ratio=2.2, workers=4)
@@ -711,7 +735,7 @@ All tests run 100% offline using purely synthetic generated artifact images, syn
 # Python test suite (66 tests, 100% offline)
 uv run --extra dev pytest -v
 
-# Rust unit & CLI integration test suite (99 tests, 100% offline)
+# Rust unit & CLI integration test suite (104 tests, 100% offline)
 cd rust && cargo test --release
 ```
 

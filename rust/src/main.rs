@@ -14,10 +14,10 @@ use epigraphy_core::descriptor::{
     MatchMode,
 };
 use epigraphy_core::epidx::{
-    build_epidx_index, query_epidx_index, query_epidx_index_batch, render_index_contact_sheet,
-    render_index_contact_sheets, BuildIndexConfig, IndexQueryMode, QueryIndexConfig,
-    DEFAULT_CHAMFER_WEIGHT, DEFAULT_CONSENSUS_WEIGHT, DEFAULT_ELASTIC_QUAD_WEIGHT,
-    DEFAULT_FGW_WEIGHT, DEFAULT_KREC_WEIGHT, DEFAULT_RERANK_POOL,
+    build_epidx_index, query_epidx_index, query_epidx_index_batch,
+    render_index_contact_sheet_with_options, render_index_contact_sheets, BuildIndexConfig,
+    IndexQueryMode, QueryIndexConfig, DEFAULT_CHAMFER_WEIGHT, DEFAULT_CONSENSUS_WEIGHT,
+    DEFAULT_ELASTIC_QUAD_WEIGHT, DEFAULT_FGW_WEIGHT, DEFAULT_KREC_WEIGHT, DEFAULT_RERANK_POOL,
 };
 use epigraphy_core::features::{format_angle_tag, parse_angles};
 use epigraphy_core::ink_trace::{
@@ -786,6 +786,9 @@ enum Commands {
         /// Expand --chars / --chars-file using standard CJK orthographic/Kangxi/traditional/simplified variant groups.
         #[arg(long)]
         expand_variants: bool,
+        /// Merge orthographic CJK variant groups (e.g. `寶`/`寳`/`宝`, `為`/`爲`/`为`) into one canonical headword for `--min-book-freq`, Stage 3 consensus, `--max-per-char`/`--per-char`, and `--mode ensemble` while preserving exact source-book citations.
+        #[arg(long)]
+        merge_variants: bool,
         /// Optional expected calibration character to report rank for.
         #[arg(long)]
         expected: Option<String>,
@@ -2380,6 +2383,7 @@ fn main() -> Result<()> {
             chars,
             chars_file,
             expand_variants,
+            merge_variants,
             expected,
             color_query,
             dog,
@@ -2441,6 +2445,7 @@ fn main() -> Result<()> {
                 max_per_char,
                 per_char,
                 min_book_freq,
+                merge_variants,
                 color_query,
                 mirror,
                 multi_aspect: !no_multi_aspect,
@@ -2491,7 +2496,7 @@ fn main() -> Result<()> {
                     );
                 }
                 println!(
-                    "Queried {}/{} indexed glyphs in {:.2} ms (load {:.1} ms, total {:.1} ms) [mode={}, multi_aspect={}, dual_bin={}, dual_pool={}, hog245={}, fgw={}, mass_guard={}, chamfer={}, equad={}, consensus={}, qe={}, krec={}, topo={}, quad={}, partial_ot={}, pool={}]",
+                    "Queried {}/{} indexed glyphs in {:.2} ms (load {:.1} ms, total {:.1} ms) [mode={}, multi_aspect={}, dual_bin={}, merge_var={}, dual_pool={}, hog245={}, fgw={}, mass_guard={}, chamfer={}, equad={}, consensus={}, qe={}, krec={}, topo={}, quad={}, partial_ot={}, pool={}]",
                     report.active_entries,
                     report.indexed_entries,
                     report.query_ms,
@@ -2500,6 +2505,7 @@ fn main() -> Result<()> {
                     report.mode.as_str(),
                     report.multi_aspect,
                     report.dual_binarize,
+                    report.merge_variants,
                     matches!(report.mode, IndexQueryMode::Balanced | IndexQueryMode::Ensemble)
                         && !report.no_dual_pool
                         && !report.no_quad,
@@ -2586,7 +2592,13 @@ fn main() -> Result<()> {
                     } else {
                         &report.matches[..]
                     };
-                    render_index_contact_sheet(single_query, slice, sp, sheet_cols)?;
+                    render_index_contact_sheet_with_options(
+                        single_query,
+                        slice,
+                        sp,
+                        sheet_cols,
+                        report.dual_binarize,
+                    )?;
                     println!("Saved contact sheet -> {}", sp.display());
                 }
             } else {

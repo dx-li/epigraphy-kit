@@ -997,6 +997,7 @@ def query_rust_index(
     chars: str | None = None,
     chars_file: PathLike[str] | str | None = None,
     expand_variants: bool = False,
+    merge_variants: bool = False,
     expected: str | Sequence[str] | None = None,
     color_query: bool = False,
     dog: bool = False,
@@ -1100,6 +1101,8 @@ def query_rust_index(
             cmd.extend(["--chars-file", str(chars_file)])
         if expand_variants:
             cmd.append("--expand-variants")
+        if merge_variants:
+            cmd.append("--merge-variants")
         if expected_spec:
             cmd.extend(["--expected", expected_spec])
         if color_query:

@@ -2,6 +2,15 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.16.1] - 2026-12-18
+
+### Added & Improved
+- **Interactive README Hero Demo GIF (`docs/assets/demo_epidx004.gif`):** Real end-to-end `EPIDX004` cross-book retrieval walkthrough using 100% public-domain / CC BY-SA 4.0 ROIS-DS CODH *Tensho* glyphs (held-out `龍` `U+9F8D` matched across 148,842 disjoint historical glyphs in `141 ms` on 4 edge CPU threads).
+- **Single-View Standout Preservation in `--mode ensemble` (`rust/src/epidx.rs`):** Preserves strong specialist single-view hits (`rank <= 20` in `quad` or `strip`) against generic multi-view distractors while keeping unanimous multi-view consensus on top.
+- **Global `--merge-variants` Flag on `query-index` (`rust/src/variants.rs`, `epidx.rs`, `main.rs`, `rust_bridge.py`):** Opt-in canonical CJK orthographic variant merging across `--min-book-freq`, Stage-3 Cross-Edition Multi-Book Consensus, `--max-per-char`/`--per-char`, and `--mode ensemble` RRF while preserving exact source-book codepoints in JSON citations.
+- **4-Panel Dual-Binarize `--save-mask` & Contact-Sheet Tile Provenance (`rust/src/sheet.rs`, `epidx.rs`):** `--dual-binarize --save-mask` now renders both `RAW` and `DoG` masks + 1-px skeletons side by side, and `query-index --sheet-out` stamps short `book_id` (and `[raw]`/`[dog]` tags in dual-binarize mode) directly on every tile.
+- **Documentation Polish (`README.md`):** Updated Stage 4 verification examples to use sub-second `query-index` when a `.epidx` index is available and documented `WikimediaCommonsClient` methods (`list_category_volumes()`, `get_volume_info()`, `fetch_page()`).
+
 ## [0.16.0] - 2026-12-18
 
 ### Added

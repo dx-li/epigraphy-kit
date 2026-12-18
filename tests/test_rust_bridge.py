@@ -1873,20 +1873,26 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
     assert res_strip["matches"][0].get("chamfer_score") is None
     assert res_strip["matches"][0]["elastic_quad_score"] is not None
 
-    # 6. Native in-memory tri-view RRF mode: ensemble (with max_per_char=2 & dual_binarize)
+    # 6. Native in-memory tri-view RRF mode: ensemble (with max_per_char=2, dual_binarize & merge_variants)
+    dual_mask_path = tmp_path / "epidx_dual_mask.png"
+    dual_sheet_path = tmp_path / "epidx_dual_sheet.png"
     res_ens = rust_bridge.query_rust_index(
         idx_path,
         q_clean,
         mode="ensemble",
         dual_binarize=True,
+        merge_variants=True,
         max_per_char=2,
         top=5,
         expected="田",
         angles="0",
+        save_mask=dual_mask_path,
+        sheet_out=dual_sheet_path,
         threads=2,
     )
     assert res_ens["mode"] == "ensemble"
     assert res_ens["dual_binarize"] is True
+    assert res_ens["merge_variants"] is True
     assert res_ens["matches"][0]["char"] == "田"
     assert res_ens["expected_rank"]["distinct_char_rank"] == 1
     assert 0.999 <= res_ens["matches"][0]["score"] <= 1.0
@@ -1895,6 +1901,10 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
     assert res_ens["matches"][0]["elastic_quad_score"] is not None
     assert res_ens["matches"][0]["consensus_boost"] is not None
     assert res_ens["matches"][0]["binarize_mode"] in {"raw", "dog"}
+    assert dual_mask_path.is_file()
+    assert dual_sheet_path.is_file()
+    with Image.open(mask_path) as im_single, Image.open(dual_mask_path) as im_dual:
+        assert im_dual.size[1] > im_single.size[1] + 240
 
     with pytest.raises(ValueError, match="mode must be one of"):
         rust_bridge.query_rust_index(idx_path, q_clean, mode="invalid")
