@@ -64,7 +64,7 @@ def _make_nested_arch_array(
 
 
 def test_public_exports_and_version() -> None:
-    assert epigraphy_kit.__version__ == "0.10.0"
+    assert epigraphy_kit.__version__ == "0.11.0"
     assert hasattr(epigraphy_kit, "extract_components")
     assert hasattr(epigraphy_kit, "isolate_components")
     assert epigraphy_kit.extract_components is rust_bridge.extract_components

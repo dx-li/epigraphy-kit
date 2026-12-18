@@ -17,7 +17,7 @@ use epigraphy_core::ink_trace::{
 };
 use epigraphy_core::parts::{
     format_part_scores_compact, parse_part_boxes, parse_part_weights, render_parts_contact_sheet,
-    scan_codh_parts, PartAggMode, PartsScanConfig, DEFAULT_PARTS_SPEC,
+    scan_codh_parts, PartAggMode, PartAspectMode, PartsScanConfig, DEFAULT_PARTS_SPEC,
 };
 use epigraphy_core::preprocess::{
     binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, ThinningMethod,
@@ -113,6 +113,23 @@ impl From<AggArg> for PartAggMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PartAspectArg {
+    Letterbox,
+    Stretch,
+    Multi,
+}
+
+impl From<PartAspectArg> for PartAspectMode {
+    fn from(a: PartAspectArg) -> Self {
+        match a {
+            PartAspectArg::Letterbox => PartAspectMode::Letterbox,
+            PartAspectArg::Stretch => PartAspectMode::Stretch,
+            PartAspectArg::Multi => PartAspectMode::Multi,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Parallel rayon CODH Tensho ZIP scanner with 245-d Sobel HOG + thinned density matching.
@@ -148,11 +165,14 @@ enum Commands {
         #[arg(long)]
         mirror: bool,
         /// Preserve glyph aspect ratio via centered letterbox normalization (default since v0.8.0; kept for compatibility).
-        #[arg(long, conflicts_with = "stretch")]
+        #[arg(long, conflicts_with_all = ["stretch", "multi_aspect"])]
         preserve_aspect: bool,
         /// Opt out of aspect-preserving letterbox normalization and use legacy square stretching.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "multi_aspect")]
         stretch: bool,
+        /// Evaluate both letterbox and aspect-stretched normalization per candidate, taking `max(letterbox, 0.96 * stretch)`.
+        #[arg(long)]
+        multi_aspect: bool,
         /// Deduplicate identical normalized masks / quantized score tuples (default: true).
         #[arg(long, conflicts_with = "no_dedup")]
         dedup_identical: bool,
@@ -253,11 +273,14 @@ enum Commands {
         /// Score every candidate against both original and horizontally mirrored (`反書`) query.
         #[arg(long)]
         mirror: bool,
-        /// Preserve part aspect ratio via centered letterbox normalization (default: true).
-        #[arg(long, conflicts_with = "stretch")]
+        /// Per-part aspect normalization mode: `multi` (default: max(letterbox, 0.97*stretch)), `letterbox`, or `stretch`.
+        #[arg(long, value_enum)]
+        part_aspect: Option<PartAspectArg>,
+        /// Preserve part aspect ratio via centered letterbox normalization (shorthand for `--part-aspect letterbox`).
+        #[arg(long, conflicts_with_all = ["stretch", "part_aspect"])]
         preserve_aspect: bool,
-        /// Opt out of aspect-preserving letterbox normalization and use legacy square stretching.
-        #[arg(long)]
+        /// Opt out of aspect-preserving letterbox normalization and use square stretching (shorthand for `--part-aspect stretch`).
+        #[arg(long, conflicts_with = "part_aspect")]
         stretch: bool,
         /// Deduplicate identical normalized masks / quantized score tuples (default: true).
         #[arg(long, conflicts_with = "no_dedup")]
@@ -355,11 +378,14 @@ enum Commands {
         #[arg(long)]
         mirror: bool,
         /// Preserve glyph aspect ratio via centered letterbox normalization (default since v0.8.0; kept for compatibility).
-        #[arg(long, conflicts_with = "stretch")]
+        #[arg(long, conflicts_with_all = ["stretch", "multi_aspect"])]
         preserve_aspect: bool,
         /// Opt out of aspect-preserving letterbox normalization and use legacy square stretching.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "multi_aspect")]
         stretch: bool,
+        /// Evaluate both letterbox and aspect-stretched normalization per component, taking `max(letterbox, 0.96 * stretch)`.
+        #[arg(long)]
+        multi_aspect: bool,
         /// Optional tab-separated manifest (`stem\theadword` or `file\tstem\theadword`) to label hits with CJK headwords.
         #[arg(long)]
         manifest: Option<PathBuf>,
@@ -381,6 +407,9 @@ enum Commands {
         /// Morphological dilation radius in pixels to connect split radicals.
         #[arg(long, default_value_t = 2)]
         dilate_radius: usize,
+        /// Maximum vertical white gap in pixels to merge vertically aligned stacked radicals (`0` = disabled, e.g. `10`).
+        #[arg(long, default_value_t = 0)]
+        merge_vgap: usize,
         /// Minimum candidate component width in pixels (default: 14).
         #[arg(long)]
         min_width: Option<u32>,
@@ -822,6 +851,7 @@ fn main() -> Result<()> {
             mirror,
             preserve_aspect,
             stretch,
+            multi_aspect,
             dedup_identical,
             no_dedup,
             zscore_books,
@@ -839,7 +869,7 @@ fn main() -> Result<()> {
         } => {
             configure_rayon_threads(threads);
             let _ = (preserve_aspect, dedup_identical);
-            let effective_preserve_aspect = !stretch;
+            let effective_preserve_aspect = if multi_aspect { true } else { !stretch };
             let effective_dedup = !no_dedup;
             let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
             let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
@@ -850,6 +880,7 @@ fn main() -> Result<()> {
                 max_per_char,
                 color_query,
                 mirror,
+                multi_aspect,
                 angles: parsed_angles,
                 dedup_identical: effective_dedup,
                 zscore_books,
@@ -863,6 +894,13 @@ fn main() -> Result<()> {
             cfg.descriptor.chamfer_weight = chamfer_weight;
 
             let report = scan_codh_zips(&query, &zips, pool.as_ref(), expected_ch, &cfg)?;
+            let aspect_label = if report.multi_aspect {
+                "multi"
+            } else if report.preserve_aspect {
+                "letterbox"
+            } else {
+                "stretch"
+            };
             println!(
                 "Scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [mode={}, mirror={}, aspect={}, chamfer={:.2}, zscore={}, w={:.2}/{:.2}]",
                 report.scanned_entries,
@@ -873,7 +911,7 @@ fn main() -> Result<()> {
                 report.glyphs_per_sec,
                 report.mode,
                 report.mirror,
-                if report.preserve_aspect { "letterbox" } else { "stretch" },
+                aspect_label,
                 report.chamfer_weight,
                 report.zscore_books,
                 report.top_weight,
@@ -961,6 +999,7 @@ fn main() -> Result<()> {
             expected,
             color_query,
             mirror,
+            part_aspect,
             preserve_aspect,
             stretch,
             dedup_identical,
@@ -975,8 +1014,14 @@ fn main() -> Result<()> {
             sheet_limit,
         } => {
             configure_rayon_threads(threads);
-            let _ = (preserve_aspect, dedup_identical);
-            let effective_preserve_aspect = !stretch;
+            let _ = dedup_identical;
+            let effective_part_aspect = match part_aspect {
+                Some(pa) => pa.into(),
+                None if stretch => PartAspectMode::Stretch,
+                None if preserve_aspect => PartAspectMode::Letterbox,
+                None => PartAspectMode::Multi,
+            };
+            let effective_preserve_aspect = effective_part_aspect != PartAspectMode::Stretch;
             let effective_dedup = !no_dedup;
             let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
             let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
@@ -998,6 +1043,7 @@ fn main() -> Result<()> {
                 angles: parsed_angles,
                 mirror,
                 preserve_aspect: effective_preserve_aspect,
+                part_aspect: effective_part_aspect,
                 color_query,
                 dedup_identical: effective_dedup,
                 zscore_books,
@@ -1011,7 +1057,7 @@ fn main() -> Result<()> {
 
             let report = scan_codh_parts(&query, &zips, pool.as_ref(), expected_ch, &cfg)?;
             println!(
-                "Part-scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
+                "Part-scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, aspect={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
                 report.scanned_entries,
                 report.valid_glyphs,
                 report.filtered_out,
@@ -1020,6 +1066,7 @@ fn main() -> Result<()> {
                 report.glyphs_per_sec,
                 report.parts.len(),
                 report.agg,
+                report.part_aspect,
                 report.drop_worst,
                 report.slide_tol,
                 report.chamfer_weight,
@@ -1230,6 +1277,7 @@ fn main() -> Result<()> {
             mirror,
             preserve_aspect,
             stretch,
+            multi_aspect,
             manifest,
             save_mask,
             angles,
@@ -1237,6 +1285,7 @@ fn main() -> Result<()> {
             top_weight,
             bot_weight,
             dilate_radius,
+            merge_vgap,
             min_width,
             max_width,
             min_height,
@@ -1258,7 +1307,7 @@ fn main() -> Result<()> {
         } => {
             configure_rayon_threads(threads);
             let _ = preserve_aspect;
-            let effective_preserve_aspect = !stretch;
+            let effective_preserve_aspect = if multi_aspect { true } else { !stretch };
             let parsed_angles = parse_angles(&angles)?;
             let loaded_manifest = match manifest.as_deref() {
                 Some(mp) => Some(load_headword_manifest(mp)?),
@@ -1269,10 +1318,12 @@ fn main() -> Result<()> {
                 top_k: top,
                 color_query,
                 mirror,
+                multi_aspect,
                 angles: parsed_angles,
                 manifest: loaded_manifest,
                 save_mask,
                 dilate_radius,
+                merge_vgap,
                 page_from,
                 page_to,
                 max_per_page,
@@ -1312,8 +1363,15 @@ fn main() -> Result<()> {
             }
 
             let report = scan_woodblock_segments(&pages_dir, &query, &cfg)?;
+            let aspect_label = if report.multi_aspect {
+                "multi"
+            } else if report.preserve_aspect {
+                "letterbox"
+            } else {
+                "stretch"
+            };
             println!(
-                "Scanned {}/{} page(s), {} candidate components in {:.1} ms ({:.1} pages/sec, polarity={}, mirror={}, aspect={}, chamfer={:.2}, w={:.2}/{:.2})",
+                "Scanned {}/{} page(s), {} candidate components in {:.1} ms ({:.1} pages/sec, polarity={}, mirror={}, aspect={}, merge_vgap={}, chamfer={:.2}, w={:.2}/{:.2})",
                 report.pages_scanned,
                 report.pages_total_found,
                 report.components_extracted,
@@ -1321,7 +1379,8 @@ fn main() -> Result<()> {
                 report.pages_per_sec,
                 report.polarity,
                 report.mirror,
-                if report.preserve_aspect { "letterbox" } else { "stretch" },
+                aspect_label,
+                report.merge_vgap,
                 report.chamfer_weight,
                 report.top_weight,
                 report.bot_weight

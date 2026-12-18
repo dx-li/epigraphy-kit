@@ -55,6 +55,8 @@ pub const MAX_PARTS: usize = 6;
 pub const PART_CANVAS_SIZE: usize = 48;
 /// Default padding on `48 x 48` sub-part canvases.
 pub const PART_CANVAS_PAD: usize = 3;
+/// Stretch-score discount factor per sub-part in `--part-aspect multi` (`max(letterbox, 0.97 * stretch)`).
+pub const PART_MULTI_ASPECT_STRETCH_FACTOR: f32 = 0.97;
 
 /// Distinct divider colors for up to 6 part boxes on contact-sheet query tiles.
 const PART_COLORS: [Rgb<u8>; 6] = [
@@ -249,6 +251,28 @@ impl PartAggMode {
     }
 }
 
+/// Per-part aspect-ratio normalization mode for `match-parts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PartAspectMode {
+    /// Aspect-preserving centered letterbox normalization per part.
+    Letterbox,
+    /// Independent tight-crop + square stretching per part (invariant to top-vs-bottom width warp).
+    Stretch,
+    /// Evaluate both letterbox and stretch per tight-cropped part, taking `max(letterbox, 0.97 * stretch)`.
+    Multi,
+}
+
+impl PartAspectMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PartAspectMode::Letterbox => "letterbox",
+            PartAspectMode::Stretch => "stretch",
+            PartAspectMode::Multi => "multi",
+        }
+    }
+}
+
 /// Compute `(mean_score, robust_score, min_score)` from per-part scores and weights.
 pub fn aggregate_part_scores(
     part_scores: &[f32],
@@ -321,6 +345,7 @@ pub struct PartsScanConfig {
     pub angles: Vec<f32>,
     pub mirror: bool,
     pub preserve_aspect: bool,
+    pub part_aspect: PartAspectMode,
     pub color_query: bool,
     pub dedup_identical: bool,
     pub zscore_books: bool,
@@ -353,6 +378,7 @@ impl Default for PartsScanConfig {
             angles: DEFAULT_PART_ANGLES.to_vec(),
             mirror: false,
             preserve_aspect: true,
+            part_aspect: PartAspectMode::Multi,
             color_query: false,
             dedup_identical: true,
             zscore_books: false,
@@ -418,7 +444,7 @@ impl PartsScanConfig {
         validate_chamfer_weight(self.chamfer_weight)
     }
 
-    fn part_descriptor_config(&self) -> DescriptorConfig {
+    fn part_descriptor_config_with_aspect(&self, preserve_aspect: bool) -> DescriptorConfig {
         DescriptorConfig {
             size: PART_CANVAS_SIZE,
             pad: PART_CANVAS_PAD,
@@ -427,10 +453,18 @@ impl PartsScanConfig {
             min_pixels: 6,
             min_skeleton_pixels: 5,
             thinning: self.thinning,
-            preserve_aspect: self.preserve_aspect,
+            preserve_aspect,
             chamfer_weight: self.chamfer_weight,
             ..Default::default()
         }
+    }
+
+    fn part_descriptor_config(&self) -> DescriptorConfig {
+        let preserve = match self.part_aspect {
+            PartAspectMode::Letterbox | PartAspectMode::Multi => true,
+            PartAspectMode::Stretch => false,
+        };
+        self.part_descriptor_config_with_aspect(preserve)
     }
 
     fn whole_descriptor_config(&self) -> DescriptorConfig {
@@ -440,10 +474,16 @@ impl PartsScanConfig {
             dilate_iters: 1,
             resize_threshold: 135.0 / 255.0,
             thinning: self.thinning,
-            preserve_aspect: self.preserve_aspect,
+            preserve_aspect: self.preserve_aspect && self.part_aspect != PartAspectMode::Stretch,
             chamfer_weight: self.chamfer_weight,
             ..Default::default()
         }
+    }
+
+    fn whole_stretch_descriptor_config(&self) -> DescriptorConfig {
+        let mut c = self.whole_descriptor_config();
+        c.preserve_aspect = false;
+        c
     }
 }
 
@@ -460,7 +500,9 @@ struct QueryPartVariant {
 #[derive(Clone, Debug)]
 pub struct QueryPartsModel {
     parts: Vec<Vec<QueryPartVariant>>,
+    parts_stretch: Vec<Vec<QueryPartVariant>>,
     whole_variants: Vec<QueryPartVariant>,
+    whole_stretch_variants: Vec<QueryPartVariant>,
 }
 
 /// Single ranked multi-part CODH match entry.
@@ -563,6 +605,8 @@ pub struct PartsScanReport {
     pub angles: Vec<f32>,
     pub mirror: bool,
     pub preserve_aspect: bool,
+    #[serde(default)]
+    pub part_aspect: String,
     pub dedup_identical: bool,
     pub zscore_books: bool,
     pub duplicates_collapsed: usize,
@@ -659,7 +703,10 @@ pub fn build_query_parts_model(
         cfg.angles.clone()
     };
     let part_cfg = cfg.part_descriptor_config();
+    let part_stretch_cfg = cfg.part_descriptor_config_with_aspect(false);
     let whole_cfg = cfg.whole_descriptor_config();
+    let whole_stretch_cfg = cfg.whole_stretch_descriptor_config();
+    let is_multi = cfg.part_aspect == PartAspectMode::Multi;
 
     let mut orientations: Vec<(BinaryMask, bool)> = Vec::with_capacity(if cfg.mirror { 2 } else { 1 });
     orientations.push((tight_query.clone(), false));
@@ -668,6 +715,7 @@ pub fn build_query_parts_model(
     }
 
     let mut whole_variants = Vec::new();
+    let mut whole_stretch_variants = Vec::new();
     for (omask, is_mir) in &orientations {
         whole_variants.extend(build_mask_variants(
             omask,
@@ -675,6 +723,14 @@ pub fn build_query_parts_model(
             &effective_angles,
             *is_mir,
         ));
+        if is_multi {
+            whole_stretch_variants.extend(build_mask_variants(
+                omask,
+                &whole_stretch_cfg,
+                &effective_angles,
+                *is_mir,
+            ));
+        }
     }
     if whole_variants.is_empty() {
         return Err(anyhow!(
@@ -683,8 +739,14 @@ pub fn build_query_parts_model(
     }
 
     let mut parts_bank = Vec::with_capacity(cfg.parts.len());
+    let mut parts_stretch_bank = if is_multi {
+        Vec::with_capacity(cfg.parts.len())
+    } else {
+        Vec::new()
+    };
     for (pidx, pbox) in cfg.parts.iter().enumerate() {
         let mut p_vars = Vec::new();
+        let mut p_st_vars = Vec::new();
         for (omask, is_mir) in &orientations {
             let obbox = BBox {
                 x0: 0,
@@ -693,15 +755,28 @@ pub fn build_query_parts_model(
                 y1: omask.height,
             };
             let sub_box = fractional_sub_bbox(obbox, pbox.x0, pbox.y0, pbox.x1, pbox.y1);
-            let part_crop = omask.crop(sub_box);
+            let raw_crop = omask.crop(sub_box);
+            // Tight-crop this fractional band independently to its own ink bounding box
+            let part_crop = match tight_bbox(&raw_crop) {
+                Some(tb) => raw_crop.crop(tb),
+                None => continue,
+            };
             p_vars.extend(build_mask_variants(
                 &part_crop,
                 &part_cfg,
                 &effective_angles,
                 *is_mir,
             ));
+            if is_multi {
+                p_st_vars.extend(build_mask_variants(
+                    &part_crop,
+                    &part_stretch_cfg,
+                    &effective_angles,
+                    *is_mir,
+                ));
+            }
         }
-        if p_vars.is_empty() {
+        if p_vars.is_empty() && p_st_vars.is_empty() {
             return Err(anyhow!(
                 "query part {} ({}) has too few foreground ink pixels to compute descriptor",
                 pidx + 1,
@@ -709,11 +784,16 @@ pub fn build_query_parts_model(
             ));
         }
         parts_bank.push(p_vars);
+        if is_multi {
+            parts_stretch_bank.push(p_st_vars);
+        }
     }
 
     Ok(QueryPartsModel {
         parts: parts_bank,
+        parts_stretch: parts_stretch_bank,
         whole_variants,
+        whole_stretch_variants,
     })
 }
 
@@ -773,6 +853,33 @@ pub struct CandidatePartsScore {
     pub mask_hash: u64,
 }
 
+/// Evaluate a single tightly cropped candidate part mask against a query variant bank.
+#[inline]
+fn eval_part_mask_variants(
+    cand_part: &BinaryMask,
+    variants: &[QueryPartVariant],
+    desc_cfg: &DescriptorConfig,
+    use_chamfer: bool,
+    chamfer_weight: f32,
+    chamfer_scratch: &mut ChamferGrid,
+) -> (f32, f32, bool) {
+    if variants.is_empty() {
+        return (0.0, 0.0, false);
+    }
+    match prepare_canvas_skeleton_and_thick(cand_part, desc_cfg) {
+        Some((_, skel, thick, _)) => {
+            let pdesc = compute_descriptor_from_canvas(&thick, desc_cfg);
+            if use_chamfer {
+                chamfer_scratch.build_from_mask(&skel);
+                score_against_variants(variants, &pdesc, Some(chamfer_scratch), chamfer_weight)
+            } else {
+                score_against_variants(variants, &pdesc, None, 0.0)
+            }
+        }
+        None => (0.0, 0.0, false),
+    }
+}
+
 /// Score a single cleaned candidate glyph mask against a precomputed `QueryPartsModel`,
 /// reusing `chamfer_scratch` with zero heap allocations inside the Chamfer transform.
 pub fn score_candidate_parts(
@@ -785,13 +892,16 @@ pub fn score_candidate_parts(
 ) -> Option<CandidatePartsScore> {
     let cand_bbox = tight_bbox(cand_mask)?;
     let use_chamfer = cfg.chamfer_weight > 0.0;
+    let is_multi = cfg.part_aspect == PartAspectMode::Multi && !model.parts_stretch.is_empty();
+    let mut part_stretch_cfg = part_cfg.clone();
+    part_stretch_cfg.preserve_aspect = false;
 
     // 1. Whole-glyph descriptor + deterministic mask_hash for deduplication
     let (norm_whole, whole_skel, whole_thick, aspect) =
         prepare_canvas_skeleton_and_thick(cand_mask, whole_cfg)?;
     let mask_hash = mask_hash_fnv1a(&norm_whole);
     let whole_desc = compute_descriptor_from_canvas(&whole_thick, whole_cfg);
-    let (whole_score, _whole_ang, whole_mir) = if use_chamfer {
+    let (mut whole_score, _whole_ang, mut whole_mir) = if use_chamfer {
         chamfer_scratch.build_from_mask(&whole_skel);
         score_against_variants(
             &model.whole_variants,
@@ -802,6 +912,27 @@ pub fn score_candidate_parts(
     } else {
         score_against_variants(&model.whole_variants, &whole_desc, None, 0.0)
     };
+    if is_multi && cfg.whole_weight > 0.0 && !model.whole_stretch_variants.is_empty() {
+        let mut whole_st_cfg = whole_cfg.clone();
+        whole_st_cfg.preserve_aspect = false;
+        let (ws_st, _wa_st, wm_st) = eval_part_mask_variants(
+            cand_mask,
+            &model.whole_stretch_variants,
+            &whole_st_cfg,
+            use_chamfer,
+            cfg.chamfer_weight,
+            chamfer_scratch,
+        );
+        let ws_scaled = if ws_st > 0.0 {
+            crate::descriptor::MULTI_ASPECT_STRETCH_FACTOR * ws_st
+        } else {
+            ws_st
+        };
+        if ws_scaled > whole_score {
+            whole_score = ws_scaled;
+            whole_mir = wm_st;
+        }
+    }
 
     // 2. Vertical shift offsets per part
     let shift_offsets: [f32; 3] = [-cfg.slide_tol, 0.0, cfg.slide_tol];
@@ -843,23 +974,42 @@ pub fn score_candidate_parts(
             seen_px_rows[seen_len] = row_key;
             seen_len += 1;
 
-            let cand_part = cand_mask.crop(sub_px);
-            let (s, ang, mir) = match prepare_canvas_skeleton_and_thick(&cand_part, part_cfg) {
-                Some((_, skel, thick, _)) => {
-                    let pdesc = compute_descriptor_from_canvas(&thick, part_cfg);
-                    if use_chamfer {
-                        chamfer_scratch.build_from_mask(&skel);
-                        score_against_variants(
-                            &model.parts[pidx],
-                            &pdesc,
-                            Some(chamfer_scratch),
-                            cfg.chamfer_weight,
-                        )
-                    } else {
-                        score_against_variants(&model.parts[pidx], &pdesc, None, 0.0)
-                    }
+            let raw_cand_part = cand_mask.crop(sub_px);
+            // Tight-crop this candidate band independently to its own ink bounding box
+            let cand_part = match tight_bbox(&raw_cand_part) {
+                Some(tb) => raw_cand_part.crop(tb),
+                None => continue,
+            };
+
+            let (s_lt, ang_lt, mir_lt) = eval_part_mask_variants(
+                &cand_part,
+                &model.parts[pidx],
+                part_cfg,
+                use_chamfer,
+                cfg.chamfer_weight,
+                chamfer_scratch,
+            );
+            let (s, ang, mir) = if is_multi {
+                let (s_st, ang_st, mir_st) = eval_part_mask_variants(
+                    &cand_part,
+                    &model.parts_stretch[pidx],
+                    &part_stretch_cfg,
+                    use_chamfer,
+                    cfg.chamfer_weight,
+                    chamfer_scratch,
+                );
+                let s_st_scaled = if s_st > 0.0 {
+                    PART_MULTI_ASPECT_STRETCH_FACTOR * s_st
+                } else {
+                    s_st
+                };
+                if s_st_scaled > s_lt {
+                    (s_st_scaled, ang_st, mir_st)
+                } else {
+                    (s_lt, ang_lt, mir_lt)
                 }
-                None => (0.0, 0.0, false),
+            } else {
+                (s_lt, ang_lt, mir_lt)
             };
 
             if s > best_p {
@@ -1450,7 +1600,8 @@ pub fn scan_codh_parts(
         chamfer_weight: cfg.chamfer_weight,
         angles: effective_angles,
         mirror: cfg.mirror,
-        preserve_aspect: cfg.preserve_aspect,
+        preserve_aspect: cfg.preserve_aspect && cfg.part_aspect != PartAspectMode::Stretch,
+        part_aspect: cfg.part_aspect.as_str().to_string(),
         dedup_identical: cfg.dedup_identical,
         zscore_books: cfg.zscore_books,
         duplicates_collapsed,
@@ -2077,6 +2228,191 @@ mod tests {
             "min mode must strongly reject 2-of-3 partial match ({:.4}) vs full 3-of-3 ({:.4})",
             rep_min.matches[1].min_score,
             rep_min.matches[0].min_score
+        );
+    }
+
+    /// Render a 3-register glyph where each register has an independent pixel width (`top_w`,
+    /// `mid_w`, `bot_w`) centered inside a 72x96 canvas — directly testing non-uniform
+    /// top-vs-bottom proportion warp (e.g. narrow top + wide flared base vs wide top + narrow base).
+    fn make_warped_3register_mask(
+        top: &str,
+        top_w: usize,
+        mid: &str,
+        mid_w: usize,
+        bot: &str,
+        bot_w: usize,
+    ) -> BinaryMask {
+        let w = 72usize;
+        let h = 96usize;
+        let mut m = BinaryMask::zeros(w, h);
+
+        let draw_sized_motif =
+            |m: &mut BinaryMask, kind: &str, y0: usize, y1: usize, bw: usize| {
+                let bh = y1.saturating_sub(y0).max(8);
+                let x0 = (w.saturating_sub(bw)) / 2;
+                let x1 = (x0 + bw).min(w);
+                let st = 3usize;
+                match kind {
+                    "crown" => {
+                        for y in y0..y0 + st {
+                            for x in x0..x1 {
+                                m.set(x, y, true);
+                            }
+                        }
+                        for y in y0 + st..y1 {
+                            for dx in 0..st {
+                                m.set(x0 + dx, y, true);
+                                m.set(x1.saturating_sub(st) + dx, y, true);
+                            }
+                        }
+                        let cx = (x0 + x1) / 2;
+                        for y in y0..y0 + bh / 2 {
+                            for dx in 0..st {
+                                m.set(cx.saturating_sub(1) + dx, y, true);
+                            }
+                        }
+                    }
+                    "cross" => {
+                        let ym = y0 + bh / 2;
+                        let cx = (x0 + x1) / 2;
+                        for y in ym.saturating_sub(1)..(ym + 2).min(y1) {
+                            for x in x0..x1 {
+                                m.set(x, y, true);
+                            }
+                        }
+                        for y in y0..y1 {
+                            for dx in 0..st {
+                                m.set(cx.saturating_sub(1) + dx, y, true);
+                            }
+                        }
+                    }
+                    "trident" => {
+                        let cx = (x0 + x1) / 2;
+                        for y in y0..y1.saturating_sub(st) {
+                            for dx in 0..st {
+                                m.set(x0 + dx, y, true);
+                                m.set(cx.saturating_sub(1) + dx, y, true);
+                                m.set(x1.saturating_sub(st) + dx, y, true);
+                            }
+                        }
+                        for y in y1.saturating_sub(st)..y1 {
+                            for x in x0..x1 {
+                                m.set(x, y, true);
+                            }
+                        }
+                    }
+                    "x" => {
+                        for i in 0..bh {
+                            let y = y0 + i;
+                            let span = bw.saturating_sub(st);
+                            let fx = x0 + (i * span) / bh.max(1);
+                            let bx = x0 + span.saturating_sub((i * span) / bh.max(1));
+                            for d in 0..st {
+                                if fx + d < x1 {
+                                    m.set(fx + d, y, true);
+                                }
+                                if bx + d < x1 {
+                                    m.set(bx + d, y, true);
+                                }
+                            }
+                        }
+                    }
+                    "bars" => {
+                        for k in 0..3 {
+                            let by = y0 + (k * bh.saturating_sub(st)) / 2;
+                            for y in by..(by + st).min(y1) {
+                                for x in x0..x1 {
+                                    m.set(x, y, true);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            };
+
+        draw_sized_motif(&mut m, top, 6, 30, top_w);
+        draw_sized_motif(&mut m, mid, 36, 60, mid_w);
+        draw_sized_motif(&mut m, bot, 66, 90, bot_w);
+        m
+    }
+
+    #[test]
+    fn test_part_aspect_multi_solves_non_uniform_top_bottom_proportion_warp() {
+        let dir = tempdir().unwrap();
+
+        // Query: NARROW top crown (20px) + medium cross (34px) + WIDE flared trident base (62px)
+        let q_mask = make_warped_3register_mask("crown", 20, "cross", 34, "trident", 62);
+        let q_path = dir.path().join("q_warped.png");
+        std::fs::write(&q_path, mask_to_png_bytes(&q_mask)).unwrap();
+
+        // True counterpart (woodblock): WIDE top crown (58px) + medium cross (34px) + NARROW trident base (22px)
+        let true_counterpart = make_warped_3register_mask("crown", 58, "cross", 34, "trident", 22);
+        // Distractor: SAME silhouette widths (narrow 20 top, wide 62 bot) but WRONG internal motifs!
+        let silhouette_distractor = make_warped_3register_mask("x", 20, "bars", 34, "x", 62);
+
+        let zip_path = dir.path().join("TE00001_warp.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file("TE00001/characters/U+5BCC/001.png", opts)
+                .unwrap();
+            zw.write_all(&mask_to_png_bytes(&true_counterpart)).unwrap();
+            zw.start_file("TE00001/characters/U+5FB7/002.png", opts)
+                .unwrap();
+            zw.write_all(&mask_to_png_bytes(&silhouette_distractor))
+                .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cfg_letter = PartsScanConfig {
+            part_aspect: PartAspectMode::Letterbox,
+            angles: vec![0.0],
+            slide_tol: 0.0,
+            chamfer_weight: 0.45,
+            top_k: 10,
+            ..Default::default()
+        };
+        let cfg_multi = PartsScanConfig {
+            part_aspect: PartAspectMode::Multi,
+            angles: vec![0.0],
+            slide_tol: 0.0,
+            chamfer_weight: 0.45,
+            top_k: 10,
+            ..Default::default()
+        };
+
+        let rep_lt = scan_codh_parts(&q_path, &[zip_path.clone()], None, Some('富'), &cfg_letter)
+            .unwrap();
+        let rep_ma =
+            scan_codh_parts(&q_path, &[zip_path], None, Some('富'), &cfg_multi).unwrap();
+
+        assert_eq!(rep_lt.part_aspect, "letterbox");
+        assert_eq!(rep_ma.part_aspect, "multi");
+
+        let hit_lt = rep_lt.matches.iter().find(|h| h.char == "富").unwrap();
+        let hit_ma = rep_ma.matches.iter().find(|h| h.char == "富").unwrap();
+
+        assert_eq!(rep_ma.matches[0].char, "富");
+        assert_eq!(rep_ma.expected_rank.as_ref().unwrap().rank, 1);
+        assert!(
+            hit_ma.part_scores[0] > hit_lt.part_scores[0] + 0.15,
+            "multi part-aspect should rescue narrow-vs-wide top crown: multi={:.4} vs letterbox={:.4}",
+            hit_ma.part_scores[0],
+            hit_lt.part_scores[0]
+        );
+        assert!(
+            hit_ma.part_scores[2] > hit_lt.part_scores[2] + 0.15,
+            "multi part-aspect should rescue wide-vs-narrow lower base: multi={:.4} vs letterbox={:.4}",
+            hit_ma.part_scores[2],
+            hit_lt.part_scores[2]
+        );
+        assert!(
+            hit_ma.score > hit_lt.score + 0.12,
+            "overall multi part-aspect score ({:.4}) should strongly exceed letterbox ({:.4})",
+            hit_ma.score,
+            hit_lt.score
         );
     }
 }

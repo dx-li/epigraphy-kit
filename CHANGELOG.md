@@ -2,6 +2,22 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.11.0] - 2026-12-18
+
+### Added
+- **Multi-Aspect Scoring (`--multi-aspect`) in `match-codh` & `segment-scan`** (`rust/src/descriptor.rs`, `rust/src/codh.rs`, `rust/src/segment.rs`, `rust/src/main.rs`, `rust_bridge.py`):
+  - Evaluates BOTH aspect-preserving letterbox normalization and aspect-stretched (`stretch`) normalization per candidate, taking `max(letterbox_score, 0.96 * stretch_score)`.
+  - Slightly prefers natural aspect ratios when scores tie while preventing narrow woodblock seal cuts (e.g. `0.50` aspect) from being crushed by letterboxing when matched against wider hand-painted or brush-copied queries (e.g. `0.90` aspect).
+  - Emits `"multi_aspect": true/false` in `CodhScanReport` and `SegmentScanReport` JSON outputs and exposes `multi_aspect=True` in `rust_bridge.run_rust_match_codh` (`match_codh`) and `rust_bridge.run_rust_segment_scan` (`segment_scan`).
+- **Per-Part Independent Tight-Crop & Aspect Normalization (`--part-aspect <letterbox|stretch|multi>`, default `multi`) in `match-parts`** (`rust/src/parts.rs`, `rust/src/main.rs`, `rust_bridge.match_parts_codh`):
+  - Independently tight-crops each fractional sub-part band (`0.0:0.38`, `0.26:0.64`, `0.54:1.0`, etc.) to its own foreground ink bounding box before normalization.
+  - Defaults to `--part-aspect multi` (`max(letterbox, 0.97 * stretch)` per part), directly resolving **non-uniform top-vs-bottom proportion warp** where a handwritten glyph has a narrower top crown and wider flared base than its woodblock counterpart (or vice versa), while remaining backward-compatible with `--preserve-aspect` (`letterbox`) and `--stretch` (`stretch`).
+  - Works seamlessly alongside `--dedup-identical` / `--no-dedup`, `--zscore-books`, and variant-alias-aware `--expected` calibration rank reporting; emits `"part_aspect"` in `PartsScanReport` JSON and exposes `part_aspect="multi"|"letterbox"|"stretch"` in `rust_bridge.match_parts_codh`.
+- **Column-Safe Vertical Radical Merging (`--merge-vgap <PX>`, default `0`) in `segment-scan`** (`rust/src/segment.rs`, `rust/src/main.rs`, `rust_bridge.py`):
+  - Bridges 5–10 px horizontal white gaps between detached stacked upper/lower radicals on multi-column woodblock dictionary pages without increasing isotropic `--dilate-radius` (which can bleed into vertical column ruling lines).
+  - Keeps all original tight connected-component bounding boxes intact while emitting deduplicated 2-stack (`A + B`) and transitive 3-stack (`A + B + C`) union boxes as additional candidates whenever `0 <= B.y - (A.y + A.h) <= merge_vgap`, horizontal X-overlap `>= 0.45 * min(A.w, B.w)`, the merged box passes all width/height/aspect/fill filters, and the vertical strip between `A` and `B` does not cross a horizontal or vertical divider line.
+  - Emits `"merge_vgap"` in `SegmentScanReport` JSON and exposes `merge_vgap=<int>` in `rust_bridge.run_rust_segment_scan` (`segment_scan`).
+
 ## [0.10.0] - 2026-12-18
 
 ### Added

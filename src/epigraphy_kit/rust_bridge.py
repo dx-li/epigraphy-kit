@@ -115,6 +115,7 @@ def run_rust_match_codh(
     color_query: bool = False,
     mirror: bool = False,
     preserve_aspect: bool = True,
+    multi_aspect: bool = False,
     dedup_identical: bool = True,
     zscore_books: bool = False,
     save_mask: PathLike[str] | str | None = None,
@@ -171,7 +172,9 @@ def run_rust_match_codh(
             cmd.append("--color-query")
         if mirror:
             cmd.append("--mirror")
-        if preserve_aspect:
+        if multi_aspect:
+            cmd.append("--multi-aspect")
+        elif preserve_aspect:
             cmd.append("--preserve-aspect")
         else:
             cmd.append("--stretch")
@@ -197,6 +200,9 @@ def run_rust_match_codh(
         return json.loads(out_json.read_text(encoding="utf-8"))
 
 
+match_codh = run_rust_match_codh
+
+
 def match_parts_codh(
     query_path: PathLike[str] | str,
     zip_paths: Sequence[PathLike[str] | str],
@@ -217,7 +223,8 @@ def match_parts_codh(
     expected: str | None = None,
     color_query: bool = False,
     mirror: bool = False,
-    preserve_aspect: bool = True,
+    part_aspect: str | None = None,
+    preserve_aspect: bool | None = None,
     dedup_identical: bool = True,
     zscore_books: bool = False,
     save_mask: PathLike[str] | str | None = None,
@@ -283,10 +290,16 @@ def match_parts_codh(
             cmd.append("--color-query")
         if mirror:
             cmd.append("--mirror")
-        if preserve_aspect:
-            cmd.append("--preserve-aspect")
+        if part_aspect is not None:
+            if part_aspect not in ("multi", "letterbox", "stretch"):
+                raise ValueError(
+                    f"part_aspect must be 'multi', 'letterbox', or 'stretch', got {part_aspect!r}"
+                )
+            cmd.extend(["--part-aspect", part_aspect])
+        elif preserve_aspect is not None:
+            cmd.append("--preserve-aspect" if preserve_aspect else "--stretch")
         else:
-            cmd.append("--stretch")
+            cmd.extend(["--part-aspect", "multi"])
         if not dedup_identical:
             cmd.append("--no-dedup")
         if zscore_books:
@@ -376,6 +389,7 @@ def run_rust_segment_scan(
     color_query: bool = False,
     mirror: bool = False,
     preserve_aspect: bool = True,
+    multi_aspect: bool = False,
     manifest: PathLike[str] | str | None = None,
     save_mask: PathLike[str] | str | None = None,
     angles: str | Sequence[float] = "0",
@@ -383,6 +397,7 @@ def run_rust_segment_scan(
     top_weight: float = 1.0,
     bot_weight: float = 1.0,
     dilate_radius: int = 2,
+    merge_vgap: int = 0,
     min_width: int | None = None,
     max_width: int | None = None,
     min_height: int | None = None,
@@ -438,10 +453,14 @@ def run_rust_segment_scan(
             cmd.append("--color-query")
         if mirror:
             cmd.append("--mirror")
-        if preserve_aspect:
+        if multi_aspect:
+            cmd.append("--multi-aspect")
+        elif preserve_aspect:
             cmd.append("--preserve-aspect")
         else:
             cmd.append("--stretch")
+        if merge_vgap and int(merge_vgap) > 0:
+            cmd.extend(["--merge-vgap", str(int(merge_vgap))])
         if manifest is not None:
             cmd.extend(["--manifest", str(manifest)])
         if save_mask is not None:
@@ -488,6 +507,9 @@ def run_rust_segment_scan(
 
         _run_rust_cli(bin_path, cmd)
         return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+segment_scan = run_rust_segment_scan
 
 
 def run_rust_window_scan(

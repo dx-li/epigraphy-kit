@@ -4,14 +4,14 @@
 
 use crate::codh::extract_query_mask_from_path;
 use crate::descriptor::{
-    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer,
+    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer, merge_multi_aspect_score,
     prepare_canvas_skeleton_and_thick, score_candidate_set, DescriptorConfig, MatchMode,
-    QueryDescriptorSet,
+    QueryDescriptorSet, ScoreBreakdown,
 };
 use crate::features::ChamferGrid;
 use crate::preprocess::{
     dilate_binary_box, extract_grayscale, extract_woodblock_page_ink, load_image_path,
-    remove_dust_specks, BBox, BinarizeConfig, BinaryMask, GrayImageF32,
+    remove_dust_specks, tight_bbox, BBox, BinarizeConfig, BinaryMask, GrayImageF32,
 };
 use crate::sheet::{
     render_mask_skeleton_preview, render_woodblock_contact_sheet, resolve_query_sheet_path,
@@ -20,7 +20,7 @@ use crate::sheet::{
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -102,6 +102,8 @@ pub struct SegmentScanConfig {
     pub min_hline_px: usize,
     pub min_vline_px: usize,
     pub dilate_radius: usize,
+    /// Maximum vertical white gap in pixels to merge vertically aligned stacked radicals (`0` = disabled).
+    pub merge_vgap: usize,
     pub min_width: usize,
     pub max_width: usize,
     pub min_height: usize,
@@ -121,6 +123,9 @@ pub struct SegmentScanConfig {
     pub color_query: bool,
     /// When true, score every component against both original and horizontally mirrored (`反書`) query.
     pub mirror: bool,
+    /// When true, evaluate both letterbox and aspect-stretched normalization per component,
+    /// taking `max(letterbox_score, 0.96 * stretch_score)`.
+    pub multi_aspect: bool,
     /// Query rotation angles in degrees to precompute once before scanning (default: `[0.0]`).
     pub angles: Vec<f32>,
     /// Optional map from page stem (e.g. `plate001`) to headword label (e.g. `為`), loaded from `--manifest <TSV>`.
@@ -144,6 +149,7 @@ impl Default for SegmentScanConfig {
             min_hline_px: 60,
             min_vline_px: 70,
             dilate_radius: 2,
+            merge_vgap: 0,
             min_width: 14,
             max_width: 220,
             min_height: 14,
@@ -162,6 +168,7 @@ impl Default for SegmentScanConfig {
             top_k: 50,
             color_query: false,
             mirror: false,
+            multi_aspect: false,
             angles: vec![0.0],
             manifest: None,
             save_mask: None,
@@ -279,6 +286,10 @@ pub struct SegmentScanReport {
     #[serde(default)]
     pub preserve_aspect: bool,
     #[serde(default)]
+    pub multi_aspect: bool,
+    #[serde(default)]
+    pub merge_vgap: usize,
+    #[serde(default)]
     pub angles: Vec<f32>,
     #[serde(default)]
     pub chamfer_weight: f32,
@@ -292,18 +303,17 @@ pub struct SegmentScanReport {
     pub results: Vec<QuerySegmentResults>,
 }
 
-/// Remove long straight horizontal and vertical woodblock ruling/border lines via run-length opening.
-///
-/// Only contiguous runs longer than `min_hline_len` (horizontal) or `min_vline_len` (vertical)
-/// are erased, preserving shorter glyph strokes.
-pub fn remove_grid_lines(
+/// Detect and remove long straight horizontal and vertical woodblock ruling/border lines
+/// via run-length opening, returning `(clean_mask, hline_mask, vline_mask)`.
+pub fn detect_and_remove_grid_lines(
     mask: &BinaryMask,
     min_hline_len: usize,
     min_vline_len: usize,
-) -> BinaryMask {
+) -> (BinaryMask, BinaryMask, BinaryMask) {
     let w = mask.width;
     let h = mask.height;
-    let mut is_line = vec![0u8; w * h];
+    let mut is_hline = vec![0u8; w * h];
+    let mut is_vline = vec![0u8; w * h];
 
     // Horizontal ruling-line detection
     if min_hline_len > 0 && w >= min_hline_len {
@@ -321,7 +331,7 @@ pub fn remove_grid_lines(
                 }
                 if x - start >= min_hline_len {
                     for lx in start..x {
-                        is_line[y * w + lx] = 1;
+                        is_hline[y * w + lx] = 1;
                     }
                 }
             }
@@ -343,7 +353,7 @@ pub fn remove_grid_lines(
                 }
                 if y - start >= min_vline_len {
                     for ly in start..y {
-                        is_line[ly * w + x] = 1;
+                        is_vline[ly * w + x] = 1;
                     }
                 }
             }
@@ -353,15 +363,178 @@ pub fn remove_grid_lines(
     let data = mask
         .data
         .iter()
-        .zip(is_line.iter())
-        .map(|(&m, &l)| if m != 0 && l == 0 { 1u8 } else { 0u8 })
+        .enumerate()
+        .map(|(i, &m)| {
+            if m != 0 && is_hline[i] == 0 && is_vline[i] == 0 {
+                1u8
+            } else {
+                0u8
+            }
+        })
         .collect();
 
-    BinaryMask {
-        width: w,
-        height: h,
-        data,
+    (
+        BinaryMask {
+            width: w,
+            height: h,
+            data,
+        },
+        BinaryMask {
+            width: w,
+            height: h,
+            data: is_hline,
+        },
+        BinaryMask {
+            width: w,
+            height: h,
+            data: is_vline,
+        },
+    )
+}
+
+/// Remove long straight horizontal and vertical woodblock ruling/border lines via run-length opening.
+///
+/// Only contiguous runs longer than `min_hline_len` (horizontal) or `min_vline_len` (vertical)
+/// are erased, preserving shorter glyph strokes.
+pub fn remove_grid_lines(
+    mask: &BinaryMask,
+    min_hline_len: usize,
+    min_vline_len: usize,
+) -> BinaryMask {
+    detect_and_remove_grid_lines(mask, min_hline_len, min_vline_len).0
+}
+
+#[inline]
+fn union_bbox(a: BBox, b: BBox) -> BBox {
+    BBox {
+        x0: a.x0.min(b.x0),
+        y0: a.y0.min(b.y0),
+        x1: a.x1.max(b.x1),
+        y1: a.y1.max(b.y1),
     }
+}
+
+/// Return true if merging vertically stacked boxes `a` (above) and `b` (below) would cross
+/// a detected horizontal ruling line, a vertical column divider line, or a full-column
+/// horizontal divider bar in the gap strip between them.
+fn crosses_divider_line(
+    a: BBox,
+    b: BBox,
+    hline_mask: &BinaryMask,
+    vline_mask: &BinaryMask,
+    raw_bin: &BinaryMask,
+) -> bool {
+    let w = raw_bin.width;
+    let h = raw_bin.height;
+    let ov_x0 = a.x0.max(b.x0);
+    let ov_x1 = a.x1.min(b.x1);
+    if ov_x1 <= ov_x0 {
+        return true;
+    }
+    let ov_w = ov_x1 - ov_x0;
+
+    // 1. Detected horizontal ruling line passing through the vertical strip between A and B
+    let strip_y0 = a.y1.saturating_sub(1).min(h);
+    let strip_y1 = (b.y0 + 1).min(h);
+    for y in strip_y0..strip_y1 {
+        let mut hcount = 0usize;
+        for x in ov_x0..ov_x1 {
+            if hline_mask.get(x, y) {
+                hcount += 1;
+            }
+        }
+        if hcount * 2 >= ov_w {
+            return true;
+        }
+    }
+
+    // 2. Detected vertical column divider line separating horizontal centers of A and B
+    let cx_a = (a.x0 + a.x1) / 2;
+    let cx_b = (b.x0 + b.x1) / 2;
+    let x_lo = cx_a.min(cx_b);
+    let x_hi = cx_a.max(cx_b).min(w.saturating_sub(1));
+    let span_y0 = a.y0.min(h);
+    let span_y1 = b.y1.min(h);
+    let span_h = span_y1.saturating_sub(span_y0).max(1);
+    if x_lo < x_hi {
+        for x in x_lo..=x_hi {
+            let mut vcount = 0usize;
+            for y in span_y0..span_y1 {
+                if vline_mask.get(x, y) {
+                    vcount += 1;
+                }
+            }
+            if vcount * 2 >= span_h {
+                return true;
+            }
+        }
+    }
+
+    // 3. Column-width horizontal divider bar in raw_bin strictly inside the white gap (even if < min_hline)
+    let u_x0 = a.x0.min(b.x0);
+    let u_x1 = a.x1.max(b.x1);
+    let u_w = u_x1.saturating_sub(u_x0);
+    for y in a.y1.min(h)..b.y0.min(h) {
+        let mut ov_ink = 0usize;
+        for x in ov_x0..ov_x1 {
+            if raw_bin.get(x, y) {
+                ov_ink += 1;
+            }
+        }
+        if ov_ink * 10 >= ov_w * 8 {
+            let mut run_l = ov_x0;
+            while run_l > 0 && raw_bin.get(run_l - 1, y) {
+                run_l -= 1;
+            }
+            let mut run_r = ov_x1;
+            while run_r < w && raw_bin.get(run_r, y) {
+                run_r += 1;
+            }
+            if run_l < u_x0 && run_r > u_x1 && (run_r - run_l) >= u_w + 6 {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RawFragment {
+    local_bbox: BBox,
+    tight_bbox: BBox,
+}
+
+fn can_merge_vertical(
+    a: &RawFragment,
+    b: &RawFragment,
+    cfg: &SegmentScanConfig,
+    hline_mask: &BinaryMask,
+    vline_mask: &BinaryMask,
+    raw_bin: &BinaryMask,
+) -> bool {
+    if b.tight_bbox.y0 < a.tight_bbox.y1 {
+        return false;
+    }
+    let vgap = b.tight_bbox.y0 - a.tight_bbox.y1;
+    if vgap > cfg.merge_vgap {
+        return false;
+    }
+    let ov_x0 = a.tight_bbox.x0.max(b.tight_bbox.x0);
+    let ov_x1 = a.tight_bbox.x1.min(b.tight_bbox.x1);
+    if ov_x1 <= ov_x0 {
+        return false;
+    }
+    let ov_w = ov_x1 - ov_x0;
+    let min_w = a.tight_bbox.width().min(b.tight_bbox.width()).max(1);
+    if (ov_w as f32) < 0.45 * (min_w as f32) {
+        return false;
+    }
+    let u_local = union_bbox(a.local_bbox, b.local_bbox);
+    if u_local.width() > cfg.max_width || u_local.height() > cfg.max_height {
+        return false;
+    }
+    !crosses_divider_line(a.tight_bbox, b.tight_bbox, hline_mask, vline_mask, raw_bin)
 }
 
 fn crop_gray_f32(img: &GrayImageF32, bbox: BBox) -> GrayImageF32 {
@@ -427,7 +600,7 @@ pub fn segment_page_components(
     let min_vline = cfg
         .min_vline_px
         .max((h as f32 * cfg.min_vline_frac) as usize);
-    let clean = remove_grid_lines(&raw_bin, min_hline, min_vline);
+    let (clean, hline_mask, vline_mask) = detect_and_remove_grid_lines(&raw_bin, min_hline, min_vline);
 
     // Dilate to bridge split radicals into unified glyph bounding boxes
     let dilated = if cfg.dilate_radius > 0 {
@@ -440,6 +613,55 @@ pub fn segment_page_components(
     let mut visited = vec![0u8; w * h];
     let mut queue = VecDeque::with_capacity(256);
     let mut components = Vec::new();
+    let mut seen_bboxes: HashSet<(usize, usize, usize, usize)> = HashSet::new();
+    let mut raw_fragments: Vec<RawFragment> = Vec::new();
+
+    let sub_min_w = cfg.min_width.min(6).max(4);
+    let sub_min_h = cfg.min_height.min(4).max(3);
+    let sub_min_ink = cfg.min_ink_pixels.min(8).max(4);
+
+    let try_emit_bbox = |local_bbox: BBox,
+                         seen: &mut HashSet<(usize, usize, usize, usize)>,
+                         out: &mut Vec<SegmentedComponent>| {
+        let bw = local_bbox.width();
+        let bh = local_bbox.height();
+        if bw < cfg.min_width
+            || bw > cfg.max_width
+            || bh < cfg.min_height
+            || bh > cfg.max_height
+        {
+            return;
+        }
+        let aspect = bw as f32 / bh as f32;
+        if aspect < cfg.min_aspect || aspect > cfg.max_aspect {
+            return;
+        }
+        let key = (local_bbox.x0, local_bbox.y0, local_bbox.x1, local_bbox.y1);
+        if !seen.insert(key) {
+            return;
+        }
+        let crop = remove_dust_specks(&clean.crop(local_bbox));
+        let ink_pixels = crop.count_ones();
+        if ink_pixels < cfg.min_ink_pixels {
+            return;
+        }
+        let fill = ink_pixels as f32 / (bw * bh) as f32;
+        if fill < cfg.min_fill_ratio || fill > cfg.max_fill_ratio {
+            return;
+        }
+        let full_bbox = BBox {
+            x0: local_bbox.x0 + offset_x,
+            y0: local_bbox.y0 + offset_y,
+            x1: local_bbox.x1 + offset_x,
+            y1: local_bbox.y1 + offset_y,
+        };
+        out.push(SegmentedComponent {
+            bbox: full_bbox,
+            ink_pixels,
+            fill_ratio: fill,
+            mask: crop,
+        });
+    };
 
     for sy in 0..h {
         for sx in 0..w {
@@ -494,42 +716,91 @@ pub fn segment_page_components(
             };
             let bw = local_bbox.width();
             let bh = local_bbox.height();
-            if bw < cfg.min_width
-                || bw > cfg.max_width
-                || bh < cfg.min_height
-                || bh > cfg.max_height
-            {
-                continue;
-            }
-            let aspect = bw as f32 / bh as f32;
-            if aspect < cfg.min_aspect || aspect > cfg.max_aspect {
+            if bw > cfg.max_width || bh > cfg.max_height {
                 continue;
             }
 
-            // Extract sharp, un-dilated ink crop inside local_bbox and strip tiny stray dust specks
-            let crop = remove_dust_specks(&clean.crop(local_bbox));
-            let ink_pixels = crop.count_ones();
-            if ink_pixels < cfg.min_ink_pixels {
-                continue;
-            }
-            let fill = ink_pixels as f32 / (bw * bh) as f32;
-            if fill < cfg.min_fill_ratio || fill > cfg.max_fill_ratio {
-                continue;
-            }
+            // Emit original tight component if it passes all filters
+            try_emit_bbox(local_bbox, &mut seen_bboxes, &mut components);
 
-            let full_bbox = BBox {
-                x0: local_bbox.x0 + offset_x,
-                y0: local_bbox.y0 + offset_y,
-                x1: local_bbox.x1 + offset_x,
-                y1: local_bbox.y1 + offset_y,
-            };
+            // Also record valid sub-radical fragments when vertical radical merging is enabled
+            if cfg.merge_vgap > 0 && bw >= sub_min_w && bh >= sub_min_h {
+                let raw_crop = clean.crop(local_bbox);
+                if raw_crop.count_ones() >= sub_min_ink {
+                    if let Some(rel_tb) = tight_bbox(&raw_crop) {
+                        let abs_tb = BBox {
+                            x0: local_bbox.x0 + rel_tb.x0,
+                            y0: local_bbox.y0 + rel_tb.y0,
+                            x1: local_bbox.x0 + rel_tb.x1,
+                            y1: local_bbox.y0 + rel_tb.y1,
+                        };
+                        raw_fragments.push(RawFragment {
+                            local_bbox,
+                            tight_bbox: abs_tb,
+                        });
+                    }
+                }
+            }
+        }
+    }
 
-            components.push(SegmentedComponent {
-                bbox: full_bbox,
-                ink_pixels,
-                fill_ratio: fill,
-                mask: crop,
-            });
+    // Column-safe vertical radical merging (--merge-vgap): emit 2-stack (A+B) and transitive
+    // 3-stack (A+B+C) union boxes as additional deduplicated candidates while keeping originals.
+    if cfg.merge_vgap > 0 && raw_fragments.len() >= 2 {
+        raw_fragments.sort_by_key(|f| {
+            (
+                f.tight_bbox.y0,
+                f.tight_bbox.x0,
+                f.tight_bbox.y1,
+                f.tight_bbox.x1,
+            )
+        });
+        let n = raw_fragments.len();
+        let mut next_below: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+        for i in 0..n {
+            let a = &raw_fragments[i];
+            let max_y0 = a.tight_bbox.y1.saturating_add(cfg.merge_vgap);
+            for (j, b) in raw_fragments.iter().enumerate().skip(i + 1) {
+                if b.tight_bbox.y0 > max_y0 {
+                    break;
+                }
+                if can_merge_vertical(a, b, cfg, &hline_mask, &vline_mask, &raw_bin) {
+                    next_below[i].push(j);
+                    let u_ab = union_bbox(a.local_bbox, b.local_bbox);
+                    try_emit_bbox(u_ab, &mut seen_bboxes, &mut components);
+                }
+            }
+        }
+
+        // Transitive 3-stack merges (A + B + C) when height & width remain within bounds
+        for i in 0..n {
+            let a = &raw_fragments[i];
+            for &j in &next_below[i] {
+                let b = &raw_fragments[j];
+                let u_ab_local = union_bbox(a.local_bbox, b.local_bbox);
+                let u_ab_tight = union_bbox(a.tight_bbox, b.tight_bbox);
+                for &k in &next_below[j] {
+                    let c = &raw_fragments[k];
+                    let u_abc_local = union_bbox(u_ab_local, c.local_bbox);
+                    if u_abc_local.width() > cfg.max_width || u_abc_local.height() > cfg.max_height
+                    {
+                        continue;
+                    }
+                    // Ensure C aligns horizontally with the combined (A+B) column span as well
+                    let ov_x0 = u_ab_tight.x0.max(c.tight_bbox.x0);
+                    let ov_x1 = u_ab_tight.x1.min(c.tight_bbox.x1);
+                    if ov_x1 <= ov_x0 {
+                        continue;
+                    }
+                    let ov_w = ov_x1 - ov_x0;
+                    let min_w = u_ab_tight.width().min(c.tight_bbox.width()).max(1);
+                    if (ov_w as f32) < 0.45 * (min_w as f32) {
+                        continue;
+                    }
+                    try_emit_bbox(u_abc_local, &mut seen_bboxes, &mut components);
+                }
+            }
         }
     }
 
@@ -615,13 +886,28 @@ pub fn scan_woodblock_segments(
     }
 
     // Prepare rotated + optionally mirrored query descriptors (+ Chamfer DTs) once per query
+    let primary_desc_cfg = if cfg.multi_aspect {
+        let mut c = cfg.descriptor.clone();
+        c.preserve_aspect = true;
+        c
+    } else {
+        cfg.descriptor.clone()
+    };
+    let stretch_desc_cfg = if cfg.multi_aspect {
+        let mut c = cfg.descriptor.clone();
+        c.preserve_aspect = false;
+        Some(c)
+    } else {
+        None
+    };
+
     let effective_angles: Vec<f32> = if cfg.angles.is_empty() {
         vec![0.0]
     } else {
         cfg.angles.clone()
     };
     let use_chamfer = cfg.descriptor.chamfer_weight > 0.0;
-    let mut queries: Vec<(PathBuf, String, QueryDescriptorSet)> =
+    let mut queries: Vec<(PathBuf, String, QueryDescriptorSet, Option<QueryDescriptorSet>)> =
         Vec::with_capacity(query_paths.len());
     let total_queries = query_paths.len();
     for qp in query_paths {
@@ -633,16 +919,19 @@ pub fn scan_woodblock_segments(
             .to_string();
         if let Some(ref mask_base) = cfg.save_mask {
             if let Some((norm_canvas, skel, _, _)) =
-                prepare_canvas_skeleton_and_thick(&qmask, &cfg.descriptor)
+                prepare_canvas_skeleton_and_thick(&qmask, &primary_desc_cfg)
             {
                 let target = resolve_query_sheet_path(mask_base, &qname, total_queries);
                 render_mask_skeleton_preview(&qname, &norm_canvas, &skel, &target)?;
             }
         }
         let qdesc =
-            build_query_descriptor_set(&qmask, &cfg.descriptor, cfg.mirror, &effective_angles)
+            build_query_descriptor_set(&qmask, &primary_desc_cfg, cfg.mirror, &effective_angles)
                 .ok_or_else(|| anyhow!("query glyph has too few pixels: {}", qp.display()))?;
-        queries.push((qp.clone(), qname, qdesc));
+        let qdesc_st = stretch_desc_cfg
+            .as_ref()
+            .and_then(|scfg| build_query_descriptor_set(&qmask, scfg, cfg.mirror, &effective_angles));
+        queries.push((qp.clone(), qname, qdesc, qdesc_st));
     }
 
     let comp_counter = AtomicUsize::new(0);
@@ -669,11 +958,12 @@ pub fn scan_woodblock_segments(
                 .and_then(|m| m.get(&page_name).cloned());
             let page_str = page_path.to_string_lossy().to_string();
             let mut chamfer_scratch = ChamferGrid::new();
+            let mut comp_scores: Vec<ScoreBreakdown> = Vec::with_capacity(queries.len());
 
             for comp in comps {
                 let desc = match compute_glyph_descriptor_with_chamfer(
                     &comp.mask,
-                    &cfg.descriptor,
+                    &primary_desc_cfg,
                     if use_chamfer {
                         Some(&mut chamfer_scratch)
                     } else {
@@ -683,7 +973,8 @@ pub fn scan_woodblock_segments(
                     Some(d) => d,
                     None => continue,
                 };
-                for (q_idx, (_, _, qdesc)) in queries.iter().enumerate() {
+                comp_scores.clear();
+                for (_, _, qdesc, _) in &queries {
                     let bd = score_candidate_set(
                         qdesc,
                         &desc,
@@ -693,8 +984,42 @@ pub fn scan_woodblock_segments(
                             None
                         },
                         cfg.mode,
-                        &cfg.descriptor,
+                        &primary_desc_cfg,
                     );
+                    comp_scores.push(bd);
+                }
+
+                if let Some(ref scfg) = stretch_desc_cfg {
+                    if let Some(desc_st) = compute_glyph_descriptor_with_chamfer(
+                        &comp.mask,
+                        scfg,
+                        if use_chamfer {
+                            Some(&mut chamfer_scratch)
+                        } else {
+                            None
+                        },
+                    ) {
+                        for (q_idx, (_, _, _, qdesc_st_opt)) in queries.iter().enumerate() {
+                            if let Some(ref qdesc_st) = qdesc_st_opt {
+                                let bd_st = score_candidate_set(
+                                    qdesc_st,
+                                    &desc_st,
+                                    if use_chamfer {
+                                        Some(&chamfer_scratch)
+                                    } else {
+                                        None
+                                    },
+                                    cfg.mode,
+                                    scfg,
+                                );
+                                comp_scores[q_idx] =
+                                    merge_multi_aspect_score(comp_scores[q_idx], bd_st);
+                            }
+                        }
+                    }
+                }
+
+                for (q_idx, &bd) in comp_scores.iter().enumerate() {
                     local_map.entry(q_idx).or_default().push(SegmentHit {
                         page: page_name.clone(),
                         headword: page_headword.clone(),
@@ -728,7 +1053,7 @@ pub fn scan_woodblock_segments(
     }
 
     let mut results = Vec::with_capacity(queries.len());
-    for ((qp, qname, _), mut hits) in queries.into_iter().zip(merged.into_iter()) {
+    for ((qp, qname, _, _), mut hits) in queries.into_iter().zip(merged.into_iter()) {
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         let final_hits = if cfg.max_per_page > 0 {
             let mut kept = Vec::with_capacity(cfg.top_k.min(hits.len()));
@@ -771,7 +1096,9 @@ pub fn scan_woodblock_segments(
         mode: cfg.mode.as_str().to_string(),
         polarity: cfg.polarity.as_str().to_string(),
         mirror: cfg.mirror,
-        preserve_aspect: cfg.descriptor.preserve_aspect,
+        preserve_aspect: primary_desc_cfg.preserve_aspect,
+        multi_aspect: cfg.multi_aspect,
+        merge_vgap: cfg.merge_vgap,
         angles: effective_angles,
         chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,
@@ -1113,5 +1440,295 @@ mod tests {
         let top = &report.results[0].hits[0];
         assert_eq!(top.page, "plate001");
         assert_eq!(top.headword.as_deref(), Some("為"));
+    }
+
+    fn draw_stacked_radical_glyph(img: &mut GrayImage, ox: u32, oy: u32, gap_px: u32, fg: u8) {
+        // Upper crown (36x18): roof bar + side eaves + center crest
+        for y in 0..4 {
+            for x in 0..36 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 4..18 {
+            for x in 0..4 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+                img.put_pixel(ox + 32 + x, oy + y, Luma([fg]));
+            }
+            for x in 16..20 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        // Lower box with inner bar (36x22) separated by `gap_px` horizontal white gap
+        let by = oy + 18 + gap_px;
+        for y in 0..4 {
+            for x in 2..34 {
+                img.put_pixel(ox + x, by + y, Luma([fg]));
+            }
+        }
+        for y in 18..22 {
+            for x in 2..34 {
+                img.put_pixel(ox + x, by + y, Luma([fg]));
+            }
+        }
+        for y in 4..18 {
+            for x in 2..6 {
+                img.put_pixel(ox + x, by + y, Luma([fg]));
+                img.put_pixel(ox + 28 + x, by + y, Luma([fg]));
+            }
+        }
+        for y in 9..13 {
+            for x in 6..30 {
+                img.put_pixel(ox + x, by + y, Luma([fg]));
+            }
+        }
+    }
+
+    fn draw_3stack_glyph(img: &mut GrayImage, ox: u32, oy: u32, gap_px: u32, fg: u8) {
+        // Top bar (32x12)
+        for y in 0..4 {
+            for x in 0..32 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        for y in 4..12 {
+            for x in 14..18 {
+                img.put_pixel(ox + x, oy + y, Luma([fg]));
+            }
+        }
+        // Middle frame (32x14)
+        let my = oy + 12 + gap_px;
+        for y in 0..4 {
+            for x in 2..30 {
+                img.put_pixel(ox + x, my + y, Luma([fg]));
+                img.put_pixel(ox + x, my + 10 + y, Luma([fg]));
+            }
+        }
+        for y in 4..10 {
+            for x in 2..6 {
+                img.put_pixel(ox + x, my + y, Luma([fg]));
+                img.put_pixel(ox + 24 + x, my + y, Luma([fg]));
+            }
+        }
+        // Bottom trident (32x14)
+        let by = my + 14 + gap_px;
+        for y in 0..10 {
+            for x in 2..6 {
+                img.put_pixel(ox + x, by + y, Luma([fg]));
+            }
+            for x in 14..18 {
+                img.put_pixel(ox + x, by + y, Luma([fg]));
+            }
+            for x in 26..30 {
+                img.put_pixel(ox + x, by + y, Luma([fg]));
+            }
+        }
+        for y in 10..14 {
+            for x in 2..30 {
+                img.put_pixel(ox + x, by + y, Luma([fg]));
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_vgap_merges_stacked_radicals_without_crossing_dividers() {
+        let dir = tempdir().unwrap();
+        let pages_dir = dir.path().join("pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+
+        // Synthetic 3-column woodblock page (360x300) with solid vertical column dividers
+        // at x=120 and x=240, plus a horizontal register divider at y=155 across all columns.
+        let mut page = GrayImage::from_pixel(360, 300, Luma([236]));
+        for y in 16..284 {
+            for t in 0..2 {
+                page.put_pixel(16 + t, y, Luma([20]));
+                page.put_pixel(120 + t, y, Luma([20]));
+                page.put_pixel(240 + t, y, Luma([20]));
+                page.put_pixel(342 + t, y, Luma([20]));
+            }
+        }
+        for x in 16..344 {
+            for t in 0..2 {
+                page.put_pixel(x, 16 + t, Luma([20]));
+                page.put_pixel(x, 155 + t, Luma([20]));
+                page.put_pixel(x, 282 + t, Luma([20]));
+            }
+        }
+
+        // Column 1 (upper cell): 2-stack glyph split by an 8px white gap (total height 48px at x=50, y=46)
+        draw_stacked_radical_glyph(&mut page, 50, 46, 8, 20);
+
+        // Column 2 (upper cell): 3-stack glyph split by two 7px white gaps (total height 54px at x=164, y=44)
+        draw_3stack_glyph(&mut page, 164, 44, 7, 20);
+
+        // Column 3: Two separate small boxes separated by the horizontal ruling line at y=155
+        // (top box ends at y=151, bottom box starts at y=159 -> 8px gap WITH divider line at y=155!)
+        for y in 131..151 {
+            for x in 272..308 {
+                if !(135..147).contains(&y) || !(276..304).contains(&x) {
+                    page.put_pixel(x, y, Luma([20]));
+                }
+            }
+        }
+        for y in 159..179 {
+            for x in 272..308 {
+                if !(163..175).contains(&y) || !(276..304).contains(&x) {
+                    page.put_pixel(x, y, Luma([20]));
+                }
+            }
+        }
+
+        let page_path = pages_dir.join("p-001.png");
+        page.save(&page_path).unwrap();
+
+        // Query: complete 2-stack glyph + complete 3-stack glyph
+        let mut q2 = GrayImage::from_pixel(64, 80, Luma([240]));
+        draw_stacked_radical_glyph(&mut q2, 14, 16, 8, 20);
+        let q2_path = dir.path().join("q2_stack.png");
+        q2.save(&q2_path).unwrap();
+
+        let mut q3 = GrayImage::from_pixel(64, 80, Luma([240]));
+        draw_3stack_glyph(&mut q3, 16, 13, 7, 20);
+        let q3_path = dir.path().join("q3_stack.png");
+        q3.save(&q3_path).unwrap();
+
+        // 1. Without --merge-vgap (default 0, dilate_radius=2): 2-stack & 3-stack glyphs stay shattered
+        let cfg_nomerge = SegmentScanConfig {
+            dilate_radius: 2,
+            merge_vgap: 0,
+            max_height: 90,
+            ..Default::default()
+        };
+        let comps_no = segment_page_components(&page_path, &cfg_nomerge).unwrap();
+        assert!(
+            !comps_no
+                .iter()
+                .any(|c| c.bbox.x0 >= 30 && c.bbox.x1 <= 115 && c.bbox.height() >= 44),
+            "without merge_vgap, 8px-gapped stacked glyph should stay split"
+        );
+
+        // 2. With --merge-vgap 10: merges 2-stack AND 3-stack glyphs while respecting dividers!
+        let cfg_merge = SegmentScanConfig {
+            dilate_radius: 2,
+            merge_vgap: 10,
+            max_height: 90,
+            ..Default::default()
+        };
+        let comps_yes = segment_page_components(&page_path, &cfg_merge).unwrap();
+        // Original halves are preserved AND merged 2-stack (h ~ 48-52) is emitted
+        assert!(
+            comps_yes
+                .iter()
+                .any(|c| c.bbox.x0 >= 40 && c.bbox.x1 <= 96 && c.bbox.height() >= 46 && c.bbox.height() <= 58),
+            "expected merged 2-stack candidate in Column 1"
+        );
+        // 3-stack transitive merge (h ~ 54-58) is emitted in Column 2
+        assert!(
+            comps_yes
+                .iter()
+                .any(|c| c.bbox.x0 >= 154 && c.bbox.x1 <= 206 && c.bbox.height() >= 52 && c.bbox.height() <= 64),
+            "expected merged 3-stack candidate in Column 2"
+        );
+        // Column 3 boxes across horizontal divider y=155 MUST NOT be merged!
+        assert!(
+            !comps_yes
+                .iter()
+                .any(|c| c.bbox.x0 >= 250 && c.bbox.y0 < 150 && c.bbox.y1 > 160),
+            "merge_vgap must NOT merge components across a horizontal divider line!"
+        );
+        // No component should span across a vertical column divider line (x=120 or x=240)
+        assert!(
+            !comps_yes
+                .iter()
+                .any(|c| (c.bbox.x0 < 116 && c.bbox.x1 > 125) || (c.bbox.x0 < 236 && c.bbox.x1 > 245)),
+            "merge_vgap must NOT merge across vertical column divider lines!"
+        );
+
+        // End-to-end scan_woodblock_segments must retrieve both the 2-stack and 3-stack glyphs at #1!
+        let report =
+            scan_woodblock_segments(&pages_dir, &[q2_path, q3_path], &cfg_merge).unwrap();
+        assert_eq!(report.merge_vgap, 10);
+        let top2 = &report.results[0].hits[0];
+        let top3 = &report.results[1].hits[0];
+        assert!(
+            top2.score > 0.85 && top2.h >= 46 && (top2.x as isize - 50).abs() <= 6,
+            "unexpected top 2-stack hit: {top2:?}"
+        );
+        assert!(
+            top3.score > 0.85 && top3.h >= 52 && (top3.x as isize - 164).abs() <= 6,
+            "unexpected top 3-stack hit: {top3:?}"
+        );
+    }
+
+    #[test]
+    fn test_segment_scan_multi_aspect_recovers_narrow_glyph_from_wide_query() {
+        let dir = tempdir().unwrap();
+        let pages_dir = dir.path().join("pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+
+        // Draw a tall narrow arch glyph (22x52, aspect ~0.42) on a woodblock page
+        let mut page = GrayImage::from_pixel(220, 220, Luma([236]));
+        let draw_sized_arch = |img: &mut GrayImage, ox: u32, oy: u32, gw: u32, gh: u32| {
+            let st = (gw / 8).clamp(3, 5);
+            for y in 0..st {
+                for x in 0..gw {
+                    img.put_pixel(ox + x, oy + y, Luma([20]));
+                }
+            }
+            let mx = gw / 2 - st / 2;
+            for y in st..gh {
+                for dx in 0..st {
+                    img.put_pixel(ox + dx, oy + y, Luma([20]));
+                    img.put_pixel(ox + gw - st + dx, oy + y, Luma([20]));
+                    img.put_pixel(ox + mx + dx, oy + y, Luma([20]));
+                }
+            }
+            let my = gh / 2 - st / 2;
+            for y in my..my + st {
+                for x in 0..gw {
+                    img.put_pixel(ox + x, oy + y, Luma([20]));
+                }
+            }
+        };
+        draw_sized_arch(&mut page, 45, 70, 22, 52);
+        draw_x_glyph(&mut page, 145, 80, 20);
+        page.save(pages_dir.join("p-001.png")).unwrap();
+
+        // Wider hand-painted query (48x52, aspect ~0.92)
+        let mut query = GrayImage::from_pixel(72, 72, Luma([240]));
+        draw_sized_arch(&mut query, 12, 10, 48, 52);
+        let qpath = dir.path().join("wide_q.png");
+        query.save(&qpath).unwrap();
+
+        let cfg_lt = SegmentScanConfig {
+            mode: MatchMode::Full,
+            multi_aspect: false,
+            ..Default::default()
+        };
+        let cfg_ma = SegmentScanConfig {
+            mode: MatchMode::Full,
+            multi_aspect: true,
+            ..Default::default()
+        };
+        let rep_lt = scan_woodblock_segments(&pages_dir, &[qpath.clone()], &cfg_lt).unwrap();
+        let rep_ma = scan_woodblock_segments(&pages_dir, &[qpath], &cfg_ma).unwrap();
+
+        assert!(rep_ma.multi_aspect);
+        let arch_lt = rep_lt.results[0]
+            .hits
+            .iter()
+            .find(|h| h.x < 100)
+            .unwrap()
+            .score;
+        let arch_ma = rep_ma.results[0]
+            .hits
+            .iter()
+            .find(|h| h.x < 100)
+            .unwrap()
+            .score;
+        assert!(rep_ma.results[0].hits[0].x < 100);
+        assert!(
+            arch_ma > arch_lt + 0.15,
+            "segment-scan multi_aspect should rescue narrow glyph: multi={arch_ma:.4} vs letterbox={arch_lt:.4}"
+        );
     }
 }

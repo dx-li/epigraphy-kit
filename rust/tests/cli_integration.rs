@@ -1592,3 +1592,365 @@ fn test_cli_v010_components_inspect_cut_and_voronoi_isolate() {
         )
     );
 }
+
+#[test]
+fn test_cli_v011_multi_aspect_part_aspect_and_merge_vgap() {
+    let dir = tempdir().unwrap();
+
+    // Helper: draw 3-register glyph with independent top/mid/bot widths
+    let make_warped_png = |top: &str, top_w: u32, mid: &str, mid_w: u32, bot: &str, bot_w: u32| -> Vec<u8> {
+        let w = 88u32;
+        let h = 112u32;
+        let mut img = RgbImage::from_pixel(w, h, Rgb([242, 238, 228]));
+        let ink = Rgb([20, 20, 20]);
+        let draw_m = |im: &mut RgbImage, kind: &str, y0: u32, y1: u32, bw: u32| {
+            let bh = (y1 - y0).max(8);
+            let x0 = (w - bw) / 2;
+            let x1 = x0 + bw;
+            let st = 3u32;
+            match kind {
+                "crown" => {
+                    for y in y0..y0 + st {
+                        for x in x0..x1 {
+                            im.put_pixel(x, y, ink);
+                        }
+                    }
+                    for y in y0 + st..y1 {
+                        for dx in 0..st {
+                            im.put_pixel(x0 + dx, y, ink);
+                            im.put_pixel(x1 - st + dx, y, ink);
+                        }
+                    }
+                    let cx = (x0 + x1) / 2;
+                    for y in y0..y0 + bh / 2 {
+                        for dx in 0..st {
+                            im.put_pixel(cx - 1 + dx, y, ink);
+                        }
+                    }
+                }
+                "cross" => {
+                    let ym = y0 + bh / 2;
+                    let cx = (x0 + x1) / 2;
+                    for y in ym - 1..ym + 2 {
+                        for x in x0..x1 {
+                            im.put_pixel(x, y, ink);
+                        }
+                    }
+                    for y in y0..y1 {
+                        for dx in 0..st {
+                            im.put_pixel(cx - 1 + dx, y, ink);
+                        }
+                    }
+                }
+                "trident" => {
+                    let cx = (x0 + x1) / 2;
+                    for y in y0..y1 - st {
+                        for dx in 0..st {
+                            im.put_pixel(x0 + dx, y, ink);
+                            im.put_pixel(cx - 1 + dx, y, ink);
+                            im.put_pixel(x1 - st + dx, y, ink);
+                        }
+                    }
+                    for y in y1 - st..y1 {
+                        for x in x0..x1 {
+                            im.put_pixel(x, y, ink);
+                        }
+                    }
+                }
+                _ => {
+                    for i in 0..bh {
+                        let span = bw.saturating_sub(st);
+                        let fx = x0 + (i * span) / bh.max(1);
+                        let bx = x0 + span.saturating_sub((i * span) / bh.max(1));
+                        for d in 0..st {
+                            if fx + d < x1 {
+                                im.put_pixel(fx + d, y0 + i, ink);
+                            }
+                            if bx + d < x1 {
+                                im.put_pixel(bx + d, y0 + i, ink);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        draw_m(&mut img, top, 12, 36, top_w);
+        draw_m(&mut img, mid, 44, 68, mid_w);
+        draw_m(&mut img, bot, 76, 100, bot_w);
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut buf), ImageOutputFormat::Png)
+            .unwrap();
+        buf
+    };
+
+    // 1. match-parts --part-aspect multi vs letterbox on top/bottom warped counterpart
+    let q_warp = dir.path().join("q_warp.png");
+    std::fs::write(&q_warp, make_warped_png("crown", 20, "cross", 34, "trident", 62)).unwrap();
+
+    let z_warp = dir.path().join("TE00001_warp.zip");
+    {
+        let f = File::create(&z_warp).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        zw.start_file("TE00001/characters/U+5BCC/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_warped_png("crown", 58, "cross", 34, "trident", 22))
+            .unwrap();
+        zw.start_file("TE00001/characters/U+5FB7/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_warped_png("x", 20, "x", 34, "x", 62))
+            .unwrap();
+        zw.finish().unwrap();
+    }
+
+    let p_multi_json = dir.path().join("parts_multi.json");
+    let p_lt_json = dir.path().join("parts_lt.json");
+    let out_pm = Command::new(epigraphy_bin())
+        .args([
+            "match-parts",
+            "--query",
+            q_warp.to_str().unwrap(),
+            "--zips",
+            z_warp.to_str().unwrap(),
+            "--part-aspect",
+            "multi",
+            "--angles",
+            "0",
+            "--slide-tol",
+            "0.0",
+            "--zscore-books",
+            "--expected",
+            "富",
+            "--json-out",
+            p_multi_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_pm.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_pm.stderr)
+    );
+    let out_pl = Command::new(epigraphy_bin())
+        .args([
+            "match-parts",
+            "--query",
+            q_warp.to_str().unwrap(),
+            "--zips",
+            z_warp.to_str().unwrap(),
+            "--part-aspect",
+            "letterbox",
+            "--angles",
+            "0",
+            "--slide-tol",
+            "0.0",
+            "--expected",
+            "富",
+            "--json-out",
+            p_lt_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_pl.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_pl.stderr)
+    );
+
+    let pm_data: Value =
+        serde_json::from_str(&std::fs::read_to_string(&p_multi_json).unwrap()).unwrap();
+    let pl_data: Value =
+        serde_json::from_str(&std::fs::read_to_string(&p_lt_json).unwrap()).unwrap();
+    assert_eq!(pm_data["part_aspect"], "multi");
+    assert_eq!(pl_data["part_aspect"], "letterbox");
+    assert_eq!(pm_data["zscore_books"], true);
+    assert_eq!(pm_data["matches"][0]["char"], "富");
+    assert_eq!(pm_data["expected_rank"]["rank"], 1);
+    let pm_score = pm_data["matches"][0]["score"].as_f64().unwrap();
+    let pl_score = pl_data["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["char"] == "富")
+        .unwrap()["score"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        pm_score > pl_score + 0.12,
+        "CLI match-parts --part-aspect multi ({pm_score:.4}) should strongly beat letterbox ({pl_score:.4})"
+    );
+
+    // 2. match-codh --multi-aspect on narrow woodblock vs wide query
+    let make_sized_arch = |gw: u32, gh: u32| -> Vec<u8> {
+        let pad = 10u32;
+        let mut img = RgbImage::from_pixel(gw + 2 * pad, gh + 2 * pad, Rgb([242, 238, 228]));
+        let ink = Rgb([20, 20, 20]);
+        let st = (gw / 10).clamp(3, 5);
+        for y in 0..st {
+            for x in 0..gw {
+                img.put_pixel(pad + x, pad + y, ink);
+            }
+        }
+        let mx = gw / 2 - st / 2;
+        for y in st..gh {
+            for dx in 0..st {
+                img.put_pixel(pad + dx, pad + y, ink);
+                img.put_pixel(pad + gw - st + dx, pad + y, ink);
+                img.put_pixel(pad + mx + dx, pad + y, ink);
+            }
+        }
+        let my = gh / 2 - st / 2;
+        for y in my..my + st {
+            for x in 0..gw {
+                img.put_pixel(pad + x, pad + y, ink);
+            }
+        }
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut buf), ImageOutputFormat::Png)
+            .unwrap();
+        buf
+    };
+    let q_wide = dir.path().join("q_wide.png");
+    std::fs::write(&q_wide, make_sized_arch(54, 60)).unwrap();
+    let z_codh = dir.path().join("TE00002_ma.zip");
+    {
+        let f = File::create(&z_codh).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        zw.start_file("TE00002/characters/U+5BCC/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_sized_arch(28, 60)).unwrap();
+        zw.start_file("TE00002/characters/U+5FB7/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph_png(false, false)).unwrap();
+        zw.finish().unwrap();
+    }
+    let codh_ma_json = dir.path().join("codh_ma.json");
+    let out_cm = Command::new(epigraphy_bin())
+        .args([
+            "match-codh",
+            "--query",
+            q_wide.to_str().unwrap(),
+            "--zips",
+            z_codh.to_str().unwrap(),
+            "--mode",
+            "full",
+            "--multi-aspect",
+            "--expected",
+            "富",
+            "--json-out",
+            codh_ma_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_cm.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_cm.stderr)
+    );
+    let cm_data: Value =
+        serde_json::from_str(&std::fs::read_to_string(&codh_ma_json).unwrap()).unwrap();
+    assert_eq!(cm_data["multi_aspect"], true);
+    assert_eq!(cm_data["matches"][0]["char"], "富");
+    assert_eq!(cm_data["expected_rank"]["rank"], 1);
+    assert!(cm_data["matches"][0]["score"].as_f64().unwrap() > 0.78);
+
+    // 3. segment-scan --merge-vgap 10 --multi-aspect on synthetic multi-column page
+    let pages_dir = dir.path().join("vgap_pages");
+    std::fs::create_dir_all(&pages_dir).unwrap();
+    let mut page = GrayImage::from_pixel(280, 240, Luma([236]));
+    // Column borders & divider at x=140
+    for y in 16..224 {
+        for t in 0..2 {
+            page.put_pixel(16 + t, y, Luma([20]));
+            page.put_pixel(140 + t, y, Luma([20]));
+            page.put_pixel(262 + t, y, Luma([20]));
+        }
+    }
+    for x in 16..264 {
+        for t in 0..2 {
+            page.put_pixel(x, 16 + t, Luma([20]));
+            page.put_pixel(x, 222 + t, Luma([20]));
+        }
+    }
+    // Stacked narrow glyph in Column 1 with an 8px horizontal white gap (24x48 total)
+    let stamp_stacked = |im: &mut GrayImage, ox: u32, oy: u32, gw: u32, gap: u32| {
+        for y in 0..4 {
+            for x in 0..gw {
+                im.put_pixel(ox + x, oy + y, Luma([20]));
+            }
+        }
+        for y in 4..18 {
+            for x in 0..3 {
+                im.put_pixel(ox + x, oy + y, Luma([20]));
+                im.put_pixel(ox + gw - 3 + x, oy + y, Luma([20]));
+            }
+            for x in gw / 2 - 1..gw / 2 + 2 {
+                im.put_pixel(ox + x, oy + y, Luma([20]));
+            }
+        }
+        let by = oy + 18 + gap;
+        for y in 0..4 {
+            for x in 0..gw {
+                im.put_pixel(ox + x, by + y, Luma([20]));
+                im.put_pixel(ox + x, by + 18 + y, Luma([20]));
+            }
+        }
+        for y in 4..18 {
+            for x in 0..3 {
+                im.put_pixel(ox + x, by + y, Luma([20]));
+                im.put_pixel(ox + gw - 3 + x, by + y, Luma([20]));
+            }
+        }
+    };
+    stamp_stacked(&mut page, 62, 70, 24, 8);
+    // Distractor X in Column 2
+    for i in 0..34u32 {
+        for d in 0..4u32 {
+            page.put_pixel(185 + (i + d).min(36), 80 + i, Luma([20]));
+            page.put_pixel(221 - (i + d).min(36), 80 + i, Luma([20]));
+        }
+    }
+    page.save(pages_dir.join("p-001.png")).unwrap();
+
+    // Wider stacked query (42x48)
+    let mut q_stk = GrayImage::from_pixel(64, 72, Luma([240]));
+    stamp_stacked(&mut q_stk, 11, 12, 42, 8);
+    let q_stk_path = dir.path().join("q_stacked.png");
+    q_stk.save(&q_stk_path).unwrap();
+
+    let seg_json = dir.path().join("seg_v011.json");
+    let out_seg = Command::new(epigraphy_bin())
+        .args([
+            "segment-scan",
+            "--pages-dir",
+            pages_dir.to_str().unwrap(),
+            "--query",
+            q_stk_path.to_str().unwrap(),
+            "--mode",
+            "full",
+            "--dilate-radius",
+            "2",
+            "--merge-vgap",
+            "10",
+            "--multi-aspect",
+            "--json-out",
+            seg_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_seg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_seg.stderr)
+    );
+    let sdata: Value = serde_json::from_str(&std::fs::read_to_string(&seg_json).unwrap()).unwrap();
+    assert_eq!(sdata["merge_vgap"], 10);
+    assert_eq!(sdata["multi_aspect"], true);
+    let top_hit = &sdata["results"][0]["hits"][0];
+    assert!(top_hit["x"].as_u64().unwrap() < 120);
+    assert!(top_hit["h"].as_u64().unwrap() >= 46);
+    assert!(top_hit["score"].as_f64().unwrap() > 0.78);
+}

@@ -1222,5 +1222,198 @@ def test_v090_match_parts_codh_rust_bridge(tmp_path: Path) -> None:
     assert rep_min["matches"][0]["min_score"] > rep_min["matches"][1]["min_score"] + 0.25
 
 
+@pytest.mark.skipif(not rust_bridge.has_rust_engine(), reason="epigraphy-rs release binary not built")
+def test_v011_multi_aspect_part_warp_and_merge_vgap_rust_bridge(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    # --- Gap 1a: Non-uniform top-vs-bottom proportion warp in match-parts (--part-aspect multi) ---
+    def _make_warped_3reg_png(
+        top: str, top_w: int, mid: str, mid_w: int, bot: str, bot_w: int
+    ) -> bytes:
+        w, h = 88, 112
+        arr = np.full((h, w), 242, dtype=np.uint8)
+
+        def _draw(kind: str, y0: int, y1: int, bw: int) -> None:
+            bh = max(y1 - y0, 8)
+            x0 = (w - bw) // 2
+            x1 = x0 + bw
+            st = 3
+            if kind == "crown":
+                arr[y0 : y0 + st, x0:x1] = 20
+                arr[y0 + st : y1, x0 : x0 + st] = 20
+                arr[y0 + st : y1, x1 - st : x1] = 20
+                cx = (x0 + x1) // 2
+                arr[y0 : y0 + bh // 2, cx - 1 : cx + 2] = 20
+            elif kind == "cross":
+                ym = y0 + bh // 2
+                cx = (x0 + x1) // 2
+                arr[ym - 1 : ym + 2, x0:x1] = 20
+                arr[y0:y1, cx - 1 : cx + 2] = 20
+            elif kind == "trident":
+                cx = (x0 + x1) // 2
+                arr[y0 : y1 - st, x0 : x0 + st] = 20
+                arr[y0 : y1 - st, cx - 1 : cx + 2] = 20
+                arr[y0 : y1 - st, x1 - st : x1] = 20
+                arr[y1 - st : y1, x0:x1] = 20
+            else:
+                for i in range(bh):
+                    span = max(bw - st, 1)
+                    fx = x0 + (i * span) // bh
+                    bx = x0 + span - (i * span) // bh
+                    arr[y0 + i, fx : min(fx + st, x1)] = 20
+                    arr[y0 + i, bx : min(bx + st, x1)] = 20
+
+        _draw(top, 12, 36, top_w)
+        _draw(mid, 44, 68, mid_w)
+        _draw(bot, 76, 100, bot_w)
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="L").save(buf, format="PNG")
+        return buf.getvalue()
+
+    q_warp = tmp_path / "q_warp_v011.png"
+    q_warp.write_bytes(_make_warped_3reg_png("crown", 20, "cross", 34, "trident", 62))
+
+    zip_warp = tmp_path / "TE00001_v011_warp.zip"
+    with zipfile.ZipFile(zip_warp, "w") as zf:
+        zf.writestr(
+            "TE00001/characters/U+5BCC/001.png",
+            _make_warped_3reg_png("crown", 58, "cross", 34, "trident", 22),
+        )
+        zf.writestr(
+            "TE00001/characters/U+5FB7/002.png",
+            _make_warped_3reg_png("x", 20, "x", 34, "x", 62),
+        )
+
+    rep_parts_lt = rust_bridge.match_parts_codh(
+        q_warp,
+        [zip_warp],
+        part_aspect="letterbox",
+        slide_tol=0.0,
+        angles="0",
+        expected="富",
+    )
+    rep_parts_ma = rust_bridge.match_parts_codh(
+        q_warp,
+        [zip_warp],
+        part_aspect="multi",
+        slide_tol=0.0,
+        angles="0",
+        zscore_books=True,
+        dedup_identical=True,
+        expected="富",
+    )
+    assert rep_parts_lt["part_aspect"] == "letterbox"
+    assert rep_parts_ma["part_aspect"] == "multi"
+    assert rep_parts_ma["zscore_books"] is True
+    assert rep_parts_ma["matches"][0]["char"] == "富"
+    assert rep_parts_ma["expected_rank"]["rank"] == 1
+    lt_hit = next(h for h in rep_parts_lt["matches"] if h["char"] == "富")
+    ma_hit = rep_parts_ma["matches"][0]
+    assert ma_hit["part_scores"][0] > lt_hit["part_scores"][0] + 0.15
+    assert ma_hit["part_scores"][2] > lt_hit["part_scores"][2] + 0.15
+    assert ma_hit["score"] > lt_hit["score"] + 0.12
+
+    # --- Gap 1b: match-codh --multi-aspect rescues narrow woodblock from wide query ---
+    def _make_sized_arch_png(gw: int, gh: int) -> bytes:
+        pad = 10
+        arr = np.full((gh + 2 * pad, gw + 2 * pad), 242, dtype=np.uint8)
+        st = max(3, min(5, gw // 10))
+        arr[pad : pad + st, pad : pad + gw] = 20
+        mx = pad + gw // 2 - st // 2
+        arr[pad + st : pad + gh, pad : pad + st] = 20
+        arr[pad + st : pad + gh, pad + gw - st : pad + gw] = 20
+        arr[pad + st : pad + gh, mx : mx + st] = 20
+        my = pad + gh // 2 - st // 2
+        arr[my : my + st, pad : pad + gw] = 20
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="L").save(buf, format="PNG")
+        return buf.getvalue()
+
+    q_wide = tmp_path / "q_wide_v011.png"
+    q_wide.write_bytes(_make_sized_arch_png(54, 60))
+
+    zip_ma = tmp_path / "TE00002_v011_ma.zip"
+    with zipfile.ZipFile(zip_ma, "w") as zf:
+        zf.writestr("TE00002/characters/U+5BCC/001.png", _make_sized_arch_png(28, 60))
+        # Wide distractor X
+        x_arr = np.full((64, 64), 242, dtype=np.uint8)
+        for i in range(10, 54):
+            x_arr[i, i : min(i + 5, 64)] = 20
+            x_arr[i, max(58 - i, 0) : max(63 - i, 0)] = 20
+        xbuf = io.BytesIO()
+        Image.fromarray(x_arr, mode="L").save(xbuf, format="PNG")
+        zf.writestr("TE00002/characters/U+5FB7/002.png", xbuf.getvalue())
+
+    codh_lt = rust_bridge.match_codh(q_wide, [zip_ma], mode="full", multi_aspect=False)
+    codh_ma = rust_bridge.match_codh(
+        q_wide, [zip_ma], mode="full", multi_aspect=True, expected="富"
+    )
+    assert codh_ma["multi_aspect"] is True
+    assert codh_ma["matches"][0]["char"] == "富"
+    assert codh_ma["expected_rank"]["rank"] == 1
+    lt_s = next(m["score"] for m in codh_lt["matches"] if m["char"] == "富")
+    ma_s = codh_ma["matches"][0]["score"]
+    assert ma_s > lt_s + 0.15
+
+    # --- Gap 2: segment-scan --merge-vgap 10 --multi-aspect on multi-column page ---
+    pages_dir = tmp_path / "v011_vgap_pages"
+    pages_dir.mkdir()
+    page = np.full((260, 300), 236, dtype=np.uint8)
+    # Column dividers at x=16, x=150, x=282 and horizontal borders at y=16, y=145, y=242
+    page[16:244, 16:18] = 20
+    page[16:244, 150:152] = 20
+    page[16:244, 282:284] = 20
+    page[16:18, 16:284] = 20
+    page[145:147, 16:284] = 20
+    page[242:244, 16:284] = 20
+
+    def _stamp_stacked(arr: np.ndarray, ox: int, oy: int, gw: int, gap: int) -> None:
+        # Upper crown (gw x 18)
+        arr[oy : oy + 4, ox : ox + gw] = 20
+        arr[oy + 4 : oy + 18, ox : ox + 3] = 20
+        arr[oy + 4 : oy + 18, ox + gw - 3 : ox + gw] = 20
+        arr[oy + 4 : oy + 18, ox + gw // 2 - 1 : ox + gw // 2 + 2] = 20
+        # Lower box (gw x 22) separated by `gap` px white space
+        by = oy + 18 + gap
+        arr[by : by + 4, ox : ox + gw] = 20
+        arr[by + 18 : by + 22, ox : ox + gw] = 20
+        arr[by + 4 : by + 18, ox : ox + 3] = 20
+        arr[by + 4 : by + 18, ox + gw - 3 : ox + gw] = 20
+
+    # Column 1 (upper cell): narrow 24x48 stacked glyph with 8px horizontal white gap
+    _stamp_stacked(page, 68, 52, 24, 8)
+    # Column 2: two boxes separated by horizontal divider at y=145 (must NOT merge!)
+    page[121:141, 196:232] = 20
+    page[125:137, 200:228] = 236
+    page[151:171, 196:232] = 20
+    page[155:167, 200:228] = 236
+    Image.fromarray(page, mode="L").save(pages_dir / "p-001.png")
+
+    # Wider stacked query (42x48)
+    q_stk_arr = np.full((72, 64), 240, dtype=np.uint8)
+    _stamp_stacked(q_stk_arr, 11, 12, 42, 8)
+    q_stk = tmp_path / "q_stk_v011.png"
+    Image.fromarray(q_stk_arr, mode="L").save(q_stk)
+
+    seg_rep = rust_bridge.segment_scan(
+        pages_dir,
+        [q_stk],
+        mode="full",
+        dilate_radius=2,
+        merge_vgap=10,
+        multi_aspect=True,
+    )
+    assert seg_rep["merge_vgap"] == 10
+    assert seg_rep["multi_aspect"] is True
+    hits = seg_rep["results"][0]["hits"]
+    assert hits[0]["x"] < 140
+    assert hits[0]["h"] >= 46
+    assert hits[0]["score"] > 0.78
+    # Verify Column 2 boxes across horizontal divider y=145 were NOT merged!
+    assert not any(h["x"] > 155 and h["y"] < 140 and (h["y"] + h["h"]) > 155 for h in hits)
+
+
+
 
 

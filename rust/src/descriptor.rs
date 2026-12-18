@@ -22,6 +22,11 @@ pub const DESC_DIM: usize = DESC_CHANNELS * DESC_CELLS; // 5 * 7 * 7 = 245
 /// Default 5-point shift offsets `(dy, dx)` for alignment-tolerant query scoring.
 pub const DEFAULT_SHIFTS: [(isize, isize); 5] = [(0, 0), (-2, 0), (2, 0), (0, -2), (0, 2)];
 
+/// Stretch-score discount factor used in `--multi-aspect` (`max(letterbox, 0.96 * stretch)`),
+/// slightly favoring natural-aspect matches when scores are equal while rescuing narrow woodblock
+/// entries matched against wider hand-copied queries.
+pub const MULTI_ASPECT_STRETCH_FACTOR: f32 = 0.96;
+
 /// Ranking mode for CODH and woodblock matching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -921,6 +926,26 @@ pub fn score_candidate_set(
         best.score = -1.0;
     }
     best
+}
+
+/// Combine aspect-preserving letterbox and aspect-stretched (`stretch`) score breakdowns via
+/// `max(letterbox, MULTI_ASPECT_STRETCH_FACTOR * stretch)` (for positive stretch scores).
+#[inline]
+pub fn merge_multi_aspect_score(
+    letterbox: ScoreBreakdown,
+    mut stretch: ScoreBreakdown,
+) -> ScoreBreakdown {
+    let scaled_stretch = if stretch.score > 0.0 {
+        MULTI_ASPECT_STRETCH_FACTOR * stretch.score
+    } else {
+        stretch.score
+    };
+    if scaled_stretch > letterbox.score {
+        stretch.score = scaled_stretch;
+        stretch
+    } else {
+        letterbox
+    }
 }
 
 #[cfg(test)]

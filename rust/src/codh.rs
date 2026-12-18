@@ -1,7 +1,7 @@
 //! Parallel `rayon` ROIS-DS CODH *Tensho* ZIP archive scanner and native Rust contact-sheet renderer.
 
 use crate::descriptor::{
-    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer,
+    build_query_descriptor_set, compute_glyph_descriptor_with_chamfer, merge_multi_aspect_score,
     prepare_canvas_skeleton_and_thick, score_candidate_set, DescriptorConfig, MatchMode,
     QueryDescriptorSet,
 };
@@ -193,6 +193,8 @@ pub struct CodhScanReport {
     #[serde(default)]
     pub preserve_aspect: bool,
     #[serde(default)]
+    pub multi_aspect: bool,
+    #[serde(default)]
     pub angles: Vec<f32>,
     #[serde(default)]
     pub chamfer_weight: f32,
@@ -222,6 +224,9 @@ pub struct CodhScanConfig {
     pub color_query: bool,
     /// When true, score every candidate against both original and horizontally mirrored (`反書`) query.
     pub mirror: bool,
+    /// When true, evaluate both letterbox and aspect-stretched normalization per candidate,
+    /// taking `max(letterbox_score, 0.96 * stretch_score)`.
+    pub multi_aspect: bool,
     /// Query rotation angles in degrees to precompute once before scanning (default: `[0.0]`).
     pub angles: Vec<f32>,
     /// Deduplicate hits with identical normalized mask hash or identical quantized score tuple (default: `true`).
@@ -248,6 +253,7 @@ impl Default for CodhScanConfig {
             max_per_char: 2,
             color_query: false,
             mirror: false,
+            multi_aspect: false,
             angles: vec![0.0],
             dedup_identical: true,
             zscore_books: false,
@@ -323,10 +329,25 @@ pub fn scan_codh_zips(
     let t0 = Instant::now();
     cfg.descriptor.validate_weights()?;
 
+    let primary_desc_cfg = if cfg.multi_aspect {
+        let mut c = cfg.descriptor.clone();
+        c.preserve_aspect = true;
+        c
+    } else {
+        cfg.descriptor.clone()
+    };
+    let stretch_desc_cfg = if cfg.multi_aspect {
+        let mut c = cfg.descriptor.clone();
+        c.preserve_aspect = false;
+        Some(c)
+    } else {
+        None
+    };
+
     let query_mask = extract_query_mask_from_path(query_path, cfg.color_query, &cfg.binarize)?;
     if let Some(ref mask_out) = cfg.save_mask {
         if let Some((norm_canvas, skel, _, _)) =
-            prepare_canvas_skeleton_and_thick(&query_mask, &cfg.descriptor)
+            prepare_canvas_skeleton_and_thick(&query_mask, &primary_desc_cfg)
         {
             let qlabel = query_path
                 .file_stem()
@@ -340,9 +361,16 @@ pub fn scan_codh_zips(
     } else {
         cfg.angles.clone()
     };
-    let query_desc: QueryDescriptorSet =
-        build_query_descriptor_set(&query_mask, &cfg.descriptor, cfg.mirror, &effective_angles)
-            .ok_or_else(|| anyhow!("query glyph has too few pixels to compute descriptor"))?;
+    let query_desc: QueryDescriptorSet = build_query_descriptor_set(
+        &query_mask,
+        &primary_desc_cfg,
+        cfg.mirror,
+        &effective_angles,
+    )
+    .ok_or_else(|| anyhow!("query glyph has too few pixels to compute descriptor"))?;
+    let query_desc_stretch: Option<QueryDescriptorSet> = stretch_desc_cfg
+        .as_ref()
+        .and_then(|scfg| build_query_descriptor_set(&query_mask, scfg, cfg.mirror, &effective_angles));
     let use_chamfer = cfg.descriptor.chamfer_weight > 0.0;
 
     // Phase 1: Enumerate all matching ZIP entries
@@ -447,7 +475,7 @@ pub fn scan_codh_zips(
                 }
                 let desc = match compute_glyph_descriptor_with_chamfer(
                     &mask,
-                    &cfg.descriptor,
+                    &primary_desc_cfg,
                     if use_chamfer {
                         Some(&mut chamfer_scratch)
                     } else {
@@ -462,7 +490,7 @@ pub fn scan_codh_zips(
                 };
 
                 valid_counter.fetch_add(1, Ordering::Relaxed);
-                let bd = score_candidate_set(
+                let mut bd = score_candidate_set(
                     &query_desc,
                     &desc,
                     if use_chamfer {
@@ -471,8 +499,32 @@ pub fn scan_codh_zips(
                         None
                     },
                     cfg.mode,
-                    &cfg.descriptor,
+                    &primary_desc_cfg,
                 );
+                if let (Some(ref qst), Some(ref scfg)) = (&query_desc_stretch, &stretch_desc_cfg) {
+                    if let Some(desc_st) = compute_glyph_descriptor_with_chamfer(
+                        &mask,
+                        scfg,
+                        if use_chamfer {
+                            Some(&mut chamfer_scratch)
+                        } else {
+                            None
+                        },
+                    ) {
+                        let bd_st = score_candidate_set(
+                            qst,
+                            &desc_st,
+                            if use_chamfer {
+                                Some(&chamfer_scratch)
+                            } else {
+                                None
+                            },
+                            cfg.mode,
+                            scfg,
+                        );
+                        bd = merge_multi_aspect_score(bd, bd_st);
+                    }
+                }
                 local_hits.push(CodhHit {
                     char: entry.ch.to_string(),
                     codepoint: entry.codepoint.clone(),
@@ -597,7 +649,8 @@ pub fn scan_codh_zips(
         query: query_path.to_string_lossy().to_string(),
         mode: cfg.mode.as_str().to_string(),
         mirror: cfg.mirror,
-        preserve_aspect: cfg.descriptor.preserve_aspect,
+        preserve_aspect: primary_desc_cfg.preserve_aspect,
+        multi_aspect: cfg.multi_aspect,
         angles: effective_angles,
         chamfer_weight: cfg.descriptor.chamfer_weight,
         top_weight: cfg.descriptor.top_weight,
@@ -1128,5 +1181,103 @@ mod tests {
         // Raw score of 假 (0.72) > 爲 (0.70), but per-book z-score puts 爲 #1!
         assert_eq!(hits[0].char, "爲");
         assert!(hits[0].z_score.unwrap() > hits[1].z_score.unwrap() + 1.0);
+    }
+
+    fn make_sized_arch_png(glyph_w: u32, glyph_h: u32) -> Vec<u8> {
+        let pad = 10u32;
+        let cw = glyph_w + 2 * pad;
+        let ch = glyph_h + 2 * pad;
+        let mut img = RgbImage::from_pixel(cw, ch, Rgb([242, 238, 228]));
+        let ink = Rgb([20, 20, 20]);
+        let st = (glyph_w / 10).clamp(3, 5);
+        // Roof bar
+        for y in 0..st {
+            for x in 0..glyph_w {
+                img.put_pixel(pad + x, pad + y, ink);
+            }
+        }
+        // Left, center, right vertical legs
+        let mid_x = glyph_w / 2 - st / 2;
+        for y in st..glyph_h {
+            for dx in 0..st {
+                img.put_pixel(pad + dx, pad + y, ink);
+                img.put_pixel(pad + glyph_w - st + dx, pad + y, ink);
+                img.put_pixel(pad + mid_x + dx, pad + y, ink);
+            }
+        }
+        // Middle crossbar
+        let mid_y = glyph_h / 2 - st / 2;
+        for y in mid_y..mid_y + st {
+            for x in 0..glyph_w {
+                img.put_pixel(pad + x, pad + y, ink);
+            }
+        }
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut bytes), ImageOutputFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn test_codh_multi_aspect_recovers_narrow_woodblock_from_wide_query() {
+        let dir = tempdir().unwrap();
+        // Hand-painted wider query (54x60, aspect 0.90)
+        let query_path = dir.path().join("wide_arch_q.png");
+        std::fs::write(&query_path, make_sized_arch_png(54, 60)).unwrap();
+
+        let zip_path = dir.path().join("TE00001_aspect.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            // Tall narrow woodblock version of the SAME glyph (28x60, aspect 0.47)
+            zw.start_file("TE00001/characters/U+5BCC/001.png", opts)
+                .unwrap();
+            zw.write_all(&make_sized_arch_png(28, 60)).unwrap();
+            // Wide square distractor X (aspect ~1.0)
+            zw.start_file("TE00001/characters/U+5FB7/002.png", opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross_x", false)).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cfg_letter = CodhScanConfig {
+            mode: MatchMode::Full,
+            multi_aspect: false,
+            top_k: 10,
+            ..Default::default()
+        };
+        let cfg_multi = CodhScanConfig {
+            mode: MatchMode::Full,
+            multi_aspect: true,
+            top_k: 10,
+            ..Default::default()
+        };
+
+        let rep_lt = scan_codh_zips(&query_path, &[zip_path.clone()], None, Some('富'), &cfg_letter)
+            .unwrap();
+        let rep_ma = scan_codh_zips(&query_path, &[zip_path], None, Some('富'), &cfg_multi).unwrap();
+
+        assert!(!rep_lt.multi_aspect);
+        assert!(rep_ma.multi_aspect);
+        let score_lt = rep_lt
+            .matches
+            .iter()
+            .find(|h| h.char == "富")
+            .unwrap()
+            .score;
+        let score_ma = rep_ma
+            .matches
+            .iter()
+            .find(|h| h.char == "富")
+            .unwrap()
+            .score;
+        assert_eq!(rep_ma.matches[0].char, "富");
+        assert_eq!(rep_ma.expected_rank.as_ref().unwrap().rank, 1);
+        assert!(
+            score_ma > score_lt + 0.15,
+            "multi_aspect should substantially rescue narrow woodblock match: multi={score_ma:.4} vs letterbox={score_lt:.4}"
+        );
     }
 }
