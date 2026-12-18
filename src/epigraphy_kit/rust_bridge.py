@@ -197,6 +197,121 @@ def run_rust_match_codh(
         return json.loads(out_json.read_text(encoding="utf-8"))
 
 
+def match_parts_codh(
+    query_path: PathLike[str] | str,
+    zip_paths: Sequence[PathLike[str] | str],
+    *,
+    parts: str = "0.0:0.38,0.26:0.64,0.54:1.0",
+    part_weights: str | Sequence[float] | None = None,
+    agg: str = "mean",
+    drop_worst: int = 1,
+    slide_tol: float = 0.08,
+    whole_weight: float = 0.0,
+    chamfer_weight: float = 0.45,
+    angles: str | Sequence[float] = "-8,0,8",
+    top_k: int = 50,
+    max_per_char: int = 2,
+    per_part_top: int = 15,
+    chars: str | None = None,
+    chars_file: PathLike[str] | str | None = None,
+    expected: str | None = None,
+    color_query: bool = False,
+    mirror: bool = False,
+    preserve_aspect: bool = True,
+    dedup_identical: bool = True,
+    zscore_books: bool = False,
+    save_mask: PathLike[str] | str | None = None,
+    thinning: str = "zhang-suen",
+    threads: int = 0,
+    json_out: PathLike[str] | str | None = None,
+    sheet_out: PathLike[str] | str | None = None,
+    sheet_cols: int = 6,
+    sheet_limit: int = 48,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Run multi-part / sub-component CODH matching via `epigraphy-rs match-parts`."""
+    bin_path = _require_rust_binary(rust_bin)
+    angles_spec = _format_angles_spec(angles)
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_parts_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "parts.json")
+        cmd: list[str] = [
+            "match-parts",
+            "--query",
+            str(query_path),
+            "--zips",
+            *[str(z) for z in zip_paths],
+            "--parts",
+            parts,
+            "--agg",
+            agg,
+            "--drop-worst",
+            str(int(drop_worst)),
+            "--slide-tol",
+            str(float(slide_tol)),
+            "--whole-weight",
+            str(float(whole_weight)),
+            "--chamfer-weight",
+            str(float(chamfer_weight)),
+            f"--angles={angles_spec}",
+            "--top",
+            str(int(top_k)),
+            "--max-per-char",
+            str(int(max_per_char)),
+            "--per-part-top",
+            str(int(per_part_top)),
+            "--thinning",
+            thinning,
+            "--threads",
+            str(int(threads)),
+            "--json-out",
+            str(out_json),
+        ]
+        if part_weights is not None:
+            w_spec = (
+                part_weights
+                if isinstance(part_weights, str)
+                else ",".join(f"{float(w):g}" for w in part_weights)
+            )
+            cmd.extend(["--part-weights", w_spec])
+        if chars:
+            cmd.extend(["--chars", chars])
+        if chars_file:
+            cmd.extend(["--chars-file", str(chars_file)])
+        if expected:
+            cmd.extend(["--expected", expected])
+        if color_query:
+            cmd.append("--color-query")
+        if mirror:
+            cmd.append("--mirror")
+        if preserve_aspect:
+            cmd.append("--preserve-aspect")
+        else:
+            cmd.append("--stretch")
+        if not dedup_identical:
+            cmd.append("--no-dedup")
+        if zscore_books:
+            cmd.append("--zscore-books")
+        if save_mask is not None:
+            cmd.extend(["--save-mask", str(save_mask)])
+        if sheet_out is not None:
+            cmd.extend(
+                [
+                    "--sheet-out",
+                    str(sheet_out),
+                    "--sheet-cols",
+                    str(int(sheet_cols)),
+                    "--sheet-limit",
+                    str(int(sheet_limit)),
+                ]
+            )
+
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+run_rust_match_parts = match_parts_codh
+
+
 def run_rust_trace_ink(
     image_path: PathLike[str] | str,
     *,

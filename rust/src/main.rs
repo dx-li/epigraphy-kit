@@ -12,6 +12,10 @@ use epigraphy_core::ink_trace::{
     compute_ink_darkness_from_path, detect_horizontal_bars, measure_loop_openness,
     render_ink_contours, score_stroke_continuity, InkMapConfig, InkTraceReport, Roi,
 };
+use epigraphy_core::parts::{
+    format_part_scores_compact, parse_part_boxes, parse_part_weights, render_parts_contact_sheet,
+    scan_codh_parts, PartAggMode, PartsScanConfig, DEFAULT_PARTS_SPEC,
+};
 use epigraphy_core::preprocess::{
     binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, ThinningMethod,
 };
@@ -88,6 +92,24 @@ impl From<PolarityArg> for InkPolarity {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AggArg {
+    Mean,
+    #[value(alias = "top-k")]
+    Robust,
+    Min,
+}
+
+impl From<AggArg> for PartAggMode {
+    fn from(a: AggArg) -> Self {
+        match a {
+            AggArg::Mean => PartAggMode::Mean,
+            AggArg::Robust => PartAggMode::Robust,
+            AggArg::Min => PartAggMode::Min,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Parallel rayon CODH Tensho ZIP scanner with 245-d Sobel HOG + thinned density matching.
@@ -152,6 +174,100 @@ enum Commands {
         /// Lower-register spatial & blend weight (default: 1.0).
         #[arg(long, default_value_t = 1.0)]
         bot_weight: f32,
+        /// Morphological thinning algorithm.
+        #[arg(long, value_enum, default_value_t = ThinningArg::ZhangSuen)]
+        thinning: ThinningArg,
+        /// Number of rayon worker threads (0 = all logical cores).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Optional path to write JSON match report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Optional path to write visual contact-sheet PNG.
+        #[arg(long)]
+        sheet_out: Option<PathBuf>,
+        /// Number of columns in `--sheet-out` contact sheet (default: 6).
+        #[arg(long, default_value_t = 6)]
+        sheet_cols: usize,
+        /// Maximum hits to render in `--sheet-out` contact sheet (default: 48).
+        #[arg(long, default_value_t = 48)]
+        sheet_limit: usize,
+    },
+
+    /// Multi-part / sub-component CODH Tensho ZIP matcher with sliding alignment and robust (N-1)-of-N aggregation.
+    MatchParts {
+        /// Path to the query glyph image.
+        #[arg(long)]
+        query: PathBuf,
+        /// One or more CODH Tensho ZIP archives.
+        #[arg(long, num_args = 1.., required = true)]
+        zips: Vec<PathBuf>,
+        /// Comma-separated fractional part boxes (`y0:y1` or `x0:y0:x1:y1`, 2–6 parts).
+        #[arg(long, default_value = DEFAULT_PARTS_SPEC)]
+        parts: String,
+        /// Optional comma-separated per-part weights matching `--parts` count (default: all 1.0).
+        #[arg(long)]
+        part_weights: Option<String>,
+        /// Part score aggregation mode: `mean` (default), `robust` (or `top-k`), or `min`.
+        #[arg(long, value_enum, default_value_t = AggArg::Mean)]
+        agg: AggArg,
+        /// Number of lowest-scoring parts dropped in `robust`/`top-k` mode (default: 1).
+        #[arg(long, default_value_t = 1)]
+        drop_worst: usize,
+        /// Sliding vertical alignment tolerance in `[0.0, 0.45]` (evaluates `{-tol, 0, +tol}`, default: 0.08).
+        #[arg(long, default_value_t = 0.08)]
+        slide_tol: f32,
+        /// Optional blend weight in `[0.0, 1.0]` for whole-glyph similarity (default: 0.0).
+        #[arg(long, default_value_t = 0.0)]
+        whole_weight: f32,
+        /// Blend weight in `[0.0, 1.0]` for 4-orientation Chamfer contour similarity (default: 0.45).
+        #[arg(long, default_value_t = 0.45)]
+        chamfer_weight: f32,
+        /// Comma-separated query rotation angles in degrees (default: `-8,0,8`).
+        #[arg(long, default_value = "-8,0,8", allow_hyphen_values = true)]
+        angles: String,
+        /// Number of top overall matches to return.
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+        /// Maximum variants per Unicode character (0 disables deduplication).
+        #[arg(long, default_value_t = 2)]
+        max_per_char: usize,
+        /// Number of distinct donor characters to report per part in `per_part_top` (default: 15).
+        #[arg(long, default_value_t = 15)]
+        per_part_top: usize,
+        /// Optional target CJK character pool string.
+        #[arg(long)]
+        chars: Option<String>,
+        /// Optional UTF-8 text file containing candidate CJK characters.
+        #[arg(long)]
+        chars_file: Option<PathBuf>,
+        /// Optional expected calibration character (variant-alias aware).
+        #[arg(long)]
+        expected: Option<String>,
+        /// Use min(R,G,B) binarization for vermilion red seal queries.
+        #[arg(long)]
+        color_query: bool,
+        /// Score every candidate against both original and horizontally mirrored (`反書`) query.
+        #[arg(long)]
+        mirror: bool,
+        /// Preserve part aspect ratio via centered letterbox normalization (default: true).
+        #[arg(long, conflicts_with = "stretch")]
+        preserve_aspect: bool,
+        /// Opt out of aspect-preserving letterbox normalization and use legacy square stretching.
+        #[arg(long)]
+        stretch: bool,
+        /// Deduplicate identical normalized masks / quantized score tuples (default: true).
+        #[arg(long, conflicts_with = "no_dedup")]
+        dedup_identical: bool,
+        /// Disable duplicate-glyph deduplication across mirror archives and multi-codepoint aliases.
+        #[arg(long)]
+        no_dedup: bool,
+        /// Normalize scores per book via z-score (`>= 30` valid glyphs) and rank by z-score.
+        #[arg(long)]
+        zscore_books: bool,
+        /// Optional path to save a side-by-side PNG of the preprocessed normalized query mask + 1px skeleton.
+        #[arg(long)]
+        save_mask: Option<PathBuf>,
         /// Morphological thinning algorithm.
         #[arg(long, value_enum, default_value_t = ThinningArg::ZhangSuen)]
         thinning: ThinningArg,
@@ -780,6 +896,163 @@ fn main() -> Result<()> {
                 };
                 render_codh_contact_sheet(&query, slice, sp, sheet_cols)?;
                 println!("Saved contact sheet -> {}", sp.display());
+            }
+        }
+
+        Commands::MatchParts {
+            query,
+            zips,
+            parts,
+            part_weights,
+            agg,
+            drop_worst,
+            slide_tol,
+            whole_weight,
+            chamfer_weight,
+            angles,
+            top,
+            max_per_char,
+            per_part_top,
+            chars,
+            chars_file,
+            expected,
+            color_query,
+            mirror,
+            preserve_aspect,
+            stretch,
+            dedup_identical,
+            no_dedup,
+            zscore_books,
+            save_mask,
+            thinning,
+            threads,
+            json_out,
+            sheet_out,
+            sheet_cols,
+            sheet_limit,
+        } => {
+            configure_rayon_threads(threads);
+            let _ = (preserve_aspect, dedup_identical);
+            let effective_preserve_aspect = !stretch;
+            let effective_dedup = !no_dedup;
+            let pool = load_char_pool(chars.as_deref(), chars_file.as_deref())?;
+            let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
+            let parsed_parts = parse_part_boxes(&parts)?;
+            let parsed_weights = match part_weights.as_deref() {
+                Some(spec) => parse_part_weights(spec, parsed_parts.len())?,
+                None => vec![1.0; parsed_parts.len()],
+            };
+            let parsed_angles = parse_angles(&angles)?;
+
+            let cfg = PartsScanConfig {
+                parts: parsed_parts,
+                part_weights: parsed_weights,
+                agg: agg.into(),
+                drop_worst,
+                slide_tol,
+                whole_weight,
+                chamfer_weight,
+                angles: parsed_angles,
+                mirror,
+                preserve_aspect: effective_preserve_aspect,
+                color_query,
+                dedup_identical: effective_dedup,
+                zscore_books,
+                top_k: top,
+                max_per_char,
+                per_part_top_k: per_part_top,
+                thinning: thinning.into(),
+                save_mask,
+                ..Default::default()
+            };
+
+            let report = scan_codh_parts(&query, &zips, pool.as_ref(), expected_ch, &cfg)?;
+            println!(
+                "Part-scanned {} CODH entries ({} valid, {} filtered, {} deduped) in {:.1} ms ({:.1} glyphs/sec) [parts={}, agg={}, drop={}, slide={:.2}, chamfer={:.2}, whole_w={:.2}, zscore={}]",
+                report.scanned_entries,
+                report.valid_glyphs,
+                report.filtered_out,
+                report.duplicates_collapsed,
+                report.elapsed_ms,
+                report.glyphs_per_sec,
+                report.parts.len(),
+                report.agg,
+                report.drop_worst,
+                report.slide_tol,
+                report.chamfer_weight,
+                report.whole_weight,
+                report.zscore_books
+            );
+            for (rank, h) in report.matches.iter().take(15).enumerate() {
+                let mir_tag = if h.mirrored { " [M]" } else { "" };
+                let z_tag = h
+                    .z_score
+                    .map(|z| format!(" z={:+.2}", z))
+                    .unwrap_or_default();
+                let parts_str = format_part_scores_compact(&h.part_scores);
+                let alias_tag = if h.aliases.is_empty() {
+                    String::new()
+                } else {
+                    format!(" aliases=[{}]", h.aliases.join(","))
+                };
+                println!(
+                    "  #{:2} {} ({}) [{}] score={:.4}{}{} ({}; mean={:.3} rob={:.3} min={:.3} whole={:.3}){}",
+                    rank + 1,
+                    h.char,
+                    h.codepoint,
+                    h.book_name,
+                    h.score,
+                    z_tag,
+                    mir_tag,
+                    parts_str,
+                    h.mean_score,
+                    h.robust_score,
+                    h.min_score,
+                    h.whole_score,
+                    alias_tag
+                );
+            }
+            if let Some(exp) = &report.expected_rank {
+                let z_tag = exp
+                    .z_score
+                    .map(|z| format!(" z={:+.2}", z))
+                    .unwrap_or_default();
+                let parts_str = format_part_scores_compact(&exp.part_scores);
+                println!(
+                    "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4}{} ({}) [{}]",
+                    exp.char,
+                    exp.codepoint,
+                    exp.distinct_char_rank,
+                    exp.raw_rank,
+                    exp.score,
+                    z_tag,
+                    parts_str,
+                    exp.book_name
+                );
+            }
+            for grp in &report.per_part_top {
+                let preview: Vec<String> = grp
+                    .hits
+                    .iter()
+                    .take(8)
+                    .map(|h| format!("{}({:.2})", h.char, h.part_score))
+                    .collect();
+                println!("  Top {}: {}", grp.part_label, preview.join(" "));
+            }
+            if let Some(jp) = &json_out {
+                write_json(jp, &report)?;
+                println!("Saved JSON report -> {}", jp.display());
+            }
+            if let Some(sp) = &sheet_out {
+                render_parts_contact_sheet(
+                    &query,
+                    &report,
+                    sp,
+                    sheet_cols,
+                    sheet_limit,
+                    color_query,
+                )?;
+                println!("Saved parts contact sheet -> {}", sp.display());
             }
         }
 

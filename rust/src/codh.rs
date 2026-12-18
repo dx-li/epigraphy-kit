@@ -90,7 +90,7 @@ fn find_unicode_codepoint(s: &str) -> Option<(char, String)> {
     None
 }
 
-fn find_book_id(s: &str) -> Option<String> {
+pub(crate) fn find_book_id(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i + 6 < bytes.len() {

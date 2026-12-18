@@ -378,7 +378,34 @@ epigraphy-rs window-scan \
   --sheet-out window_hits.png
 ```
 
-### 14. Offline Rust vs. Python synthetic benchmark (`rust-bench`)
+### 14. Multi-part / sub-component CODH segment matching (`match-parts`, v0.9.0+)
+
+Whole-glyph similarity drops sharply when a scribe or painter heavily stylizes **one** register of a compound archaic character (e.g., simplifying a top crown or altering a middle radical) even when the remaining 2–3 sub-components match cleanly. `epigraphy-rs match-parts` (and Python `epigraphy_kit.match_parts_codh`) decomposes a query glyph into 2–6 configurable fractional sub-parts (`--parts "0.0:0.38,0.26:0.64,0.54:1.0"` by default, accepting `y0:y1` or `x0:y0:x1:y1`), evaluates sliding vertical alignment offsets (`--slide-tol 0.08`) per part using blended `245-d` Sobel HOG + 4-orientation Chamfer (`--chamfer-weight 0.45`, `--angles -8,0,8`), and aggregates scores via:
+
+- **`--agg mean`** (default): weighted arithmetic mean across all parts (optionally blended with whole-glyph score via `--whole-weight`).
+- **`--agg robust`** *(alias `top-k`, `--drop-worst 1`)*: drops the lowest-scoring part(s) and ranks by the best `N - 1` parts—recovering compound characters with one stylized or damaged register.
+- **`--agg min`**: strict bottleneck score (`min_p part_score[p]`) requiring every sub-component to match simultaneously.
+
+JSON output includes both overall `matches` (with `part_scores`, `part_shifts`, `mean_score`, `robust_score`, `min_score`, `whole_score`, `z_score`, `aliases`) and independent **`per_part_top`** top-15 donor lists per part for compositional/hybrid component discovery, plus native contact sheets (`--sheet-out`) showing colored part dividers on the query and compact `P1:.72 P2:.65 P3:.78` per-part readouts on every card:
+
+```bash
+# Robust (best 2-of-3) multi-part CODH scan with per-book z-score normalization and visual contact sheet
+epigraphy-rs match-parts \
+  --query crops/glyph_1.png \
+  --zips ./codh/TE*.zip \
+  --parts "0.0:0.38,0.26:0.64,0.54:1.0" \
+  --agg robust \
+  --drop-worst 1 \
+  --slide-tol 0.08 \
+  --chamfer-weight 0.45 \
+  --angles -8,0,8 \
+  --zscore-books \
+  --top 48 \
+  --json-out parts_robust.json \
+  --sheet-out parts_robust.png
+```
+
+### 15. Offline Rust vs. Python synthetic benchmark (`rust-bench`)
 
 ```bash
 epigraphy-kit rust-bench --n 5000 --compare-python --json-out bench.json

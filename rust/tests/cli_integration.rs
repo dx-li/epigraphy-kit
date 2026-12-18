@@ -1257,3 +1257,208 @@ fn test_cli_v080_dedup_zscore_variants_manifest_and_save_mask() {
     assert_eq!(sdata["results"][0]["hits"][0]["page"], "plate001");
     assert_eq!(sdata["results"][0]["hits"][0]["headword"], "為");
 }
+
+#[test]
+fn test_cli_v090_match_parts_robust_min_and_sheet() {
+    let dir = tempdir().unwrap();
+
+    // Helper: draw 3-register synthetic compound glyph PNG (top, mid, bot motifs)
+    let make_3reg_png = |top: &str, mid: &str, bot: &str| -> Vec<u8> {
+        let mut img = GrayImage::from_pixel(80, 112, Luma([242]));
+        let draw_band = |img: &mut GrayImage, kind: &str, y0: u32, y1: u32| {
+            let bh = y1.saturating_sub(y0).max(8);
+            match kind {
+                "crown" => {
+                    for y in y0..y0 + 4 {
+                        for x in 14..66 {
+                            img.put_pixel(x, y, Luma([20]));
+                        }
+                    }
+                    for y in y0 + 4..y1 {
+                        for x in 14..18 {
+                            img.put_pixel(x, y, Luma([20]));
+                        }
+                        for x in 62..66 {
+                            img.put_pixel(x, y, Luma([20]));
+                        }
+                    }
+                }
+                "cross" => {
+                    let ym = y0 + bh / 2;
+                    for y in ym.saturating_sub(2)..(ym + 2).min(y1) {
+                        for x in 18..62 {
+                            img.put_pixel(x, y, Luma([20]));
+                        }
+                    }
+                    for y in y0..y1 {
+                        for x in 38..42 {
+                            img.put_pixel(x, y, Luma([20]));
+                        }
+                    }
+                }
+                "x" => {
+                    for i in 0..bh {
+                        let y = y0 + i;
+                        let fx = 18 + (i * 40) / bh.max(1);
+                        let bx = 58u32.saturating_sub((i * 40) / bh.max(1));
+                        for d in 0..4 {
+                            img.put_pixel((fx + d).min(79), y, Luma([20]));
+                            img.put_pixel((bx + d).min(79), y, Luma([20]));
+                        }
+                    }
+                }
+                "trident" => {
+                    for y in y0..y1.saturating_sub(4) {
+                        for x in 18..22 {
+                            img.put_pixel(x, y, Luma([20]));
+                        }
+                        for x in 38..42 {
+                            img.put_pixel(x, y, Luma([20]));
+                        }
+                        for x in 58..62 {
+                            img.put_pixel(x, y, Luma([20]));
+                        }
+                    }
+                    for y in y1.saturating_sub(4)..y1 {
+                        for x in 18..62 {
+                            img.put_pixel(x, y, Luma([20]));
+                        }
+                    }
+                }
+                _ => {
+                    // 3 horizontal bars distractor
+                    for k in 0..3 {
+                        let by = y0 + (k * (bh.saturating_sub(4))) / 2;
+                        for y in by..(by + 4).min(y1) {
+                            for x in 16..64 {
+                                img.put_pixel(x, y, Luma([20]));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        draw_band(&mut img, top, 12, 36);
+        draw_band(&mut img, mid, 44, 68);
+        draw_band(&mut img, bot, 76, 100);
+
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut Cursor::new(&mut bytes), ImageOutputFormat::Png)
+            .unwrap();
+        bytes
+    };
+
+    let q_path = dir.path().join("q_parts.png");
+    std::fs::write(&q_path, make_3reg_png("crown", "cross", "trident")).unwrap();
+
+    let zpath = dir.path().join("TE00001_parts.zip");
+    {
+        let f = File::create(&zpath).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        // Orthodox variant 爲 (U+7232): 2-of-3 match (corrupted middle part!)
+        zw.start_file("TE00001/characters/U+7232/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_3reg_png("crown", "x", "trident"))
+            .unwrap();
+        // Exact duplicate of 爲 under another book to verify --dedup-identical
+        zw.start_file("TE00015/characters/U+7232/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_3reg_png("crown", "x", "trident"))
+            .unwrap();
+        // Distractor 德 (U+5FB7)
+        zw.start_file("TE00001/characters/U+5FB7/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_3reg_png("bars", "bars", "bars"))
+            .unwrap();
+        // Middle-part donor 田 (U+7530)
+        zw.start_file("TE00001/characters/U+7530/003.png", opts)
+            .unwrap();
+        zw.write_all(&make_3reg_png("x", "cross", "x")).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let json_path = dir.path().join("parts_robust.json");
+    let sheet_path = dir.path().join("parts_robust.png");
+    let out = Command::new(epigraphy_bin())
+        .args([
+            "match-parts",
+            "--query",
+            q_path.to_str().unwrap(),
+            "--zips",
+            zpath.to_str().unwrap(),
+            "--parts",
+            "0.0:0.38,0.26:0.64,0.54:1.0",
+            "--part-weights",
+            "1.0,1.0,1.0",
+            "--agg",
+            "robust",
+            "--drop-worst",
+            "1",
+            "--slide-tol",
+            "0.08",
+            "--chamfer-weight",
+            "0.45",
+            "--angles",
+            "-8,0,8",
+            "--zscore-books",
+            "--expected",
+            "為",
+            "--json-out",
+            json_path.to_str().unwrap(),
+            "--sheet-out",
+            sheet_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(sheet_path.exists());
+
+    let data: Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(data["engine"], "rust");
+    assert_eq!(data["agg"], "robust");
+    assert_eq!(data["drop_worst"], 1);
+    assert_eq!(data["dedup_identical"], true);
+    assert_eq!(data["duplicates_collapsed"], 1);
+    assert_eq!(data["matches"][0]["char"], "爲");
+    assert_eq!(data["matches"][0]["part_scores"].as_array().unwrap().len(), 3);
+    assert_eq!(data["matches"][0]["part_shifts"].as_array().unwrap().len(), 3);
+    assert_eq!(data["expected_rank"]["char"], "爲");
+    assert_eq!(data["expected_rank"]["codepoint"], "U+7232");
+    assert_eq!(data["expected_rank"]["distinct_char_rank"], 1);
+    assert_eq!(data["per_part_top"].as_array().unwrap().len(), 3);
+    assert_eq!(data["per_part_top"][1]["hits"][0]["char"], "田");
+
+    // Verify `top-k` alias for `--agg` is also accepted cleanly
+    let json_topk = dir.path().join("parts_topk.json");
+    let out_topk = Command::new(epigraphy_bin())
+        .args([
+            "match-parts",
+            "--query",
+            q_path.to_str().unwrap(),
+            "--zips",
+            zpath.to_str().unwrap(),
+            "--agg",
+            "top-k",
+            "--angles",
+            "0",
+            "--json-out",
+            json_topk.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_topk.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_topk.stderr)
+    );
+    let d_topk: Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_topk).unwrap()).unwrap();
+    assert_eq!(d_topk["agg"], "robust");
+    assert_eq!(d_topk["matches"][0]["char"], "爲");
+}

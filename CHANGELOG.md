@@ -2,6 +2,21 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.9.0] - 2026-12-18
+
+### Added
+- **Multi-Part / Sub-Component Segment Matching (`match-parts`, `rust/src/parts.rs`, `rust_bridge.match_parts_codh`)**:
+  - Decomposes a dust-cleaned tight query glyph into 2–6 configurable fractional sub-part boxes via `--parts` (`y0:y1` or `x0:y0:x1:y1`, defaulting to `"0.0:0.38,0.26:0.64,0.54:1.0"` — 3 overlapping vertical registers: Top Crown, Middle Waist, Lower Base), normalized via letterbox (`48×48`, `resize_threshold = 135/255`) and precomputed across `--angles` (default `-8,0,8`) with both `245-d` Sobel HOG + thinned density descriptors and zero-allocation 4-orientation `ChamferGrid`s.
+  - Evaluates sliding vertical alignment offsets (`dy in {-tol, 0.0, +tol}` clamped to `[0.0, 1.0]`, configurable via `--slide-tol`, default `0.08`) inside each candidate glyph's tight bounding box across all CPU cores via `rayon`, blending `(1 - chamfer_weight) * hog_cosine + chamfer_weight * oriented_chamfer` (`--chamfer-weight`, default `0.45`).
+  - Supports three aggregation modes via `--agg`:
+    - `mean` (default): weighted arithmetic mean across all `N` parts (optionally blended with whole-glyph similarity via `--whole-weight`).
+    - `robust` (alias `top-k`, configurable `--drop-worst`, default `1`): drops the lowest-scoring part(s) and averages the best `N - drop_worst` parts, recovering compound characters even when one register is heavily stylized or altered.
+    - `min`: strict bottleneck score (`min_p part_score[p]`) requiring every sub-component to match simultaneously.
+  - Supports `--part-weights`, `--chars`, `--chars-file`, `--dedup-identical` / `--no-dedup`, `--zscore-books` (normalizing both overall and per-part score channels per book), `--max-per-char`, `--mirror`, `--save-mask`, and variant-alias-aware `--expected`.
+  - Emits `PartsScanReport` JSON containing ranked `matches` (with `part_scores`, `part_shifts`, `mean_score`, `robust_score`, `min_score`, `whole_score`, `z_score`, `aliases`) and independent `per_part_top` donor lists (default top-15 distinct characters per part) for compositional/hybrid component discovery.
+  - Native Rust contact-sheet renderer (`--sheet-out`) overlaying colored part box dividers onto the query tile and printing compact per-part score readouts (`P1:.72 P2:.65 P3:.78`) on every hit card.
+  - Added Python bridge wrapper `epigraphy_kit.match_parts_codh` (also exported as `run_rust_match_parts`) in `src/epigraphy_kit/rust_bridge.py`.
+
 ## [0.8.0] - 2026-12-17
 
 ### Added

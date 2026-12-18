@@ -1131,4 +1131,96 @@ def test_v070_preserve_aspect_angles_and_chamfer_rust_engine(tmp_path: Path) -> 
     assert 0.70 < hit_win["chamfer_score"] <= 1.0
 
 
+@pytest.mark.skipif(not rust_bridge.has_rust_engine(), reason="epigraphy-rs release binary not built")
+def test_v090_match_parts_codh_rust_bridge(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    def _make_3reg_png(top: str, mid: str, bot: str) -> bytes:
+        arr = np.full((112, 80), 242, dtype=np.uint8)
+
+        def _draw(kind: str, y0: int, y1: int) -> None:
+            bh = max(y1 - y0, 8)
+            if kind == "crown":
+                arr[y0 : y0 + 4, 14:66] = 20
+                arr[y0 + 4 : y1, 14:18] = 20
+                arr[y0 + 4 : y1, 62:66] = 20
+            elif kind == "cross":
+                ym = y0 + bh // 2
+                arr[ym - 2 : ym + 2, 18:62] = 20
+                arr[y0:y1, 38:42] = 20
+            elif kind == "x":
+                for i in range(bh):
+                    fx = 18 + (i * 40) // bh
+                    bx = 58 - (i * 40) // bh
+                    arr[y0 + i, fx : min(fx + 4, 80)] = 20
+                    arr[y0 + i, max(bx, 0) : min(bx + 4, 80)] = 20
+            elif kind == "trident":
+                arr[y0 : y1 - 4, 18:22] = 20
+                arr[y0 : y1 - 4, 38:42] = 20
+                arr[y0 : y1 - 4, 58:62] = 20
+                arr[y1 - 4 : y1, 18:62] = 20
+            else:
+                for k in range(3):
+                    by = y0 + (k * (bh - 4)) // 2
+                    arr[by : by + 4, 16:64] = 20
+
+        _draw(top, 12, 36)
+        _draw(mid, 44, 68)
+        _draw(bot, 76, 100)
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="L").save(buf, format="PNG")
+        return buf.getvalue()
+
+    q_path = tmp_path / "q_parts_v090.png"
+    q_path.write_bytes(_make_3reg_png("crown", "cross", "trident"))
+
+    zip_path = tmp_path / "TE00001_parts_v090.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        # True character with stylized/corrupted middle register stored as orthodox variant 爲 (U+7232)
+        zf.writestr("TE00001/characters/U+7232/001.png", _make_3reg_png("crown", "x", "trident"))
+        # Full 3-of-3 match (U+5BCC 富)
+        zf.writestr("TE00001/characters/U+5BCC/002.png", _make_3reg_png("crown", "cross", "trident"))
+        # Middle-register donor (U+7530 田)
+        zf.writestr("TE00001/characters/U+7530/003.png", _make_3reg_png("x", "cross", "x"))
+        # Distractor (U+5FB7 德)
+        zf.writestr("TE00001/characters/U+5FB7/004.png", _make_3reg_png("bars", "bars", "bars"))
+
+    sheet_path = tmp_path / "parts_v090_sheet.png"
+    rep_robust = rust_bridge.match_parts_codh(
+        q_path,
+        [zip_path],
+        parts="0.0:0.38,0.26:0.64,0.54:1.0",
+        part_weights=[1.0, 1.0, 1.0],
+        agg="robust",
+        drop_worst=1,
+        slide_tol=0.08,
+        chamfer_weight=0.45,
+        angles=[-8.0, 0.0, 8.0],
+        expected="為",
+        zscore_books=True,
+        sheet_out=sheet_path,
+        sheet_cols=4,
+        sheet_limit=12,
+    )
+    assert rep_robust["engine"] == "rust"
+    assert rep_robust["agg"] == "robust"
+    assert len(rep_robust["per_part_top"]) == 3
+    assert sheet_path.exists()
+    assert rep_robust["expected_rank"]["char"] == "爲"
+    assert rep_robust["expected_rank"]["codepoint"] == "U+7232"
+    assert rep_robust["expected_rank"]["distinct_char_rank"] <= 2
+
+    # In `min` mode, full 3-of-3 match (富) must beat 2-of-3 partial match (爲) decisively
+    rep_min = rust_bridge.match_parts_codh(
+        q_path,
+        [zip_path],
+        agg="min",
+        angles="0",
+    )
+    assert rep_min["matches"][0]["char"] == "富"
+    assert rep_min["matches"][0]["min_score"] > rep_min["matches"][1]["min_score"] + 0.25
+
+
+
 

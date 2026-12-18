@@ -85,8 +85,10 @@ from epigraphy_kit.rust_bridge import (
     ENV_RUST_BIN,
     find_rust_binary,
     has_rust_engine,
+    match_parts_codh,
     run_rust_bench,
     run_rust_match_codh,
+    run_rust_match_parts,
     run_rust_segment_scan,
     run_rust_trace_ink,
     run_rust_window_scan,
@@ -142,7 +144,7 @@ from epigraphy_kit.woodblock_scan import (
     scan_woodblock_pages,
 )
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "__version__",
@@ -226,6 +228,7 @@ __all__ = [
     "make_multichannel_maps",
     "make_zncc_template",
     "match_corpus_entries",
+    "match_parts_codh",
     "match_split_register",
     "measure_loop_openness",
     "non_max_suppression",
@@ -247,6 +250,7 @@ __all__ = [
     "resolve_unicode_blocks",
     "run_rust_bench",
     "run_rust_match_codh",
+    "run_rust_match_parts",
     "run_rust_segment_scan",
     "run_rust_trace_ink",
     "run_rust_window_scan",
