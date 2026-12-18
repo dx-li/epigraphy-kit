@@ -2,6 +2,21 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.15.0] - 2026-12-18
+
+### Added
+- **`EPIDX003` Deflate-Compressed Training-Free Edge-Compute Index & 3-Stage Retrieval Engine (`build-index` / `query-index`)** (`rust/src/epidx.rs`, `topo.rs`, `fgw.rs`, `rerank.rs`, `main.rs`, `Cargo.toml`):
+  - **Compact Offline Edge Footprint (`flate2` deflate):** Packs `148,842` disjoint ROIS-DS CODH glyphs into **`86.52 MiB`** on disk (**`610 bytes/glyph`** compressed; **`973 B/entry`** fixed Structure-of-Arrays RAM = ~138 MiB live)—smaller than `DINOv2-Small`'s weights alone (`88.2 MB`) with zero GPU and zero neural weights.
+  - **Stage 1 (`496 B` 4-bit packed coarse scan):** Combines 5-shift affine `u4` `HOG245` (`124 B`, exploiting the zero-mean dot identity so quantization bias vanishes without extra storage), pure-skeleton 8-orientation soft bilinear `2×2+4×4+6×6` `TopoPyramid` (`224 B`), `72-d` `TopoInvariants` ($\beta_0/\beta_1$ Betti holes, Rutovitz `CN` junctions/endpoints, log-polar shape context, `36 B`), and overlapping `Quad` & `Strip` robust sub-descriptors (`112 B`), evaluated with dual-aspect (`--multi-aspect`) and multi-angle (`--angles -8,0,8`) scoring.
+  - **Stage 2 (Top-500 Hybrid Structural + Contour Reranking, Zero JPEG Decoding):** Unpacks `128 B` `32×32` skeleton bitmaps directly into zero-allocation 4-orientation bidirectional Chamfer and pairs them with a pure-Rust **`283 B` `24`-node `4-bit` Unbalanced Stroke-Graph Fused Gromov-Wasserstein (`U-SG-FGW`)** elastic optimal transport solver (Hybrid Geodesic–Euclidean structural metric + Chizat Unbalanced Sinkhorn scaling, `19.8 ms` for 300 pairs single-threaded, plus asymmetric `--partial-ot` mode for sub-glyph queries).
+  - **Stage 3 (Zero-Drift Cross-Edition Multi-Book Consensus):** Applies log-diminishing corroborating z-excess strictly across distinct historical editions (`book_id`) with duplicate-in-same-book invariance, replacing blind raw-coarse $\alpha$-QE / $k$-Reciprocal reranking (which caused `-9.2% R@1` query drift; retained as opt-in `--qe` / `--krec` ablation flags).
+  - **Full CLI Parity:** Supports repeatable `--query` batching, `--dog`, `--drop-border-components`, `--mirror`, `--multi-aspect`/`--no-multi-aspect`, `--zscore-books`, `--min-book-freq`, `--chars`/`--chars-file`, `--expand-variants`, `--per-char`, `--max-per-char`, `--expected`, `--save-mask`, `--sheet-out`, and per-component ablation flags (`--no-hog245`, `--no-topo`, `--no-quad`, `--no-fgw`, `--no-chamfer`, `--no-consensus`).
+- **Python Bridge Bindings & End-to-End Tests (`src/epigraphy_kit/rust_bridge.py`, `__init__.py`, `tests/test_rust_bridge.py`):**
+  - Added and re-exported `build_rust_index(...)` and `query_rust_index(...)` with full parameter parity across `build-index` and `query-index`, plus end-to-end tests covering synthetic multi-book indexing, single/batch querying, ablation flags, variant expansion, and `--drop-border-components` peripheral rim-shadow rejection.
+- **Reproducible `EpiBench` Suite & Publication-Grade Benchmark Report (`benchmarks/*.py`, `docs/BENCHMARKS.md`):**
+  - Added deterministic zero-leakage benchmark generator (`benchmarks/build_epibench.py`), paired bootstrap & permutation significance metrics (`benchmarks/eval_metrics.py`), `EPIDX003` ablation runner (`benchmarks/run_epibench_ablation.py`), legacy ZIP-streaming runner (`benchmarks/run_epigraphy_rs_baseline.py`), and JAX/Flax NNX `DINOv2-S/14` zero-shot baseline (`benchmarks/run_dinov2_nnx_baseline.py`).
+  - Documented verified results in `docs/BENCHMARKS.md`: `35.8% R@1` / `0.4118 MRR` on `EpiBench-Sub120` (`+20.0% R@1`, $p = 0.0005$ vs. `DINOv2-S/14` on a `17.2×` larger gallery; `11.5×` faster & `+4.2% R@1` vs. `v0.14.0`), `37.8% R@1` / `0.4477 MRR` (`122.2 ms/query`) on `EpiBench-CrossBook-600`, and `13.3% R@1` / `0.1761 MRR` (`123.1 ms/query`) on `EpiBench-PhysDeg-300`.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added

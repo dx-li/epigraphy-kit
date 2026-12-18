@@ -879,13 +879,20 @@ pub fn remove_dust_specks(mask: &BinaryMask) -> BinaryMask {
 /// Minimum surviving interior ink fraction (`15%`) required to drop border-touching components.
 pub const BORDER_DROP_MIN_INTERIOR_FRAC: f64 = 0.15;
 
-/// Discard 8-connected foreground components touching the image boundary
-/// (`x == 0 || y == 0 || x == w - 1 || y == h - 1`), with a safety guard:
-/// border-touching components are dropped **only** if the remaining interior ink
-/// is at least `15%` (`BORDER_DROP_MIN_INTERIOR_FRAC`) of the pre-drop total ink.
+/// Discard **peripheral** 8-connected foreground components touching the image boundary
+/// (`x == 0 || y == 0 || x == w - 1 || y == h - 1`), while preserving legitimate glyph
+/// strokes that merely graze the crop edge and cross through the central glyph core.
 ///
-/// This removes dark frame/rim/vessel-edge shadows while ensuring a legitimate
-/// full-bleed glyph whose strokes graze the crop boundary is never wiped out.
+/// A border-touching component is classified as a peripheral artifact only if:
+/// - Its normalized centroid lies in the outer 18% frame (`cx < 0.18 || cx > 0.82 || cy < 0.18 || cy > 0.82`)
+///   OR at least `58%` of its pixels lie within the outer 16% border band, AND
+/// - It does **not** cross through the central core (spanning `>= 55%` of height with
+///   horizontal extent overlapping `[0.35, 0.65]`, or spanning `>= 55%` of width with
+///   vertical extent overlapping `[0.35, 0.65]`).
+///
+/// An additional safety guard keeps the original mask unchanged if dropping peripheral
+/// components would leave less than `15%` (`BORDER_DROP_MIN_INTERIOR_FRAC`) of the
+/// pre-drop total ink.
 pub fn drop_border_touching_components(mask: &BinaryMask) -> BinaryMask {
     let w = mask.width;
     let h = mask.height;
@@ -894,11 +901,14 @@ pub fn drop_border_touching_components(mask: &BinaryMask) -> BinaryMask {
         return mask.clone();
     }
 
+    let wf = w as f64;
+    let hf = h as f64;
     let mut visited = vec![0u8; w * h];
     let mut out = BinaryMask::zeros(w, h);
     let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(64);
     let mut coords: Vec<(usize, usize)> = Vec::with_capacity(64);
-    let mut interior_ink = 0usize;
+    let mut kept_ink = 0usize;
+    let mut dropped_any = false;
 
     for sy in 0..h {
         let row_off = sy * w;
@@ -912,10 +922,36 @@ pub fn drop_border_touching_components(mask: &BinaryMask) -> BinaryMask {
             coords.clear();
             queue.push_back((sx, sy));
             let mut touches_border = false;
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut min_x = sx;
+            let mut max_x = sx;
+            let mut min_y = sy;
+            let mut max_y = sy;
+            let mut periph_px = 0usize;
 
             while let Some((x, y)) = queue.pop_front() {
                 if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
                     touches_border = true;
+                }
+                let xf = (x as f64 + 0.5) / wf;
+                let yf = (y as f64 + 0.5) / hf;
+                sum_x += xf;
+                sum_y += yf;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+                if !(0.16..=0.84).contains(&xf) || !(0.16..=0.84).contains(&yf) {
+                    periph_px += 1;
                 }
                 coords.push((x, y));
 
@@ -935,8 +971,34 @@ pub fn drop_border_touching_components(mask: &BinaryMask) -> BinaryMask {
                 }
             }
 
-            if !touches_border {
-                interior_ink += coords.len();
+            let drop_component = if touches_border {
+                let n = coords.len().max(1) as f64;
+                let cx = sum_x / n;
+                let cy = sum_y / n;
+                let periph_frac = periph_px as f64 / n;
+
+                let min_x_n = min_x as f64 / wf;
+                let max_x_n = (max_x + 1) as f64 / wf;
+                let min_y_n = min_y as f64 / hf;
+                let max_y_n = (max_y + 1) as f64 / hf;
+                let span_x = max_x_n - min_x_n;
+                let span_y = max_y_n - min_y_n;
+
+                let is_peripheral = !(0.18..=0.82).contains(&cx)
+                    || !(0.18..=0.82).contains(&cy)
+                    || periph_frac >= 0.58;
+                let crosses_core = (span_y >= 0.55 && min_x_n < 0.65 && max_x_n > 0.35)
+                    || (span_x >= 0.55 && min_y_n < 0.65 && max_y_n > 0.35);
+
+                is_peripheral && !crosses_core
+            } else {
+                false
+            };
+
+            if drop_component {
+                dropped_any = true;
+            } else {
+                kept_ink += coords.len();
                 for &(x, y) in &coords {
                     out.data[y * w + x] = 1;
                 }
@@ -944,8 +1006,11 @@ pub fn drop_border_touching_components(mask: &BinaryMask) -> BinaryMask {
         }
     }
 
-    if interior_ink > 0 && (interior_ink as f64) >= (total_ink as f64) * BORDER_DROP_MIN_INTERIOR_FRAC
-    {
+    if !dropped_any {
+        return mask.clone();
+    }
+
+    if kept_ink > 0 && (kept_ink as f64) >= (total_ink as f64) * BORDER_DROP_MIN_INTERIOR_FRAC {
         out
     } else {
         mask.clone()
@@ -2127,6 +2192,69 @@ mod tests {
         assert_eq!(
             guarded, full_bleed,
             "safety guard must keep full-bleed glyph intact when interior ink < 15%"
+        );
+    }
+
+    #[test]
+    fn test_drop_border_components_drops_rim_shadow_and_preserves_central_grazing_stroke() {
+        // 100x100 canvas containing:
+        // (a) A thin curved rim shadow touching the right border (x in 92..100, y in 10..90)
+        // (b) A tall central vertical stroke spanning 78% of height (y in 0..78, x in 46..52)
+        //     whose top tip barely grazes y == 0
+        // (c) An interior radical component (x in 18..36, y in 26..72) supplying >30% interior ink
+        let mut mask = BinaryMask::zeros(100, 100);
+
+        // (a) Thin curved rim shadow along right border (x=94..100, slightly curved)
+        for y in 10..90 {
+            let dy = (y as f64 - 50.0) / 40.0;
+            let curve_shift = (dy * dy * 4.0).round() as usize;
+            let x_start = 94usize.saturating_sub(curve_shift);
+            let x_end = (x_start + 5).min(100);
+            for x in x_start..x_end {
+                mask.set(x, y, true);
+            }
+            // Ensure edge contact on x == 99 near top/bottom curve
+            if !(22..=78).contains(&y) {
+                for x in 96..100 {
+                    mask.set(x, y, true);
+                }
+            }
+        }
+
+        // (b) Tall central vertical stroke grazing y == 0 (y in 0..78, x in 47..53)
+        for y in 0..78 {
+            for x in 47..53 {
+                mask.set(x, y, true);
+            }
+        }
+
+        // (c) Detached interior radical component on the left (x in 18..36, y in 26..72)
+        for y in 26..72 {
+            for x in 18..24 {
+                mask.set(x, y, true);
+            }
+            if (44..50).contains(&y) {
+                for x in 18..36 {
+                    mask.set(x, y, true);
+                }
+            }
+        }
+
+        let cleaned = drop_border_touching_components(&mask);
+        // (a) Right-edge curved rim shadow MUST be dropped
+        assert!(
+            !cleaned.get(99, 15) && !cleaned.get(95, 50) && !cleaned.get(99, 85),
+            "right-edge peripheral rim shadow must be dropped"
+        );
+        // (b) Tall central stroke grazing y == 0 MUST be preserved intact
+        assert!(
+            cleaned.get(49, 0) && cleaned.get(49, 40) && cleaned.get(49, 75),
+            "tall central stroke grazing y == 0 must be preserved"
+        );
+        // (c) Interior radical MUST be preserved
+        assert!(
+            cleaned.get(20, 46) && cleaned.get(32, 46),
+            "interior glyph radical must be preserved"
         );
     }
 

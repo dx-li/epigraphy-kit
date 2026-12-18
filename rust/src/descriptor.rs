@@ -329,6 +329,40 @@ pub fn compute_descriptor_from_canvas(
     compute_descriptor_from_canvas_weighted(thick, cfg, None)
 }
 
+/// Compute the default `5 x 7 x 7 = 245-d` thinned-density (`0.45`) + 4-orientation Sobel HOG
+/// (`0.55`) descriptor directly from a pre-normalized `64×64` 1-px skeleton (`dilate_iters = 1`,
+/// `blur_sigma = 1.4`).
+pub(crate) fn compute_245_from_skeleton(skel: &BinaryMask) -> [f32; DESC_DIM] {
+    let cfg = DescriptorConfig::default();
+    let thick = if cfg.dilate_iters > 0 {
+        dilate_binary_cross(skel, cfg.dilate_iters).to_f32()
+    } else {
+        skel.to_f32()
+    };
+    compute_descriptor_from_canvas(&thick, &cfg)
+}
+
+/// Compute the 5 shift-tolerant (`DEFAULT_SHIFTS`) `245-d` thinned-density + 4-orientation Sobel
+/// HOG descriptors directly from a pre-normalized `64×64` 1-px skeleton.
+pub(crate) fn compute_245_shifts_from_skeleton(skel: &BinaryMask) -> [[f32; DESC_DIM]; 5] {
+    let cfg = DescriptorConfig::default();
+    let thick = if cfg.dilate_iters > 0 {
+        dilate_binary_cross(skel, cfg.dilate_iters).to_f32()
+    } else {
+        skel.to_f32()
+    };
+    let mut out = [[0.0f32; DESC_DIM]; 5];
+    for (dst, &(dy, dx)) in out.iter_mut().zip(DEFAULT_SHIFTS.iter()) {
+        if dy == 0 && dx == 0 {
+            *dst = compute_descriptor_from_canvas(&thick, &cfg);
+        } else {
+            let shifted = shift_f32(&thick, dy, dx);
+            *dst = compute_descriptor_from_canvas(&shifted, &cfg);
+        }
+    }
+    out
+}
+
 /// Compute a full-glyph `245-d` descriptor applying `cfg.top_weight` / `cfg.bot_weight`
 /// spatial row weights to the `7 x 7` grid when custom register weights are configured.
 ///

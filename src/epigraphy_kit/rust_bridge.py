@@ -946,6 +946,207 @@ def isolate_components(
         return json.loads(out_json.read_text(encoding="utf-8"))
 
 
+def build_rust_index(
+    zip_paths: Sequence[PathLike[str] | str],
+    out_path: PathLike[str] | str,
+    *,
+    threads: int = 0,
+    json_out: PathLike[str] | str | None = None,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Build a deflate-compressed `.epidx` (`EPIDX003`) edge index via `epigraphy-rs build-index`.
+
+    Encodes every valid CODH Tensho ZIP glyph in parallel into compact 4-bit quantized
+    multi-scale stroke descriptors (`496 B` Stage-1 coarse signature), a `128 B` `32x32`
+    skeleton bitmap for exact 4-orientation Chamfer, and a `283 B` 24-node stroke graph
+    for Unbalanced Stroke-Graph Fused Gromov-Wasserstein (`U-SG-FGW`) optimal transport.
+    """
+    zips = [str(z) for z in zip_paths]
+    if not zips:
+        raise ValueError("zip_paths must contain at least one CODH ZIP archive")
+    bin_path = _require_rust_binary(rust_bin)
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_build_idx_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "build_index.json")
+        cmd: list[str] = [
+            "build-index",
+            "--zips",
+            *zips,
+            "--out",
+            str(out_path),
+            "--threads",
+            str(int(threads)),
+            "--json-out",
+            str(out_json),
+        ]
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def query_rust_index(
+    index_path: PathLike[str] | str,
+    query_path: PathLike[str] | str | Sequence[PathLike[str] | str],
+    *,
+    top: int | None = None,
+    top_k: int | None = None,
+    max_per_char: int = 2,
+    per_char: int = 0,
+    min_book_freq: int = 0,
+    chars: str | None = None,
+    chars_file: PathLike[str] | str | None = None,
+    expand_variants: bool = False,
+    expected: str | Sequence[str] | None = None,
+    color_query: bool = False,
+    dog: bool = False,
+    dog_sigma_small: float = 1.2,
+    dog_sigma_large: float = 12.0,
+    drop_border_components: bool = False,
+    mirror: bool = False,
+    multi_aspect: bool = True,
+    angles: str | Sequence[float] = "-8,0,8",
+    dedup_identical: bool = True,
+    zscore_books: bool = False,
+    save_mask: PathLike[str] | str | None = None,
+    no_hog245: bool = False,
+    no_topo: bool = False,
+    no_quad: bool = False,
+    no_fgw: bool = False,
+    no_chamfer: bool = False,
+    no_consensus: bool = False,
+    qe: bool = False,
+    krec: bool = False,
+    partial_ot: bool = False,
+    rerank_pool: int = 500,
+    fgw_weight: float = 0.35,
+    chamfer_weight: float = 0.25,
+    consensus_weight: float = 0.02,
+    krec_weight: float = 0.20,
+    threads: int = 0,
+    json_out: PathLike[str] | str | None = None,
+    sheet_out: PathLike[str] | str | None = None,
+    sheet_cols: int = 6,
+    sheet_limit: int | None = None,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Query a prebuilt `.epidx` (`EPIDX003`) binary index via `epigraphy-rs query-index`.
+
+    Accepts either a single query image path (returning the single-query JSON report with
+    ``matches``) or a sequence of 2+ query paths (loading the index once and scoring all
+    queries in parallel, returning a batch JSON report with ``results``).
+    """
+    bin_path = _require_rust_binary(rust_bin)
+    queries = _normalize_query_paths(query_path)
+    expected_spec = _format_expected_spec(expected)
+    angles_spec = _format_angles_spec(angles)
+    effective_top = top if top is not None else top_k
+
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_query_idx_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "query_index.json")
+        cmd: list[str] = [
+            "query-index",
+            "--index",
+            str(index_path),
+        ]
+        for q in queries:
+            cmd.extend(["--query", q])
+        cmd.extend(
+            [
+                "--max-per-char",
+                str(int(max_per_char)),
+                f"--angles={angles_spec}",
+                "--rerank-pool",
+                str(int(rerank_pool)),
+                "--fgw-weight",
+                str(float(fgw_weight)),
+                "--chamfer-weight",
+                str(float(chamfer_weight)),
+                "--consensus-weight",
+                str(float(consensus_weight)),
+                "--krec-weight",
+                str(float(krec_weight)),
+                "--threads",
+                str(int(threads)),
+                "--json-out",
+                str(out_json),
+            ]
+        )
+        if effective_top is not None:
+            cmd.extend(["--top", str(int(effective_top))])
+        elif not (per_char and int(per_char) > 0 and (chars or chars_file)):
+            cmd.extend(["--top", "50"])
+        if per_char and int(per_char) > 0:
+            cmd.extend(["--per-char", str(int(per_char))])
+        if min_book_freq and int(min_book_freq) > 1:
+            cmd.extend(["--min-book-freq", str(int(min_book_freq))])
+        if chars:
+            cmd.extend(["--chars", chars])
+        if chars_file:
+            cmd.extend(["--chars-file", str(chars_file)])
+        if expand_variants:
+            cmd.append("--expand-variants")
+        if expected_spec:
+            cmd.extend(["--expected", expected_spec])
+        if color_query:
+            cmd.append("--color-query")
+        if dog:
+            cmd.extend(
+                [
+                    "--dog",
+                    "--dog-sigma-small",
+                    str(float(dog_sigma_small)),
+                    "--dog-sigma-large",
+                    str(float(dog_sigma_large)),
+                ]
+            )
+        if drop_border_components:
+            cmd.append("--drop-border-components")
+        if mirror:
+            cmd.append("--mirror")
+        if multi_aspect:
+            cmd.append("--multi-aspect")
+        else:
+            cmd.append("--no-multi-aspect")
+        if not dedup_identical:
+            cmd.append("--no-dedup")
+        if zscore_books:
+            cmd.append("--zscore-books")
+        if save_mask is not None:
+            cmd.extend(["--save-mask", str(save_mask)])
+        if no_hog245:
+            cmd.append("--no-hog245")
+        if no_topo:
+            cmd.append("--no-topo")
+        if no_quad:
+            cmd.append("--no-quad")
+        if no_fgw:
+            cmd.append("--no-fgw")
+        if no_chamfer:
+            cmd.append("--no-chamfer")
+        if no_consensus:
+            cmd.append("--no-consensus")
+        if qe:
+            cmd.append("--qe")
+        if krec:
+            cmd.append("--krec")
+        if partial_ot:
+            cmd.append("--partial-ot")
+        if sheet_out is not None:
+            cmd.extend(
+                [
+                    "--sheet-out",
+                    str(sheet_out),
+                    "--sheet-cols",
+                    str(int(sheet_cols)),
+                ]
+            )
+            if sheet_limit is not None:
+                cmd.extend(["--sheet-limit", str(int(sheet_limit))])
+            elif not (per_char and int(per_char) > 0):
+                cmd.extend(["--sheet-limit", "48"])
+
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
 def run_rust_bench(
     n: int = 5000,
     *,

@@ -13,6 +13,11 @@ use epigraphy_core::descriptor::{
     build_query_descriptors, compute_glyph_descriptor, score_candidate, DescriptorConfig,
     MatchMode,
 };
+use epigraphy_core::epidx::{
+    build_epidx_index, query_epidx_index, query_epidx_index_batch, render_index_contact_sheet,
+    render_index_contact_sheets, BuildIndexConfig, QueryIndexConfig, DEFAULT_CHAMFER_WEIGHT,
+    DEFAULT_CONSENSUS_WEIGHT, DEFAULT_FGW_WEIGHT, DEFAULT_KREC_WEIGHT, DEFAULT_RERANK_POOL,
+};
 use epigraphy_core::features::{format_angle_tag, parse_angles};
 use epigraphy_core::ink_trace::{
     compute_ink_darkness_from_path, detect_horizontal_bars, measure_loop_openness,
@@ -724,6 +729,164 @@ enum Commands {
         /// Output path for the tightly cropped Voronoi-isolated PNG (requires `--keep`, `--keep-box`, or `--erase`).
         #[arg(long)]
         iso_out: Option<PathBuf>,
+    },
+
+    /// Build a deflate-compressed edge-ready `.epidx` index (`EPIDX003`) from one or more CODH Tensho ZIP archives.
+    #[command(
+        after_help = "JSON output schema (--json-out):\n  { engine, format, out_path, zip_count, book_count, scanned_entries, valid_entries, filtered_out, elapsed_ms, entries_per_sec, index_bytes, index_mb }"
+    )]
+    BuildIndex {
+        /// One or more CODH Tensho ZIP archives to index in parallel.
+        #[arg(long, num_args = 1.., required = true)]
+        zips: Vec<PathBuf>,
+        /// Output `.epidx` binary index path.
+        #[arg(long, alias = "index", required = true)]
+        out: PathBuf,
+        /// Number of rayon worker threads (0 = all logical cores).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Optional path to write build summary JSON report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+
+    /// Multi-stage training-free query against a `.epidx` binary index (5-shift u4 HOG245 + i4 TopoSignature + 24-node U-SG-FGW + 32x32 Chamfer + Multi-Book Consensus).
+    #[command(
+        after_help = "JSON output schema (--json-out):\n  Single --query: { matches: [{ char, codepoint, book_id, book_name, score, coarse_score, fgw_score, chamfer_score, consensus_boost, hog245_score, angle, mirrored, ... }], expected_rank, ... }\n  Multi  --query: { results: [{ query, query_name, matches: [...], expected_rank, ... }], ... }"
+    )]
+    QueryIndex {
+        /// Path to the prebuilt `.epidx` binary index.
+        #[arg(long, required = true)]
+        index: PathBuf,
+        /// One or more query glyph image paths (repeatable: `--query Q1 --query Q2` or `--query Q1 Q2`).
+        #[arg(long, num_args = 1.., required = true)]
+        query: Vec<PathBuf>,
+        /// Number of top matches to return (default: 50, or all matched_chars * --per-char when --per-char > 0 with --chars).
+        #[arg(long)]
+        top: Option<usize>,
+        /// Maximum variants per Unicode character (0 disables deduplication).
+        #[arg(long, default_value_t = 2)]
+        max_per_char: usize,
+        /// Balanced per-character gallery quota: collect up to K top entries per distinct headword, grouped by character (0 = disabled).
+        #[arg(long, default_value_t = 0)]
+        per_char: usize,
+        /// Filter out entries whose headword appears in fewer than N distinct source books (0 or 1 = disabled).
+        #[arg(long, default_value_t = 0)]
+        min_book_freq: usize,
+        /// Optional target CJK character pool string.
+        #[arg(long)]
+        chars: Option<String>,
+        /// Optional UTF-8 text file containing candidate CJK characters.
+        #[arg(long)]
+        chars_file: Option<PathBuf>,
+        /// Expand --chars / --chars-file using standard CJK orthographic/Kangxi/traditional/simplified variant groups.
+        #[arg(long)]
+        expand_variants: bool,
+        /// Optional expected calibration character to report rank for.
+        #[arg(long)]
+        expected: Option<String>,
+        /// Use min(R,G,B) binarization for vermilion red seal queries.
+        #[arg(long)]
+        color_query: bool,
+        /// Apply Difference-of-Gaussians (DoG) stroke ridge de-pooling to query before thresholding.
+        #[arg(long, alias = "ridge")]
+        dog: bool,
+        /// Small Gaussian sigma for DoG stroke de-pooling (default: 1.2).
+        #[arg(long, default_value_t = 1.2)]
+        dog_sigma_small: f32,
+        /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
+        #[arg(long, default_value_t = 12.0)]
+        dog_sigma_large: f32,
+        /// Drop peripheral 8-connected components touching the query image boundary.
+        #[arg(long)]
+        drop_border_components: bool,
+        /// Score every candidate against both original and horizontally mirrored (`反書`) query.
+        #[arg(long)]
+        mirror: bool,
+        /// Extract both letterbox and aspect-stretched (`0.96×`) query variants (default: true).
+        #[arg(long, conflicts_with = "no_multi_aspect")]
+        multi_aspect: bool,
+        /// Opt out of multi-aspect query normalization (letterbox only).
+        #[arg(long)]
+        no_multi_aspect: bool,
+        /// Comma-separated query rotation angles in degrees (default: `-8,0,8`).
+        #[arg(long, default_value = "-8,0,8", allow_hyphen_values = true)]
+        angles: String,
+        /// Deduplicate identical normalized masks (default: true).
+        #[arg(long, conflicts_with = "no_dedup")]
+        dedup_identical: bool,
+        /// Disable duplicate-glyph deduplication.
+        #[arg(long)]
+        no_dedup: bool,
+        /// Normalize Stage 1 coarse scores per book via z-score (`>= 30` entries per book).
+        #[arg(long)]
+        zscore_books: bool,
+        /// Optional path to save a side-by-side PNG of the preprocessed normalized query mask + 1px skeleton.
+        #[arg(long)]
+        save_mask: Option<PathBuf>,
+        /// Ablation: disable 5-shift-tolerant 245-d thinned-density + 4-orient HOG channel.
+        #[arg(long)]
+        no_hog245: bool,
+        /// Ablation: disable 72-d topological + log-polar invariants.
+        #[arg(long)]
+        no_topo: bool,
+        /// Ablation: disable elastic quadrant & horizontal strip sub-part scores.
+        #[arg(long)]
+        no_quad: bool,
+        /// Ablation: skip Stage 2 U-SG-FGW structural reranking.
+        #[arg(long)]
+        no_fgw: bool,
+        /// Ablation: skip Stage 2 32×32 4-orientation Chamfer contour reranking.
+        #[arg(long)]
+        no_chamfer: bool,
+        /// Ablation: skip Stage 3 Cross-Edition Multi-Book Consensus.
+        #[arg(long)]
+        no_consensus: bool,
+        /// Opt-in ablation: enable alpha-QE query expansion (default: false).
+        #[arg(long, conflicts_with = "no_qe")]
+        qe: bool,
+        /// Disable alpha-QE query expansion (default; kept for ablation script compatibility).
+        #[arg(long)]
+        no_qe: bool,
+        /// Opt-in ablation: enable k-Reciprocal Jaccard corpus-manifold reranking (default: false).
+        #[arg(long, conflicts_with = "no_krec")]
+        krec: bool,
+        /// Disable k-Reciprocal Jaccard reranking (default; kept for ablation script compatibility).
+        #[arg(long)]
+        no_krec: bool,
+        /// Enable asymmetric partial U-SG-FGW (`tau_q = 0.65, tau_c = 0.14`) for sub-glyph queries.
+        #[arg(long)]
+        partial_ot: bool,
+        /// Top-M candidate pool size forwarded from Stage 1 to Stage 2 & Stage 3 reranking (default: 500).
+        #[arg(long, default_value_t = DEFAULT_RERANK_POOL)]
+        rerank_pool: usize,
+        /// Blend weight in `[0.0, 1.0]` for Stage 2 U-SG-FGW structural similarity (default: 0.35).
+        #[arg(long, default_value_t = DEFAULT_FGW_WEIGHT)]
+        fgw_weight: f32,
+        /// Blend weight in `[0.0, 1.0]` for Stage 2 4-orientation Chamfer similarity (default: 0.25).
+        #[arg(long, default_value_t = DEFAULT_CHAMFER_WEIGHT)]
+        chamfer_weight: f32,
+        /// Weight in `[0.0, 1.0]` for Stage 3 Cross-Edition Multi-Book Consensus boost (default: 0.02).
+        #[arg(long, default_value_t = DEFAULT_CONSENSUS_WEIGHT)]
+        consensus_weight: f32,
+        /// Blend weight in `[0.0, 1.0]` for opt-in k-Reciprocal Jaccard similarity (default: 0.20).
+        #[arg(long, default_value_t = DEFAULT_KREC_WEIGHT)]
+        krec_weight: f32,
+        /// Number of rayon worker threads (0 = all logical cores).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Optional path to write JSON match report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Optional path to write visual contact-sheet PNG.
+        #[arg(long)]
+        sheet_out: Option<PathBuf>,
+        /// Number of columns in `--sheet-out` contact sheet (default: 6).
+        #[arg(long, default_value_t = 6)]
+        sheet_cols: usize,
+        /// Maximum hits to render in `--sheet-out` contact sheet (default: 48, or all selected hits when --per-char > 0).
+        #[arg(long)]
+        sheet_limit: Option<usize>,
     },
 
     /// Built-in offline synthetic benchmark reporting single- and multi-threaded glyphs/sec.
@@ -2157,6 +2320,259 @@ fn main() -> Result<()> {
             if let Some(jp) = &json_out {
                 write_json(jp, &report)?;
                 println!("Saved components JSON -> {}", jp.display());
+            }
+        }
+
+        Commands::BuildIndex {
+            zips,
+            out,
+            threads,
+            json_out,
+        } => {
+            configure_rayon_threads(threads);
+            let cfg = BuildIndexConfig::default();
+            let report = build_epidx_index(&zips, &out, &cfg)?;
+            println!(
+                "Built {} index -> {} ({} valid / {} scanned, {} filtered, {} books) in {:.1} ms ({:.1} entries/sec, {:.2} MB)",
+                report.format,
+                report.out_path,
+                report.valid_entries,
+                report.scanned_entries,
+                report.filtered_out,
+                report.book_count,
+                report.elapsed_ms,
+                report.entries_per_sec,
+                report.index_mb
+            );
+            if let Some(jp) = &json_out {
+                write_json(jp, &report)?;
+                println!("Saved build-index JSON -> {}", jp.display());
+            }
+        }
+
+        Commands::QueryIndex {
+            index,
+            query,
+            top,
+            max_per_char,
+            per_char,
+            min_book_freq,
+            chars,
+            chars_file,
+            expand_variants,
+            expected,
+            color_query,
+            dog,
+            dog_sigma_small,
+            dog_sigma_large,
+            drop_border_components,
+            mirror,
+            multi_aspect,
+            no_multi_aspect,
+            angles,
+            dedup_identical,
+            no_dedup,
+            zscore_books,
+            save_mask,
+            no_hog245,
+            no_topo,
+            no_quad,
+            no_fgw,
+            no_chamfer,
+            no_consensus,
+            qe,
+            no_qe,
+            krec,
+            no_krec,
+            partial_ot,
+            rerank_pool,
+            fgw_weight,
+            chamfer_weight,
+            consensus_weight,
+            krec_weight,
+            threads,
+            json_out,
+            sheet_out,
+            sheet_cols,
+            sheet_limit,
+        } => {
+            configure_rayon_threads(threads);
+            let _ = (dedup_identical, multi_aspect, no_qe, no_krec);
+            let pool = load_char_pool(chars.as_deref(), chars_file.as_deref(), expand_variants)?;
+            let parsed_angles = parse_angles(&angles)?;
+            let effective_top = match top {
+                Some(t) => t,
+                None if per_char > 0 && pool.is_some() => 0,
+                None => 50,
+            };
+            let effective_sheet_limit = match sheet_limit {
+                Some(lim) => lim,
+                None if per_char > 0 => 0,
+                None => 48,
+            };
+            let cfg = QueryIndexConfig {
+                top_k: effective_top,
+                max_per_char,
+                per_char,
+                min_book_freq,
+                color_query,
+                mirror,
+                multi_aspect: !no_multi_aspect,
+                angles: parsed_angles,
+                dedup_identical: !no_dedup,
+                zscore_books,
+                save_mask,
+                no_hog245,
+                no_topo,
+                no_quad,
+                no_fgw,
+                no_chamfer,
+                no_consensus,
+                qe,
+                krec,
+                partial_ot,
+                rerank_pool,
+                fgw_weight,
+                chamfer_weight,
+                consensus_weight,
+                krec_weight,
+                preprocess: PreprocessConfig {
+                    dog,
+                    dog_sigma_small,
+                    dog_sigma_large,
+                    drop_border_components,
+                },
+                ..Default::default()
+            };
+
+            if query.len() == 1 {
+                let single_query = &query[0];
+                let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
+                let report =
+                    query_epidx_index(&index, single_query, pool.as_ref(), expected_ch, &cfg)?;
+                if report.min_book_freq > 1 {
+                    println!(
+                        "min_book_freq={} -> kept {}/{} entries across {} headwords",
+                        report.min_book_freq,
+                        report.active_entries,
+                        report.entries_before_freq_filter,
+                        report.headwords_kept
+                    );
+                }
+                println!(
+                    "Queried {}/{} indexed glyphs in {:.2} ms (load {:.1} ms, total {:.1} ms) [multi_aspect={}, hog245={}, fgw={}, chamfer={}, consensus={}, qe={}, krec={}, topo={}, quad={}, partial_ot={}, pool={}]",
+                    report.active_entries,
+                    report.indexed_entries,
+                    report.query_ms,
+                    report.load_ms,
+                    report.elapsed_ms,
+                    report.multi_aspect,
+                    !report.no_hog245,
+                    !report.no_fgw,
+                    !report.no_chamfer,
+                    !report.no_consensus,
+                    report.qe,
+                    report.krec,
+                    !report.no_topo,
+                    !report.no_quad,
+                    report.partial_ot,
+                    report.rerank_pool
+                );
+                for (rank, h) in report.matches.iter().take(12).enumerate() {
+                    let mir_tag = if h.mirrored { " [M]" } else { "" };
+                    let ang_tag = format_angle_tag(h.angle);
+                    let fgw_tag = h
+                        .fgw_score
+                        .map(|v| format!(" fgw={v:.3}"))
+                        .unwrap_or_default();
+                    let cham_tag = h
+                        .chamfer_score
+                        .map(|v| format!(" cham={v:.3}"))
+                        .unwrap_or_default();
+                    let cons_tag = h
+                        .consensus_boost
+                        .map(|v| format!(" cons={v:+.3}"))
+                        .unwrap_or_default();
+                    let krec_tag = h
+                        .krec_score
+                        .map(|v| format!(" krec={v:.3}"))
+                        .unwrap_or_default();
+                    println!(
+                        "  #{:2} {} ({}) [{}] score={:.4}{}{} (coarse={:.3}{}{}{}{})",
+                        rank + 1,
+                        h.char,
+                        h.codepoint,
+                        h.book_name,
+                        h.score,
+                        mir_tag,
+                        ang_tag,
+                        h.coarse_score,
+                        fgw_tag,
+                        cham_tag,
+                        cons_tag,
+                        krec_tag
+                    );
+                }
+                if let Some(exp) = &report.expected_rank {
+                    println!(
+                        "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4} [{}]",
+                        exp.char,
+                        exp.codepoint,
+                        exp.distinct_char_rank,
+                        exp.raw_rank,
+                        exp.score,
+                        exp.book_name
+                    );
+                }
+                if let Some(jp) = &json_out {
+                    write_json(jp, &report)?;
+                    println!("Saved JSON report -> {}", jp.display());
+                }
+                if let Some(sp) = &sheet_out {
+                    let slice = if effective_sheet_limit > 0 {
+                        &report.matches[..report.matches.len().min(effective_sheet_limit)]
+                    } else {
+                        &report.matches[..]
+                    };
+                    render_index_contact_sheet(single_query, slice, sp, sheet_cols)?;
+                    println!("Saved contact sheet -> {}", sp.display());
+                }
+            } else {
+                let expected_chars = parse_expected_chars(expected.as_deref(), query.len());
+                let report = query_epidx_index_batch(
+                    &index,
+                    &query,
+                    pool.as_ref(),
+                    &expected_chars,
+                    &cfg,
+                )?;
+                let ms_per_q = report.query_ms / (report.results.len().max(1) as f64);
+                println!(
+                    "Batch-queried {} queries over {}/{} indexed glyphs in {:.1} ms ({:.2} ms/query, load {:.1} ms)",
+                    report.results.len(),
+                    report.active_entries,
+                    report.indexed_entries,
+                    report.query_ms,
+                    ms_per_q,
+                    report.load_ms
+                );
+                for qr in &report.results {
+                    if let Some(top1) = qr.matches.first() {
+                        println!(
+                            "  [{}] #1 {} ({}) [{}] score={:.4}",
+                            qr.query_name, top1.char, top1.codepoint, top1.book_name, top1.score
+                        );
+                    }
+                }
+                if let Some(jp) = &json_out {
+                    write_json(jp, &report)?;
+                    println!("Saved batch JSON report -> {}", jp.display());
+                }
+                if let Some(sp) = &sheet_out {
+                    let written =
+                        render_index_contact_sheets(&report, sp, sheet_cols, effective_sheet_limit)?;
+                    println!("Saved {} contact sheet(s)", written.len());
+                }
             }
         }
 

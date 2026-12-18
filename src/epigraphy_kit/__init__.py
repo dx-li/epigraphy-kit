@@ -83,11 +83,13 @@ from epigraphy_kit.preprocess import (
 )
 from epigraphy_kit.rust_bridge import (
     ENV_RUST_BIN,
+    build_rust_index,
     extract_components,
     find_rust_binary,
     has_rust_engine,
     isolate_components,
     match_parts_codh,
+    query_rust_index,
     run_rust_bench,
     run_rust_match_codh,
     run_rust_match_parts,
@@ -146,7 +148,7 @@ from epigraphy_kit.woodblock_scan import (
     scan_woodblock_pages,
 )
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 __all__ = [
     "__version__",
@@ -208,6 +210,7 @@ __all__ = [
     "build_ink_trace_sheet",
     "build_multiscale_templates",
     "build_overlay_comparison_sheet",
+    "build_rust_index",
     "build_split_register_sheet",
     "build_woodblock_sheet",
     "calibrate_page",
@@ -244,6 +247,7 @@ __all__ = [
     "parse_ids_tree",
     "parse_page_spec",
     "prepare_thinned_strokes",
+    "query_rust_index",
     "rank_overlay_codh",
     "rank_overlay_folder",
     "rank_page_cooccurrence",

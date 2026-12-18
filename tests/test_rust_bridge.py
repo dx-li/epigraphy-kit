@@ -1667,6 +1667,175 @@ def test_rust_bridge_v014_border_drop_close_keep_box_and_parts_presets(tmp_path:
     assert parts_out["matches"][0]["char"] == "富"
 
 
+def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    import epigraphy_kit
+
+    # Top-level re-exports
+    assert epigraphy_kit.build_rust_index is rust_bridge.build_rust_index
+    assert epigraphy_kit.query_rust_index is rust_bridge.query_rust_index
+
+    with pytest.raises(ValueError, match="zip_paths"):
+        rust_bridge.build_rust_index([], tmp_path / "empty.epidx")
+
+    if not rust_bridge.has_rust_engine():
+        pytest.skip("compiled epigraphy-rs binary not available")
+
+    def _draw_glyph_bytes(kind: str, border_shadow: bool = False) -> bytes:
+        g = np.full((96, 96), 240, dtype=np.uint8)
+        if kind == "frame_cross":
+            # Distinct outer box + inner cross (rich holes + junctions)
+            g[18:22, 18:78] = 20
+            g[74:78, 18:78] = 20
+            g[18:78, 18:22] = 20
+            g[18:78, 74:78] = 20
+            g[46:50, 22:74] = 20
+            g[22:74, 46:50] = 20
+        elif kind == "three_bars":
+            # Three horizontal bars + vertical spine
+            for y in (22, 46, 70):
+                g[y : y + 4, 20:76] = 20
+            g[22:74, 46:50] = 20
+        elif kind == "double_col":
+            # Two vertical columns + top cap
+            g[20:24, 20:76] = 20
+            g[20:78, 28:32] = 20
+            g[20:78, 64:68] = 20
+        else:
+            # Diagonal X-like shape
+            for i in range(20, 76):
+                g[i - 1 : i + 2, i - 1 : i + 2] = 20
+                g[i - 1 : i + 2, 95 - i - 1 : 95 - i + 2] = 20
+        if border_shadow:
+            # Heavy peripheral border rim shadow along top & left edges
+            g[0:9, 0:96] = 15
+            g[0:96, 0:9] = 15
+        buf = io.BytesIO()
+        Image.fromarray(g, mode="L").save(buf, format="PNG")
+        return buf.getvalue()
+
+    # Build two disjoint synthetic CODH ZIPs (two books) so multi-book consensus & min_book_freq exercise cleanly
+    z1 = tmp_path / "TE00001_v015.zip"
+    z2 = tmp_path / "TE00005_v015.zip"
+    with zipfile.ZipFile(z1, "w") as zf:
+        zf.writestr("TE00001/characters/U+7530/001.png", _draw_glyph_bytes("frame_cross"))  # 田
+        zf.writestr("TE00001/characters/U+738B/002.png", _draw_glyph_bytes("three_bars"))  # 王
+        zf.writestr("TE00001/characters/U+9580/003.png", _draw_glyph_bytes("double_col"))  # 門
+        zf.writestr("TE00001/characters/U+4E42/004.png", _draw_glyph_bytes("diag_x"))  # 乂
+    with zipfile.ZipFile(z2, "w") as zf:
+        zf.writestr("TE00005/characters/U+7530/005.png", _draw_glyph_bytes("frame_cross"))  # 田
+        zf.writestr("TE00005/characters/U+738B/006.png", _draw_glyph_bytes("three_bars"))  # 王
+        zf.writestr("TE00005/characters/U+5BF6/007.png", _draw_glyph_bytes("double_col"))  # 寶
+
+    idx_path = tmp_path / "corpus_v015.epidx"
+    build_rep = rust_bridge.build_rust_index([z1, z2], idx_path, threads=2)
+    assert idx_path.is_file()
+    assert build_rep["format"] == "EPIDX003"
+    assert build_rep["book_count"] == 2
+    assert build_rep["valid_entries"] == 7
+
+    q_clean = tmp_path / "q_clean.png"
+    q_clean.write_bytes(_draw_glyph_bytes("frame_cross"))
+    q_bars = tmp_path / "q_bars.png"
+    q_bars.write_bytes(_draw_glyph_bytes("three_bars"))
+    q_rim = tmp_path / "q_rim.png"
+    q_rim.write_bytes(_draw_glyph_bytes("frame_cross", border_shadow=True))
+
+    # 1. Single-query full EPIDX003 search with sheet_out + save_mask + expected
+    sheet_path = tmp_path / "epidx_sheet.png"
+    mask_path = tmp_path / "epidx_mask.png"
+    res = rust_bridge.query_rust_index(
+        idx_path,
+        q_clean,
+        top=10,
+        max_per_char=2,
+        expected="田",
+        angles="-8,0,8",
+        multi_aspect=True,
+        rerank_pool=50,
+        fgw_weight=0.35,
+        chamfer_weight=0.25,
+        consensus_weight=0.02,
+        zscore_books=True,
+        save_mask=mask_path,
+        sheet_out=sheet_path,
+        threads=2,
+    )
+    assert res["matches"][0]["char"] == "田"
+    assert res["expected_rank"]["distinct_char_rank"] == 1
+    assert res["matches"][0]["fgw_score"] is not None
+    assert res["matches"][0]["chamfer_score"] is not None
+    assert sheet_path.is_file()
+    assert mask_path.is_file()
+
+    # 2. Peripheral --drop-border-components strips heavy rim shadow and still retrieves 田 #1
+    res_rim = rust_bridge.query_rust_index(
+        idx_path,
+        q_rim,
+        top=10,
+        drop_border_components=True,
+        dog=True,
+        angles="0",
+        threads=2,
+    )
+    assert res_rim["matches"][0]["char"] == "田"
+
+    # 3. Ablation flags, partial_ot, min_book_freq, chars + expand_variants + per_char
+    res_abl = rust_bridge.query_rust_index(
+        idx_path,
+        q_bars,
+        top=10,
+        min_book_freq=2,
+        no_hog245=True,
+        no_topo=True,
+        no_quad=True,
+        no_fgw=True,
+        no_chamfer=True,
+        no_consensus=True,
+        multi_aspect=False,
+        angles="0",
+        threads=2,
+    )
+    assert res_abl["min_book_freq"] == 2
+    assert res_abl["no_hog245"] is True
+    assert res_abl["no_fgw"] is True
+    assert res_abl["no_chamfer"] is True
+    assert res_abl["no_consensus"] is True
+    assert res_abl["multi_aspect"] is False
+    assert all(m["char"] in {"田", "王"} for m in res_abl["matches"])
+
+    res_var = rust_bridge.query_rust_index(
+        idx_path,
+        q_clean,
+        chars="宝田",
+        expand_variants=True,
+        per_char=2,
+        partial_ot=True,
+        dedup_identical=False,
+        angles="0",
+        threads=2,
+    )
+    assert res_var["partial_ot"] is True
+    assert res_var["per_char"] == 2
+    assert {m["char"] for m in res_var["matches"]} == {"田", "寶"}
+
+    # 4. Multi-query batch mode
+    batch_res = rust_bridge.query_rust_index(
+        idx_path,
+        [q_clean, q_bars],
+        top=5,
+        angles="0",
+        threads=2,
+    )
+    assert "results" in batch_res
+    assert len(batch_res["results"]) == 2
+    assert batch_res["results"][0]["matches"][0]["char"] == "田"
+    assert batch_res["results"][1]["matches"][0]["char"] == "王"
+
+
+
 
 
 

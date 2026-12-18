@@ -8,12 +8,16 @@
 pub mod codh;
 pub mod components;
 pub mod descriptor;
+pub mod epidx;
 pub mod features;
+pub mod fgw;
 pub mod ink_trace;
 pub mod parts;
 pub mod preprocess;
+pub mod rerank;
 pub mod segment;
 pub mod sheet;
+pub mod topo;
 pub mod variants;
 pub mod window_scan;
 

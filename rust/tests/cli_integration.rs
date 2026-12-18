@@ -2592,3 +2592,256 @@ fn test_cli_v014_border_drop_close_keep_box_parts_preset_and_help_schema() {
         assert_eq!(pdata["matches"][0]["char"], "德");
     }
 }
+
+#[test]
+fn test_cli_v015_build_index_and_query_index_end_to_end() {
+    let dir = tempdir().unwrap();
+
+    // Verify --help for build-index and query-index
+    for &(subcmd, needle) in &[
+        ("build-index", "entries_per_sec"),
+        ("query-index", "coarse_score, fgw_score, chamfer_score, consensus_boost"),
+    ] {
+        let out = Command::new(epigraphy_bin())
+            .args([subcmd, "--help"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.contains(needle),
+            "{subcmd} --help missing expected text `{needle}`:\n{txt}"
+        );
+    }
+
+    let make_glyph = |kind: &str| -> Vec<u8> {
+        let mut im = RgbImage::from_pixel(64, 64, Rgb([244, 240, 232]));
+        let ink = Rgb([20, 20, 20]);
+        match kind {
+            "grid4" => {
+                for y in 8..56 {
+                    for x in 10..14 {
+                        im.put_pixel(x, y, ink);
+                    }
+                    for x in 50..54 {
+                        im.put_pixel(x, y, ink);
+                    }
+                    for x in 30..34 {
+                        im.put_pixel(x, y, ink);
+                    }
+                }
+                for x in 10..54 {
+                    for y in 8..12 {
+                        im.put_pixel(x, y, ink);
+                    }
+                    for y in 30..34 {
+                        im.put_pixel(x, y, ink);
+                    }
+                    for y in 52..56 {
+                        im.put_pixel(x, y, ink);
+                    }
+                }
+            }
+            "cross_x" => {
+                for i in 10..54 {
+                    for d in 0..4 {
+                        im.put_pixel(i + d, i, ink);
+                        im.put_pixel(63 - i - d, i, ink);
+                    }
+                }
+            }
+            _ => {
+                for y in 10..14 {
+                    for x in 12..52 {
+                        im.put_pixel(x, y, ink);
+                    }
+                }
+                for y in 10..54 {
+                    for x in 30..34 {
+                        im.put_pixel(x, y, ink);
+                    }
+                }
+                for y in 50..54 {
+                    for x in 12..52 {
+                        im.put_pixel(x, y, ink);
+                    }
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(im)
+            .write_to(&mut Cursor::new(&mut buf), ImageOutputFormat::Png)
+            .unwrap();
+        buf
+    };
+
+    let zip_path = dir.path().join("TE00039.zip");
+    {
+        let f = File::create(&zip_path).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        zw.start_file("TE00039/characters/U+7530/001.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph("grid4")).unwrap();
+        zw.start_file("TE00039/characters/U+4E42/002.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph("cross_x")).unwrap();
+        zw.start_file("TE00039/characters/U+5DE5/003.png", opts)
+            .unwrap();
+        zw.write_all(&make_glyph("i_bar")).unwrap();
+        zw.finish().unwrap();
+    }
+
+    // 1. Build .epidx index
+    let idx_path = dir.path().join("synth.epidx");
+    let build_json = dir.path().join("build.json");
+    let out_b = Command::new(epigraphy_bin())
+        .args([
+            "build-index",
+            "--zips",
+            zip_path.to_str().unwrap(),
+            "--out",
+            idx_path.to_str().unwrap(),
+            "--json-out",
+            build_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_b.status.success(),
+        "build-index failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert!(idx_path.exists());
+    let bdata: Value = serde_json::from_str(&std::fs::read_to_string(&build_json).unwrap()).unwrap();
+    assert_eq!(bdata["format"], "EPIDX003");
+    assert_eq!(bdata["valid_entries"], 3);
+
+    // 2. Single-query query-index with contact sheet + expected rank
+    let q1 = dir.path().join("q_grid4.png");
+    let q2 = dir.path().join("q_cross.png");
+    std::fs::write(&q1, make_glyph("grid4")).unwrap();
+    std::fs::write(&q2, make_glyph("cross_x")).unwrap();
+
+    let q_json = dir.path().join("query_single.json");
+    let q_sheet = dir.path().join("query_sheet.png");
+    let out_q = Command::new(epigraphy_bin())
+        .args([
+            "query-index",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--query",
+            q1.to_str().unwrap(),
+            "--expected",
+            "田",
+            "--angles",
+            "-8,0,8",
+            "--top",
+            "5",
+            "--json-out",
+            q_json.to_str().unwrap(),
+            "--sheet-out",
+            q_sheet.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_q.status.success(),
+        "query-index single failed: {}",
+        String::from_utf8_lossy(&out_q.stderr)
+    );
+    assert!(q_sheet.exists());
+    let qdata: Value = serde_json::from_str(&std::fs::read_to_string(&q_json).unwrap()).unwrap();
+    assert_eq!(qdata["multi_aspect"], true);
+    assert_eq!(qdata["no_hog245"], false);
+    assert_eq!(qdata["rerank_pool"], 500);
+    assert!((qdata["fgw_weight"].as_f64().unwrap() - 0.35).abs() < 1e-4);
+    assert!((qdata["chamfer_weight"].as_f64().unwrap() - 0.25).abs() < 1e-4);
+    assert!((qdata["consensus_weight"].as_f64().unwrap() - 0.02).abs() < 1e-4);
+    assert_eq!(qdata["qe"], false);
+    assert_eq!(qdata["krec"], false);
+    assert_eq!(qdata["matches"][0]["char"], "田");
+    assert_eq!(qdata["matches"][0]["codepoint"], "U+7530");
+    assert_eq!(qdata["matches"][0]["book_name"], "説文解字");
+    assert!(qdata["matches"][0]["hog245_score"].as_f64().unwrap() > 0.90);
+    assert!(qdata["matches"][0]["fgw_score"].as_f64().unwrap() > 0.90);
+    assert!(qdata["matches"][0]["chamfer_score"].as_f64().unwrap() > 0.90);
+    assert!(qdata["matches"][0]["consensus_boost"].is_number());
+    assert!(qdata["matches"][0].get("krec_score").is_none());
+    assert_eq!(qdata["expected_rank"]["rank"], 1);
+
+    // 3. Multi-query batch query-index + ablation flags
+    let bq_json = dir.path().join("query_batch.json");
+    let out_bq = Command::new(epigraphy_bin())
+        .args([
+            "query-index",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--query",
+            q1.to_str().unwrap(),
+            q2.to_str().unwrap(),
+            "--no-multi-aspect",
+            "--no-hog245",
+            "--no-fgw",
+            "--no-chamfer",
+            "--no-consensus",
+            "--top",
+            "3",
+            "--json-out",
+            bq_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_bq.status.success(),
+        "query-index batch failed: {}",
+        String::from_utf8_lossy(&out_bq.stderr)
+    );
+    let bqdata: Value = serde_json::from_str(&std::fs::read_to_string(&bq_json).unwrap()).unwrap();
+    assert_eq!(bqdata["multi_aspect"], false);
+    assert_eq!(bqdata["no_hog245"], true);
+    let results = bqdata["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["matches"][0]["char"], "田");
+    assert_eq!(results[1]["matches"][0]["char"], "乂");
+    assert!(results[0]["matches"][0].get("hog245_score").is_none());
+    assert!(results[0]["matches"][0].get("fgw_score").is_none());
+    assert!(results[0]["matches"][0].get("chamfer_score").is_none());
+    assert!(results[0]["matches"][0].get("consensus_boost").is_none());
+    assert!(results[0]["matches"][0].get("krec_score").is_none());
+
+    // 4. Opt-in --qe and --krec ablation flags
+    let opt_json = dir.path().join("query_opt.json");
+    let out_opt = Command::new(epigraphy_bin())
+        .args([
+            "query-index",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--query",
+            q1.to_str().unwrap(),
+            "--qe",
+            "--krec",
+            "--chamfer-weight",
+            "0.22",
+            "--fgw-weight",
+            "0.38",
+            "--consensus-weight",
+            "0.055",
+            "--top",
+            "3",
+            "--json-out",
+            opt_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_opt.status.success(),
+        "query-index opt-in qe/krec failed: {}",
+        String::from_utf8_lossy(&out_opt.stderr)
+    );
+    let optdata: Value = serde_json::from_str(&std::fs::read_to_string(&opt_json).unwrap()).unwrap();
+    assert_eq!(optdata["qe"], true);
+    assert_eq!(optdata["krec"], true);
+    assert_eq!(optdata["matches"][0]["char"], "田");
+    assert!(optdata["matches"][0]["krec_score"].is_number());
+}

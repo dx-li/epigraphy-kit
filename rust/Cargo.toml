@@ -1,6 +1,6 @@
 [package]
 name = "epigraphy-rs"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 rust-version = "1.78"
 license = "MIT"
@@ -21,6 +21,7 @@ clap = { version = "=4.5.4", features = ["derive"] }
 clap_builder = "=4.5.2"
 clap_derive = "=4.5.4"
 clap_lex = "=0.7.0"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 image = { version = "=0.24.9", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 rayon = "=1.10.0"
 rayon-core = "=1.12.1"

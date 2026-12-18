@@ -64,11 +64,15 @@ def _make_nested_arch_array(
 
 
 def test_public_exports_and_version() -> None:
-    assert epigraphy_kit.__version__ == "0.14.0"
+    assert epigraphy_kit.__version__ == "0.15.0"
     assert hasattr(epigraphy_kit, "extract_components")
     assert hasattr(epigraphy_kit, "isolate_components")
+    assert hasattr(epigraphy_kit, "build_rust_index")
+    assert hasattr(epigraphy_kit, "query_rust_index")
     assert epigraphy_kit.extract_components is rust_bridge.extract_components
     assert epigraphy_kit.isolate_components is rust_bridge.isolate_components
+    assert epigraphy_kit.build_rust_index is rust_bridge.build_rust_index
+    assert epigraphy_kit.query_rust_index is rust_bridge.query_rust_index
 
 
 def test_isolate_components_validates_keep_erase_args(tmp_path: Path) -> None:
