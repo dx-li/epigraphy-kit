@@ -405,7 +405,37 @@ epigraphy-rs match-parts \
   --sheet-out parts_robust.png
 ```
 
-### 15. Offline Rust vs. Python synthetic benchmark (`rust-bench`)
+### 15. Topological ink-component inspection & Voronoi isolation (`components`, v0.10.0+)
+
+When archaic seal or bronze characters contain **nested or interlocking radicals** (e.g., an inner radical tucked inside an outer arch or surround), simple horizontal Y-band slicing chops connected strokes in half. `epigraphy-rs components` (and Python `epigraphy_kit.extract_components` / `epigraphy_kit.isolate_components`) extracts 8-connected ink components (auto-Otsu or `--threshold`, optional vermilion `--color-ink`, optional repeatable `--cut-line` bridge cuts such as `h:475:0:760` or `v:600:0:400`), renders a color-coded component map PNG with `C1`, `C2`, ... badges (`--map-out`), and performs **Voronoi halo-preserving surgical isolation** (`--keep` or `--erase`) using exact linear-time 2D Euclidean distance transforms—replacing only pixels closer to erased components within `--halo-radius` with the border-median background RGB while leaving 100% of the kept component's natural grayscale/color ink and soft stroke edges untouched:
+
+```bash
+# 1. Inspect connected components, render C1/C2/... color map + JSON metadata
+epigraphy-rs components \
+  --image crops/compound_glyph.png \
+  --min-area 20 \
+  --cut-line h:475:0:760 \
+  --map-out comp_map.png \
+  --json-out comp_info.json
+
+# 2. Surgically isolate component(s) C2 and C5 with Voronoi halo preservation
+epigraphy-rs components \
+  --image crops/compound_glyph.png \
+  --cut-line h:475:0:760 \
+  --keep 2,5 \
+  --halo-radius 45 \
+  --pad 40 \
+  --iso-out isolated_radical.png \
+  --json-out isolated_radical.json
+
+# Or erase a single interfering component (e.g. C3) while keeping everything else
+epigraphy-rs components \
+  --image crops/compound_glyph.png \
+  --erase 3 \
+  --iso-out without_c3.png
+```
+
+### 16. Offline Rust vs. Python synthetic benchmark (`rust-bench`)
 
 ```bash
 epigraphy-kit rust-bench --n 5000 --compare-python --json-out bench.json
@@ -478,11 +508,13 @@ rust/                                   # High-performance Rust compute engine (
 │   ├── preprocess.rs                   # min(R,G,B) vermilion ink, fast O(1) box-Gaussian bg, Zhang-Suen & Guo-Hall thinning
 │   ├── descriptor.rs                   # 4-orientation Sobel HOG + thinned density 5×7×7 (245-d) + mirror + row-weighted scoring
 │   ├── codh.rs                         # Parallel rayon CODH Tensho ZIP scanner, blob/sliver filter, mirror/weights & contact sheets
+│   ├── components.rs                   # Topological 8-connected ink-component inspection, bridge cuts, exact 2D EDT & Voronoi isolation
 │   ├── ink_trace.rs                    # Native-pixel ink darkness, 5-band contour PNG, Dijkstra maximin continuity, loop & crossbar forensics
+│   ├── parts.rs                        # Multi-part / sub-component CODH segment matching with sliding alignment & robust aggregation
 │   ├── segment.rs                      # Run-length grid-line removal, dilation, 8-connected components & batch 4-orient matching
 │   ├── sheet.rs                        # Dependency-free 5×7 ASCII bitmap contact-sheet PNG renderer (CODH, segment-scan, window-scan)
 │   ├── window_scan.rs                  # 2D integral-image multi-scale sliding-window matcher, O(1) fill/border gating & IoU NMS
-│   └── main.rs                         # `epigraphy-rs` CLI (match-codh, trace-ink, segment-scan, window-scan, bench)
+│   └── main.rs                         # `epigraphy-rs` CLI (match-codh, match-parts, components, trace-ink, segment-scan, window-scan, bench)
 └── tests/cli_integration.rs            # End-to-end offline Rust CLI integration tests
 
 src/epigraphy_kit/

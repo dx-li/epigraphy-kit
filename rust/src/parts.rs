@@ -261,10 +261,10 @@ pub fn aggregate_part_scores(
     }
 
     let mut active: Vec<(usize, f32, f32)> = Vec::with_capacity(n);
-    for i in 0..n {
+    for (i, &score) in part_scores.iter().enumerate() {
         let w = part_weights.get(i).copied().unwrap_or(1.0).max(0.0);
         if w > 0.0 {
-            active.push((i, part_scores[i], w));
+            active.push((i, score, w));
         }
     }
     if active.is_empty() {

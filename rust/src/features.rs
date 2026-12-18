@@ -128,7 +128,7 @@ pub fn rotate_binary_mask(mask: &BinaryMask, angle_deg: f32) -> BinaryMask {
     for y in 0..out_h {
         let dy = y as f32 - dcy;
         let dst_row = &mut rotated.data[y * out_w..(y + 1) * out_w];
-        for x in 0..out_w {
+        for (x, dst_px) in dst_row.iter_mut().enumerate() {
             let dx = x as f32 - dcx;
             // Inverse of CCW rotation in image coordinates (x right, y down)
             let sx = scx + dx * cos_t - dy * sin_t;
@@ -162,7 +162,7 @@ pub fn rotate_binary_mask(mask: &BinaryMask, angle_deg: f32) -> BinaryMask {
             let bot = v01 + (v11 - v01) * fx;
             let val = top + (bot - top) * fy;
             if val >= 0.45 {
-                dst_row[x] = 1;
+                *dst_px = 1;
             }
         }
     }
@@ -373,8 +373,8 @@ impl ChamferGrid {
                 let max_v = h_vote.max(d45_vote).max(v_vote).max(d135_vote);
                 let tie_count = votes.iter().filter(|&&v| v == max_v).count();
                 if tie_count <= 2 {
-                    for bin in 0..CHAMFER_BINS {
-                        if votes[bin] == max_v {
+                    for (bin, &vote) in votes.iter().enumerate() {
+                        if vote == max_v {
                             self.dist[bin][dst_idx] = 0;
                         }
                     }
@@ -411,8 +411,8 @@ impl ChamferGrid {
         // Defensive fallback for degenerate isolated single-pixel masks
         if !any_oriented {
             let mut len = 0usize;
-            for idx in 0..CHAMFER_LEN {
-                if unique_occ[idx] != 0 {
+            for (idx, &occ) in unique_occ.iter().enumerate() {
+                if occ != 0 {
                     self.dist[0][idx] = 0;
                     self.fg_indices[0][len] = idx as u16;
                     len += 1;

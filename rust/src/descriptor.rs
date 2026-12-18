@@ -1197,7 +1197,7 @@ mod tests {
         let mut narrow = BinaryMask::zeros(64, 64);
         for y in 4..60 {
             for x in 26..38 {
-                if y < 8 || y >= 56 || x < 29 || x >= 35 {
+                if !(8..56).contains(&y) || !(29..35).contains(&x) {
                     narrow.set(x, y, true);
                 }
             }
@@ -1205,7 +1205,7 @@ mod tests {
         let mut wide = BinaryMask::zeros(64, 64);
         for y in 6..58 {
             for x in 6..58 {
-                if y < 10 || y >= 54 || x < 10 || x >= 54 {
+                if !(10..54).contains(&y) || !(10..54).contains(&x) {
                     wide.set(x, y, true);
                 }
             }

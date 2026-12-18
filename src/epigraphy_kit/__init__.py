@@ -83,8 +83,10 @@ from epigraphy_kit.preprocess import (
 )
 from epigraphy_kit.rust_bridge import (
     ENV_RUST_BIN,
+    extract_components,
     find_rust_binary,
     has_rust_engine,
+    isolate_components,
     match_parts_codh,
     run_rust_bench,
     run_rust_match_codh,
@@ -144,7 +146,7 @@ from epigraphy_kit.woodblock_scan import (
     scan_woodblock_pages,
 )
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 __all__ = [
     "__version__",
@@ -218,11 +220,13 @@ __all__ = [
     "export_hits_json",
     "extract_artifact_ink",
     "extract_artifact_mask",
+    "extract_components",
     "extract_woodblock_page_ink",
     "find_rust_binary",
     "find_woodblock_columns",
     "format_ids_results",
     "has_rust_engine",
+    "isolate_components",
     "load_label_font",
     "load_min_rgb_channel",
     "make_multichannel_maps",

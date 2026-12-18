@@ -607,6 +607,121 @@ def run_rust_window_scan(
         return json.loads(out_json.read_text(encoding="utf-8"))
 
 
+def _format_id_list(ids: Sequence[int] | str) -> str:
+    if isinstance(ids, str):
+        s = ids.strip()
+        if not s:
+            raise ValueError("component IDs must be non-empty")
+        return s
+    vals = [str(int(i)) for i in ids]
+    if not vals:
+        raise ValueError("component IDs must be non-empty")
+    return ",".join(vals)
+
+
+def extract_components(
+    image_path: PathLike[str] | str,
+    *,
+    threshold: int | None = None,
+    color_ink: bool = False,
+    min_area: int = 20,
+    cut_lines: Sequence[str] | None = None,
+    map_out: PathLike[str] | str | None = None,
+    json_out: PathLike[str] | str | None = None,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Inspect 8-connected ink components via `epigraphy-rs components`.
+
+    Returns the parsed JSON report containing image dimensions, threshold, border-median
+    ``background_rgb``, and the area-sorted list of components (``{id, area, bbox, centroid}``).
+    """
+    bin_path = _require_rust_binary(rust_bin)
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_comp_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "components.json")
+        cmd: list[str] = [
+            "components",
+            "--image",
+            str(image_path),
+            "--min-area",
+            str(int(min_area)),
+            "--json-out",
+            str(out_json),
+        ]
+        if threshold is not None:
+            cmd.extend(["--threshold", str(int(threshold))])
+        if color_ink:
+            cmd.append("--color-ink")
+        if cut_lines:
+            for spec in cut_lines:
+                cmd.extend(["--cut-line", str(spec)])
+        if map_out is not None:
+            cmd.extend(["--map-out", str(map_out)])
+
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def isolate_components(
+    image_path: PathLike[str] | str,
+    iso_out: PathLike[str] | str,
+    *,
+    keep: Sequence[int] | str | None = None,
+    erase: Sequence[int] | str | None = None,
+    threshold: int | None = None,
+    color_ink: bool = False,
+    min_area: int = 20,
+    cut_lines: Sequence[str] | None = None,
+    halo_radius: float = 45.0,
+    pad: int = 40,
+    map_out: PathLike[str] | str | None = None,
+    json_out: PathLike[str] | str | None = None,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Surgically isolate or erase ink components with Voronoi halo-preserving background fill.
+
+    Exactly one of ``keep`` (1-based IDs to preserve) or ``erase`` (1-based IDs to wipe) must be
+    specified. Writes the tightly padded isolated PNG to ``iso_out`` and returns the JSON report
+    including the ``isolation`` summary block.
+    """
+    if (keep is None) == (erase is None):
+        raise ValueError("specify exactly one of `keep` or `erase`")
+
+    bin_path = _require_rust_binary(rust_bin)
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_iso_") as tmpdir:
+        out_json = Path(json_out) if json_out is not None else (Path(tmpdir) / "components_iso.json")
+        cmd: list[str] = [
+            "components",
+            "--image",
+            str(image_path),
+            "--min-area",
+            str(int(min_area)),
+            "--halo-radius",
+            str(float(halo_radius)),
+            "--pad",
+            str(int(pad)),
+            "--iso-out",
+            str(iso_out),
+            "--json-out",
+            str(out_json),
+        ]
+        if keep is not None:
+            cmd.extend(["--keep", _format_id_list(keep)])
+        if erase is not None:
+            cmd.extend(["--erase", _format_id_list(erase)])
+        if threshold is not None:
+            cmd.extend(["--threshold", str(int(threshold))])
+        if color_ink:
+            cmd.append("--color-ink")
+        if cut_lines:
+            for spec in cut_lines:
+                cmd.extend(["--cut-line", str(spec)])
+        if map_out is not None:
+            cmd.extend(["--map-out", str(map_out)])
+
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
 def run_rust_bench(
     n: int = 5000,
     *,

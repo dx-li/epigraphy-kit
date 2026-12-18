@@ -275,6 +275,7 @@ pub struct WindowScanReport {
 
 /// Intersection-over-Union of two axis-aligned `(x, y, w, h)` boxes.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn bbox_iou(ax: usize, ay: usize, aw: usize, ah: usize, bx: usize, by: usize, bw: usize, bh: usize) -> f32 {
     let x0 = ax.max(bx);
     let y0 = ay.max(by);

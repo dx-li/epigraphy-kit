@@ -367,10 +367,10 @@ pub fn gaussian_blur_f32(img: &GrayImageF32, sigma: f32) -> GrayImageF32 {
     let mut kernel = vec![0.0f32; ksize];
     let inv_2sig2 = 1.0 / (2.0 * sigma * sigma);
     let mut ksum = 0.0f32;
-    for i in 0..ksize {
+    for (i, slot) in kernel.iter_mut().enumerate() {
         let d = (i as isize - radius as isize) as f32;
         let v = (-d * d * inv_2sig2).exp();
-        kernel[i] = v;
+        *slot = v;
         ksum += v;
     }
     let inv_sum = 1.0 / ksum;
@@ -389,31 +389,40 @@ pub fn gaussian_blur_f32(img: &GrayImageF32, sigma: f32) -> GrayImageF32 {
         let x_interior_start = radius.min(w);
         let x_interior_end = w.saturating_sub(radius);
 
-        for x in 0..x_interior_start {
+        for (x, dst_px) in dst_row.iter_mut().enumerate().take(x_interior_start) {
             let mut acc = 0.0f32;
-            for k in 0..ksize {
+            for (k, &kv) in kernel.iter().enumerate() {
                 let sx = reflect_index(x as isize + k as isize - radius as isize, w);
-                acc += src_row[sx] * kernel[k];
+                acc += src_row[sx] * kv;
             }
-            dst_row[x] = acc;
+            *dst_px = acc;
         }
         if x_interior_start < x_interior_end {
-            for x in x_interior_start..x_interior_end {
+            for (x, dst_px) in dst_row
+                .iter_mut()
+                .enumerate()
+                .take(x_interior_end)
+                .skip(x_interior_start)
+            {
                 let base = x - radius;
                 let mut acc = 0.0f32;
-                for k in 0..ksize {
-                    acc += src_row[base + k] * kernel[k];
+                for (k, &kv) in kernel.iter().enumerate() {
+                    acc += src_row[base + k] * kv;
                 }
-                dst_row[x] = acc;
+                *dst_px = acc;
             }
         }
-        for x in x_interior_end.max(x_interior_start)..w {
+        for (x, dst_px) in dst_row
+            .iter_mut()
+            .enumerate()
+            .skip(x_interior_end.max(x_interior_start))
+        {
             let mut acc = 0.0f32;
-            for k in 0..ksize {
+            for (k, &kv) in kernel.iter().enumerate() {
                 let sx = reflect_index(x as isize + k as isize - radius as isize, w);
-                acc += src_row[sx] * kernel[k];
+                acc += src_row[sx] * kv;
             }
-            dst_row[x] = acc;
+            *dst_px = acc;
         }
     }
 
@@ -421,12 +430,11 @@ pub fn gaussian_blur_f32(img: &GrayImageF32, sigma: f32) -> GrayImageF32 {
     let mut out = vec![0.0f32; w * h];
     for y in 0..h {
         let dst_row = &mut out[y * w..(y + 1) * w];
-        for k in 0..ksize {
+        for (k, &kv) in kernel.iter().enumerate() {
             let sy = reflect_index(y as isize + k as isize - radius as isize, h);
-            let kv = kernel[k];
             let src_row = &tmp[sy * w..(sy + 1) * w];
-            for x in 0..w {
-                dst_row[x] += src_row[x] * kv;
+            for (dst_px, &src_px) in dst_row.iter_mut().zip(src_row.iter()) {
+                *dst_px += src_px * kv;
             }
         }
     }
@@ -479,11 +487,11 @@ fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
             acc += row[reflect_index(dx, w)];
         }
         out[0] = acc * inv;
-        for x in 1..w {
+        for (x, out_px) in out.iter_mut().enumerate().skip(1) {
             let add_idx = reflect_index(x as isize + r as isize, w);
             let sub_idx = reflect_index(x as isize - r as isize - 1, w);
             acc += row[add_idx] - row[sub_idx];
-            out[x] = acc * inv;
+            *out_px = acc * inv;
         }
     }
 }
@@ -831,6 +839,7 @@ pub fn extract_artifact_mask(lum: &GrayImageF32, cfg: &ArtifactExtractConfig) ->
 }
 
 /// Extract continuous `[0, 1]` ink intensity map from an aged woodblock page.
+#[allow(clippy::too_many_arguments)]
 pub fn extract_woodblock_page_ink(
     lum: &GrayImageF32,
     bg_sigma: f32,
@@ -1032,8 +1041,8 @@ pub fn normalize_square_stretch(
     for y in 0..inner {
         let src_row = &resized.data[y * inner..(y + 1) * inner];
         let dst_off = (pad + y) * size + pad;
-        for x in 0..inner {
-            if src_row[x] > resize_threshold {
+        for (x, &val) in src_row.iter().enumerate() {
+            if val > resize_threshold {
                 out.data[dst_off + x] = 1;
                 count += 1;
             }
@@ -1079,8 +1088,8 @@ pub fn normalize_square_letterbox(
     for y in 0..nh {
         let src_row = &resized.data[y * nw..(y + 1) * nw];
         let dst_off = (oy + y) * size + ox;
-        for x in 0..nw {
-            if src_row[x] > resize_threshold {
+        for (x, &val) in src_row.iter().enumerate() {
+            if val > resize_threshold {
                 out.data[dst_off + x] = 1;
                 count += 1;
             }
@@ -1342,8 +1351,8 @@ pub fn dilate_binary_box(mask: &BinaryMask, radius: usize) -> BinaryMask {
         let dst = &mut horiz[y * w..(y + 1) * w];
         let mut count = 0usize;
         let init_end = radius.min(w - 1);
-        for x in 0..=init_end {
-            count += usize::from(row[x] != 0);
+        for &val in row.iter().take(init_end + 1) {
+            count += usize::from(val != 0);
         }
         for x in 0..w {
             if x > radius {

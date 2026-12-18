@@ -603,7 +603,7 @@ mod tests {
         let pad = 12u32;
         let tile_w = 140u32;
         let header_h = 34u32;
-        let t1_x = pad + 1 * (tile_w + pad);
+        let t1_x = pad + (tile_w + pad);
         let t2_x = pad + 2 * (tile_w + pad);
         let ty = header_h + pad;
         assert_eq!(*rendered.get_pixel(t1_x, ty), COLOR_ORIG_BORDER);

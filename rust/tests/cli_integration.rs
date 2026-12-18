@@ -863,7 +863,7 @@ fn test_cli_v070_preserve_aspect_angles_and_chamfer() {
     let mut narrow = BinaryMask::zeros(14, 52);
     for y in 0..52 {
         for x in 0..14 {
-            if y < 4 || y >= 48 || x < 3 || x >= 11 {
+            if !(4..48).contains(&y) || !(3..11).contains(&x) {
                 narrow.set(x, y, true);
             }
         }
@@ -871,7 +871,7 @@ fn test_cli_v070_preserve_aspect_angles_and_chamfer() {
     let mut wide = BinaryMask::zeros(48, 48);
     for y in 0..48 {
         for x in 0..48 {
-            if y < 4 || y >= 44 || x < 4 || x >= 44 {
+            if !(4..44).contains(&y) || !(4..44).contains(&x) {
                 wide.set(x, y, true);
             }
         }
@@ -1461,4 +1461,134 @@ fn test_cli_v090_match_parts_robust_min_and_sheet() {
         serde_json::from_str(&std::fs::read_to_string(&json_topk).unwrap()).unwrap();
     assert_eq!(d_topk["agg"], "robust");
     assert_eq!(d_topk["matches"][0]["char"], "爲");
+}
+
+#[test]
+fn test_cli_v010_components_inspect_cut_and_voronoi_isolate() {
+    let dir = tempdir().unwrap();
+
+    // Create a synthetic nested/interlocking RGB glyph:
+    // - Outer U-arch enclosing an inner cross radical + 2 horizontal top bars
+    // - Accidental vertical bridge connecting the arch top to the inner radical
+    // - Soft gray anti-aliased halos around both the arch and the inner radical
+    let bg = Rgb([240, 234, 224]);
+    let ink = Rgb([24, 22, 20]);
+    let halo = Rgb([160, 155, 148]);
+    let mut img = RgbImage::from_pixel(180, 200, bg);
+    let draw_rect = |im: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, col: Rgb<u8>| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                im.put_pixel(x, y, col);
+            }
+        }
+    };
+    // Halos
+    draw_rect(&mut img, 27, 62, 153, 81, halo);
+    draw_rect(&mut img, 27, 62, 46, 178, halo);
+    draw_rect(&mut img, 134, 62, 153, 178, halo);
+    draw_rect(&mut img, 83, 92, 97, 158, halo);
+    draw_rect(&mut img, 69, 117, 111, 133, halo);
+    // Top bars
+    draw_rect(&mut img, 45, 22, 135, 32, ink);
+    draw_rect(&mut img, 55, 42, 125, 50, ink);
+    // Outer arch
+    draw_rect(&mut img, 30, 65, 150, 78, ink);
+    draw_rect(&mut img, 30, 78, 43, 175, ink);
+    draw_rect(&mut img, 137, 78, 150, 175, ink);
+    // Inner cross
+    draw_rect(&mut img, 86, 95, 94, 155, ink);
+    draw_rect(&mut img, 72, 120, 108, 130, ink);
+    // Accidental ink bridge between arch and inner cross
+    draw_rect(&mut img, 88, 78, 92, 95, ink);
+
+    let img_path = dir.path().join("nested_bridged.png");
+    img.save(&img_path).unwrap();
+
+    // 1. Inspect with bridge cut + map PNG + JSON
+    let map_path = dir.path().join("comp_map.png");
+    let json_path = dir.path().join("comp_inspect.json");
+    let out_inspect = Command::new(epigraphy_bin())
+        .args([
+            "components",
+            "--image",
+            img_path.to_str().unwrap(),
+            "--min-area",
+            "20",
+            "--cut-line",
+            "h:86:60:120",
+            "--map-out",
+            map_path.to_str().unwrap(),
+            "--json-out",
+            json_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_inspect.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_inspect.stderr)
+    );
+    assert!(map_path.exists());
+    let data: Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(data["engine"], "rust");
+    assert_eq!(data["width"], 180);
+    assert_eq!(data["height"], 200);
+    assert_eq!(data["background_rgb"], serde_json::json!([240, 234, 224]));
+    assert_eq!(data["component_count"], 4);
+    assert_eq!(data["cut_lines"], serde_json::json!(["h:86:60:120"]));
+
+    // Find the inner cross component ID (centroid near x=90, y=125)
+    let comps = data["components"].as_array().unwrap();
+    let inner_id = comps
+        .iter()
+        .find(|c| {
+            let cy = c["centroid"][1].as_f64().unwrap();
+            let bb = c["bbox"].as_array().unwrap();
+            cy > 110.0 && bb[0].as_u64().unwrap() >= 65 && bb[2].as_u64().unwrap() <= 115
+        })
+        .expect("inner component not found")["id"]
+        .as_u64()
+        .unwrap();
+
+    // 2. Surgical Voronoi isolation: keep only the inner cross
+    let iso_path = dir.path().join("inner_iso.png");
+    let iso_json = dir.path().join("inner_iso.json");
+    let out_iso = Command::new(epigraphy_bin())
+        .args([
+            "components",
+            "--image",
+            img_path.to_str().unwrap(),
+            "--cut-line",
+            "h:86:60:120",
+            "--keep",
+            &inner_id.to_string(),
+            "--halo-radius",
+            "45",
+            "--pad",
+            "25",
+            "--iso-out",
+            iso_path.to_str().unwrap(),
+            "--json-out",
+            iso_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_iso.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_iso.stderr)
+    );
+    assert!(iso_path.exists());
+    let iso_data: Value =
+        serde_json::from_str(&std::fs::read_to_string(&iso_json).unwrap()).unwrap();
+    assert_eq!(iso_data["isolation"]["kept_ids"], serde_json::json!([inner_id]));
+    assert!(iso_data["isolation"]["pixels_erased"].as_u64().unwrap() > 0);
+    let iso_loaded = image::open(&iso_path).unwrap().to_rgb8();
+    assert_eq!(
+        iso_loaded.dimensions(),
+        (
+            iso_data["isolation"]["out_width"].as_u64().unwrap() as u32,
+            iso_data["isolation"]["out_height"].as_u64().unwrap() as u32,
+        )
+    );
 }

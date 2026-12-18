@@ -6,6 +6,7 @@
 //! ink-darkness forensics with Dijkstra maximin continuity, and woodblock page segmentation.
 
 pub mod codh;
+pub mod components;
 pub mod descriptor;
 pub mod features;
 pub mod ink_trace;

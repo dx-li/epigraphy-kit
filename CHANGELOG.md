@@ -2,6 +2,15 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.10.0] - 2026-12-18
+
+### Added
+- **Topological Ink-Component Inspection & Voronoi Halo-Preserving Isolation (`components`, `rust/src/components.rs`, `rust_bridge.extract_components` / `isolate_components`)**:
+  - Added `epigraphy-rs components` for nested or interlocking archaic characters where horizontal Y-band slicing chops connected strokes in half.
+  - **Inspect mode (default):** extracts dark ink via plateau-midpoint auto-Otsu thresholding (or explicit `--threshold <0-255>`, plus optional vermilion `--color-ink` via `min(R,G,B)`), applies repeatable horizontal/vertical pre-labeling bridge cuts (`--cut-line h:y:x0:x1`, `v:x:y0:y1`, or shorthand `y:x0:x1`), labels 8-connected components (`>= --min-area`, default `20`, sorted by area descending), estimates border-median background RGB, renders a color-coded component map PNG with crisp `C1`, `C2`, ... badges (`--map-out`), and writes structured component metadata JSON (`--json-out`).
+  - **Surgical isolation mode (`--keep <IDS>` or `--erase <IDS>`):** computes exact linear-time `O(W * H)` 2D squared Euclidean distance transforms (Meijster et al., 2000) to the kept and erased component sets and fills only pixels strictly closer to erased components within `--halo-radius` (default `45`) with the border-median background RGB—cleanly wiping unwanted strokes and their anti-aliased halos while preserving 100% of the kept component's original grayscale/color ink and natural stroke edges, then writes a tightly padded crop (`--pad`, default `40`) to `--iso-out`.
+  - Exposed Python wrappers `extract_components(...)` and `isolate_components(...)` in `src/epigraphy_kit/rust_bridge.py` and re-exported both from `epigraphy_kit`.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added

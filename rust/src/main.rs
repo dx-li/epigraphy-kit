@@ -3,6 +3,9 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use epigraphy_core::codh::{render_codh_contact_sheet, scan_codh_zips, CodhScanConfig};
+use epigraphy_core::components::{
+    parse_id_list, run_components_pipeline, ComponentConfig, CutLine,
+};
 use epigraphy_core::descriptor::{
     build_query_descriptors, compute_glyph_descriptor, score_candidate, DescriptorConfig,
     MatchMode,
@@ -523,6 +526,46 @@ enum Commands {
         /// Maximum hits rendered per query in `--sheet-out` contact sheet (default: 48).
         #[arg(long, default_value_t = 48)]
         sheet_limit: usize,
+    },
+
+    /// Topological ink-component inspection and Voronoi halo-preserving surgical isolation.
+    Components {
+        /// Path to the input glyph image.
+        #[arg(long)]
+        image: PathBuf,
+        /// Optional dark-ink threshold in `0..=255` (`px < threshold` is ink; default: auto-Otsu).
+        #[arg(long)]
+        threshold: Option<u8>,
+        /// Use vermilion-aware `min(R,G,B)` intensity instead of grayscale luma.
+        #[arg(long)]
+        color_ink: bool,
+        /// Minimum pixel area for a connected component to be kept (default: 20).
+        #[arg(long, default_value_t = 20)]
+        min_area: usize,
+        /// Optional horizontal/vertical bridge cut line (`h:y:x0:x1`, `v:x:y0:y1`, or `y:x0:x1`; repeatable).
+        #[arg(long = "cut-line")]
+        cut_lines: Vec<String>,
+        /// Optional path to write color-coded connected-component map PNG with `C1`, `C2`, ... labels.
+        #[arg(long)]
+        map_out: Option<PathBuf>,
+        /// Optional path to write component metadata JSON report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Comma-separated 1-based component IDs to keep (e.g. `2,5`); erases all others via Voronoi halo fill.
+        #[arg(long, conflicts_with = "erase")]
+        keep: Option<String>,
+        /// Comma-separated 1-based component IDs to erase (e.g. `3`); keeps all others untouched.
+        #[arg(long, conflicts_with = "keep")]
+        erase: Option<String>,
+        /// Maximum Euclidean distance in pixels around erased strokes for Voronoi halo fill (default: 45).
+        #[arg(long, default_value_t = 45.0)]
+        halo_radius: f32,
+        /// Tight-crop padding in pixels around kept components (default: 40).
+        #[arg(long, default_value_t = 40)]
+        pad: usize,
+        /// Output path for the tightly cropped Voronoi-isolated PNG (requires `--keep` or `--erase`).
+        #[arg(long)]
+        iso_out: Option<PathBuf>,
     },
 
     /// Built-in offline synthetic benchmark reporting single- and multi-threaded glyphs/sec.
@@ -1435,6 +1478,99 @@ fn main() -> Result<()> {
                 for wp in written {
                     println!("Saved window-scan contact sheet -> {}", wp.display());
                 }
+            }
+        }
+
+        Commands::Components {
+            image,
+            threshold,
+            color_ink,
+            min_area,
+            cut_lines,
+            map_out,
+            json_out,
+            keep,
+            erase,
+            halo_radius,
+            pad,
+            iso_out,
+        } => {
+            let parsed_cuts: Vec<CutLine> = cut_lines
+                .iter()
+                .map(|s| CutLine::parse(s))
+                .collect::<Result<Vec<_>>>()?;
+            let keep_ids = match keep.as_deref() {
+                Some(spec) => Some(parse_id_list(spec)?),
+                None => None,
+            };
+            let erase_ids = match erase.as_deref() {
+                Some(spec) => Some(parse_id_list(spec)?),
+                None => None,
+            };
+            let cfg = ComponentConfig {
+                threshold,
+                color_ink,
+                min_area,
+                cut_lines: parsed_cuts,
+                keep_ids,
+                erase_ids,
+                halo_radius,
+                pad,
+            };
+
+            let report = run_components_pipeline(
+                &image,
+                &cfg,
+                map_out.as_deref(),
+                iso_out.as_deref(),
+            )?;
+
+            println!(
+                "Image {} ({}x{}): threshold={} ({}), bg_rgb={:?}, {} component(s) (min_area={})",
+                report.image,
+                report.width,
+                report.height,
+                report.threshold,
+                if report.threshold_auto { "auto-otsu" } else { "manual" },
+                report.background_rgb,
+                report.component_count,
+                report.min_area,
+            );
+            for comp in &report.components {
+                println!(
+                    "  C{:<2} area={:<6} bbox=[{},{},{},{}] centroid=({:.1},{:.1})",
+                    comp.id,
+                    comp.area,
+                    comp.bbox[0],
+                    comp.bbox[1],
+                    comp.bbox[2],
+                    comp.bbox[3],
+                    comp.centroid[0],
+                    comp.centroid[1],
+                );
+            }
+            if let Some(iso) = &report.isolation {
+                println!(
+                    "Isolated keep={:?} erase={:?} -> {}x{} crop={:?} (erased_px={}, halo_r={:.1}, pad={})",
+                    iso.kept_ids,
+                    iso.erased_ids,
+                    iso.out_width,
+                    iso.out_height,
+                    iso.crop_bbox,
+                    iso.pixels_erased,
+                    iso.halo_radius,
+                    iso.pad,
+                );
+            }
+            if let Some(mp) = &map_out {
+                println!("Saved component map -> {}", mp.display());
+            }
+            if let Some(ip) = &iso_out {
+                println!("Saved isolated PNG -> {}", ip.display());
+            }
+            if let Some(jp) = &json_out {
+                write_json(jp, &report)?;
+                println!("Saved components JSON -> {}", jp.display());
             }
         }
 
