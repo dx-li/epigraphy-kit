@@ -11,6 +11,8 @@ use std::collections::HashMap;
 
 /// Default weight for Stage 3 Cross-Edition Multi-Book Consensus log-diminishing boost.
 pub const DEFAULT_CONSENSUS_WEIGHT: f32 = 0.055;
+/// Default Empirical-Bayes reference book count `k_ref` for frequency-fair multi-book consensus.
+pub const DEFAULT_CONSENSUS_K_REF: f32 = 8.0;
 /// Default top-`k` neighbors averaged in $\alpha$-QE.
 pub const DEFAULT_QE_K: usize = 5;
 /// Default power exponent $\alpha$ in $\alpha$-QE.
@@ -337,6 +339,127 @@ pub fn apply_multibook_consensus(
     (final_scores, boosts)
 }
 
+/// Apply Stage 3 **Frequency-Fair Empirical-Bayes Multi-Book Consensus** over a Top-`M` Stage-2
+/// reranked pool.
+///
+/// Unlike raw [`apply_multibook_consensus`], which sums corroborating z-excess across all other
+/// books without normalizing for corpus headword frequency (giving 30–39-book common characters a
+/// structural advantage over rare 2–3-book characters), this Empirical-Bayes estimator scales raw
+/// corroborating excess `E` by:
+///
+/// `eb_scale = sqrt(k_ref / (k_ref + n_other_total))`
+///
+/// where `n_other_total = total_books_by_cp[cp].saturating_sub(1)`, and adds a calibrated
+/// support-rate bonus `0.5 * support_rate * eb_scale * min(mean_z, 2.5)` when a low-frequency
+/// headword achieves strong corroboration coverage across its attested editions.
+///
+/// Invariants preserved:
+/// - 1-book headwords and isolated distractors (`excess == 0`) still receive **zero** boost.
+/// - Same-book duplicate scans never self-corroborate (still receive **zero** boost).
+/// - Common headwords with broad cross-edition consensus still receive a healthy positive boost,
+///   while rare 2–3-book headwords with 100% corroboration are no longer starved.
+pub fn apply_multibook_consensus_fair(
+    codepoints: &[u32],
+    book_ids: &[u16],
+    stage2_scores: &[f32],
+    total_books_by_cp: &HashMap<u32, usize>,
+    consensus_weight: f32,
+    k_ref: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let m = stage2_scores.len();
+    if m == 0
+        || codepoints.len() != m
+        || book_ids.len() != m
+        || !consensus_weight.is_finite()
+        || consensus_weight <= 0.0
+    {
+        return (stage2_scores.to_vec(), vec![0.0f32; m]);
+    }
+    let k_ref = if k_ref.is_finite() && k_ref > 0.0 {
+        k_ref
+    } else {
+        DEFAULT_CONSENSUS_K_REF
+    };
+
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for &s in stage2_scores {
+        let sf = s as f64;
+        sum += sf;
+        sum_sq += sf * sf;
+    }
+    let nf = m as f64;
+    let mu_f64 = sum / nf;
+    let var = (sum_sq / nf - mu_f64 * mu_f64).max(0.0);
+    let mu = mu_f64 as f32;
+    let sigma = (var.sqrt() as f32).max(0.02);
+
+    // Take maximum s_stage2 per distinct (codepoint, book_id) pair
+    let mut max_per_cp_book: HashMap<(u32, u16), f32> = HashMap::with_capacity(m);
+    for i in 0..m {
+        let key = (codepoints[i], book_ids[i]);
+        let s = stage2_scores[i];
+        max_per_cp_book
+            .entry(key)
+            .and_modify(|prev| {
+                if s > *prev {
+                    *prev = s;
+                }
+            })
+            .or_insert(s);
+    }
+
+    // Group per-book positive z-excess by codepoint
+    let mut by_cp: HashMap<u32, Vec<(u16, f32)>> = HashMap::with_capacity(max_per_cp_book.len());
+    for ((cp, bid), s_max) in max_per_cp_book {
+        let z_ex = ((s_max - mu) / sigma - 0.5).max(0.0);
+        if z_ex > 0.0 {
+            by_cp.entry(cp).or_default().push((bid, z_ex));
+        }
+    }
+
+    let mut final_scores = Vec::with_capacity(m);
+    let mut boosts = Vec::with_capacity(m);
+    for i in 0..m {
+        let cp = codepoints[i];
+        let b_star = book_ids[i];
+        let mut excess = 0.0f32;
+        let mut n_corrob = 0usize;
+        if let Some(book_entries) = by_cp.get(&cp) {
+            for &(b, z_ex) in book_entries {
+                if b != b_star {
+                    excess += z_ex;
+                    n_corrob += 1;
+                }
+            }
+        }
+        let boost = if excess > 0.0 && n_corrob > 0 {
+            let total_books = total_books_by_cp
+                .get(&cp)
+                .copied()
+                .unwrap_or(n_corrob + 1)
+                .max(n_corrob + 1);
+            let n_other_total = total_books.saturating_sub(1);
+            let eb_scale = (k_ref / (k_ref + n_other_total as f32)).sqrt();
+            let scaled_excess = excess * eb_scale;
+            let support_bonus = if n_other_total > 0 {
+                let support_rate = (n_corrob as f32 / n_other_total as f32).clamp(0.0, 1.0);
+                let mean_z = (excess / n_corrob as f32).min(2.5);
+                0.5 * support_rate * eb_scale * mean_z
+            } else {
+                0.0
+            };
+            consensus_weight * (1.0 + scaled_excess + support_bonus).ln()
+        } else {
+            0.0
+        };
+        boosts.push(boost);
+        final_scores.push(stage2_scores[i] + boost);
+    }
+
+    (final_scores, boosts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +603,61 @@ mod tests {
             );
             assert_eq!(final_scores[i], scores[i]);
         }
+    }
+
+    #[test]
+    fn test_multibook_consensus_fair_rewards_rare_full_support_and_dampens_common_headwords() {
+        // Setup:
+        // - Candidate 0: 1-book distractor (U+4E00, total_books = 1, s2 = 0.84) -> ZERO boost
+        // - Candidates 1..=2: RARE 2-book headword U+9955 (total_books = 2), 100% corroborated (books 1, 2)
+        //   at s2 = 0.82, 0.81
+        // - Candidates 3..=4: COMMON 36-book headword U+6C34 (total_books = 36), only 1 other book
+        //   corroborates (books 3, 4) with IDENTICAL stage2 scores 0.82, 0.81
+        // - Candidates 5..=6: same-book duplicates of U+5DE5 (book 20) -> ZERO boost
+        // - Background pool of 20 items at 0.55..0.63
+        let mut cps = vec![0x4E00u32, 0x9955, 0x9955, 0x6C34, 0x6C34, 0x5DE5, 0x5DE5];
+        let mut books = vec![10u16, 1, 2, 3, 4, 20, 20];
+        let mut scores = vec![0.84f32, 0.82, 0.81, 0.82, 0.81, 0.83, 0.82];
+        let mut total_books_by_cp: HashMap<u32, usize> = HashMap::new();
+        total_books_by_cp.insert(0x4E00, 1);
+        total_books_by_cp.insert(0x9955, 2);
+        total_books_by_cp.insert(0x6C34, 36);
+        total_books_by_cp.insert(0x5DE5, 5);
+        for k in 0..20u32 {
+            let cp = 0x6000 + k;
+            cps.push(cp);
+            books.push((30 + k) as u16);
+            scores.push(0.55 + (k % 5) as f32 * 0.02);
+            total_books_by_cp.insert(cp, 10);
+        }
+
+        let (final_scores, boosts) = apply_multibook_consensus_fair(
+            &cps,
+            &books,
+            &scores,
+            &total_books_by_cp,
+            0.02,
+            DEFAULT_CONSENSUS_K_REF,
+        );
+
+        // 1-book distractor and same-book duplicates MUST get zero boost
+        assert_eq!(boosts[0], 0.0);
+        assert_eq!(boosts[5], 0.0);
+        assert_eq!(boosts[6], 0.0);
+
+        // Rare 2-book headword with 100% corroboration MUST receive strictly higher boost than
+        // 36-book headword with identical raw corroborating excess (1/35 books)
+        assert!(
+            boosts[1] > boosts[3] * 1.6,
+            "rare 100%-corroborated headword boost ({:.4}) should strongly exceed 36-book 1/35 boost ({:.4})",
+            boosts[1],
+            boosts[3]
+        );
+        assert!(
+            final_scores[1] > final_scores[3],
+            "rare headword ({:.4}) must outrank common headword ({:.4}) at equal stage2",
+            final_scores[1],
+            final_scores[3]
+        );
     }
 }

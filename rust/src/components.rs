@@ -1371,6 +1371,7 @@ pub fn analyze_components_rgb(
         dog_sigma_small: cfg.dog_sigma_small,
         dog_sigma_large: cfg.dog_sigma_large,
         drop_border_components: cfg.drop_border_components,
+        ..Default::default()
     };
     pre_cfg.validate()?;
 

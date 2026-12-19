@@ -94,38 +94,46 @@ Full end-to-end per-glyph pipeline: local illumination background subtraction + 
 
 > At ~20,461 glyphs/sec, scoring all **123,000 CODH *Tensho* glyphs** requires ~6 seconds of compute time (vs. several minutes in Python).
 
-#### `EPIDX004` Dual-Aspect Training-Free Edge-Compute Index (`build-index` / `query-index`, v0.16.0+)
+#### `EPIDX004` Dual-Aspect Training-Free Edge-Compute Index (`build-index` / `query-index` / `decompose-query`, v0.16.0–v0.17.0)
 
-For interactive sub-second full-corpus retrieval with zero GPU and zero neural weights, **v0.16.0** upgrades the edge index to **`EPIDX004`**—combining sublinear square-root scale-adaptive `--dog`, Dual-Aspect Stage 1 (`124 B` tight-stretched `5-shift HOG245` + `224 B` letterbox 8-orientation `TopoPyramid` + `36 B` `72-d` `TopoInvariants` + upgraded `5×3×3` tight-square `Quad`/`Strip` guarded by smooth `aspect_compat`), Dual-Pool Stage-1 Union (`Top-65% Global` $\cup$ `Top-45% Part+Topo`), zero-extra-byte Dual-Aspect Stage 2 (`Oriented Chamfer` + sliding `Elastic 2×2 Quad Chamfer` + drop-worst-1 `TightQuadChamfer` + `popcnt`-guarded dual-aspect **`U-SG-FGW`** optimal transport), zero-drift **Cross-Edition Multi-Book Consensus**, opt-in **`--dual-binarize`** (`RAW` + `DoG` single-pass fusion), and sub-second indexed elastic part / tri-view RRF modes (**`--mode balanced|quad|strip|ensemble`**). See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full architecture math, ablations, and reproducible `EpiBench` scripts.
+For interactive sub-second full-corpus retrieval with zero GPU and zero neural weights, **`EPIDX004`** combines sublinear square-root scale-adaptive `--dog`, **v0.17.0 chromatic-distance + $\sqrt{d}$ dynamic-range-compressed soft ink binarization** (`--soft-binarize` & 3-regime `--tri-binarize` `raw + dog + soft` with optional `--close-radius` dry-stamp grain healing, 6-panel `--save-mask`, and `[raw]`/`[dog]`/`[soft]` contact-sheet badges), Dual-Aspect Stage 1 (`124 B` tight-stretched `5-shift HOG245` + `224 B` letterbox 8-orientation `TopoPyramid` + `36 B` `72-d` `TopoInvariants` + upgraded `5×3×3` tight-square `Quad`/`Strip` guarded by smooth `aspect_compat`), Dual-Pool Stage-1 Union (`Top-65% Global` $\cup$ `Top-45% Part+Topo`), zero-extra-byte Dual-Aspect Stage 2 (`Oriented Chamfer` + sliding `Elastic 2×2 Quad Chamfer` + drop-worst-1 `TightQuadChamfer` + `popcnt`-guarded dual-aspect **`U-SG-FGW`** optimal transport), **v0.17.0 Frequency-Fair Empirical-Bayes Multi-Book Consensus** (`--consensus-k-ref 8.0`), sub-second indexed elastic part / tri-view RRF modes (**`--mode balanced|quad|strip|ensemble`**), and **v0.17.0 Pure-Rust Automatic Compound Radical Decomposition + CJKVI IDS Intersection (`decompose-query`)**. See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full architecture math, ablations, and reproducible `EpiBench` scripts.
 
-- **Edge Footprint:** **`94.44 MiB`** on disk for **`148,842`** disjoint ROIS-DS CODH glyphs (**`~665 B/glyph`** compressed; **`1,029 B/entry`** fixed RAM) — holding the entire 36-book corpus offline with zero GPU and zero neural weights!
+- **Edge Footprint:** **`94.44 MiB`** on disk for **`148,842`** disjoint ROIS-DS CODH glyphs (**`~665 B/glyph`** compressed; **`1,029 B/entry`** fixed RAM) — holding the entire 36-book corpus offline with zero GPU and zero neural weights (zero index size change in `v0.17.0`!).
 - **Headline `EpiBench` Results (36 Disjoint CODH Books = `148,842` Glyphs; 3 Held-Out Query Books `TE00002`, `TE00004`, `TE00005`):**
-  - **Full `EpiBench-CrossBook-600` (`600` queries × `148,842` gallery):** `EPIDX004 balanced` reaches **`40.5% R@1`**, **`57.7% R@5`**, **`64.2% R@10`**, **`69.7% R@20`**, **`0.4807 MRR`** (`141.9 ms`, `+0.0330 MRR`, $p = 0.0022$ vs. `v0.15.0`; Song *Hanjian* `TE00005` jumped `27.0% → 33.0% R@1`); with `TightQuad` (`v0.16.0` default): **`39.8% R@1`**, **`57.0% R@5`**, **`65.0% R@10`**, **`70.2% R@20`**, **`0.4797 MRR`** (`148.6 ms`, `+0.0319 MRR`, $p = 0.0046$).
-  - **Full `EpiBench-PhysDeg-300` (`300` realistic porcelain/rubbing degraded queries × `148,842` gallery):** `EPIDX004 + TightQuad` reaches **`16.0% R@1` / `26.7% R@5` / `32.0% R@10` / `40.3% R@20` / `0.2107 MRR`** with `--dog` (`150.2 ms`, $p = 0.0117$) and **`16.0% R@1` / `27.7% R@5` / `34.0% R@10` / `41.7% R@20` / `0.2179 MRR`** with `--dual-binarize` (`265.6 ms`, **`+23.7%` relative MRR**, **`+9.0% R@20`**, $p = 0.0061$ vs. `v0.15.0`).
+  - **Full `EpiBench-CrossBook-600` (`600` queries × `148,842` gallery):** `v0.17.0` Frequency-Fair Empirical-Bayes Consensus (`k_ref=8.0`) reaches **`41.0% R@1`**, **`57.3% R@5`**, **`64.8% R@10`**, **`69.5% R@20`**, **`74.7% R@50`**, **`0.4858 MRR`** (`148.8 ms/q`, `+1.17 pp R@1` vs. `v0.16.1`) while lifting **rare headwords (`<= 3` books)** from **`11.8% → 15.8% R@1`** (`+33%` rel.) and **`0.1987 → 0.2241 MRR`** (**$p = 0.0298$**).
+  - **Full `EpiBench-PhysDeg-300` (`300` realistic porcelain/rubbing degraded queries × `148,842` gallery):** `v0.17.0 --tri-binarize` leaps to **`18.0% R@1` / `30.3% R@5` / `35.7% R@10` / `50.3% R@50` / `0.2355 MRR`** (**`+0.0176 MRR`**, **$p = 0.0366$** vs. `v0.16.1 dual`), and `--tri-binarize --close-radius 1` reaches **`18.3% R@1` / `36.3% R@10` / `0.2399 MRR`** (**`+0.0221 MRR`**). Single-pass `--soft-binarize` delivers **`29.3% R@5` / `42.0% R@20`** at only **`152.2 ms/q`**.
   - **`EpiBench-Sub120` Apples-to-Apples (`148,842` gallery vs. `DINOv2-S/14 224px` on `8,664` gallery & `v0.14.0`):** `CrossBook-120` reaches **`33.3% R@1` / `64.2% R@20` / `0.4168 MRR`** (`balanced`) and **`65.8% R@20`** (`ensemble`) vs. `DINOv2-S/14` (`15.8% R@1 / 45.0% R@20 / 0.2209 MRR`); `PhysDeg-120` reaches **`15.0% R@1` / `41.7% R@20` / `0.2034 MRR`** (`balanced`) and **`44.2% R@20` / `0.2188 MRR`** (`ensemble` — **`2.0×` higher `R@1`** and **`+61%` higher `MRR`** than `v0.14.0`!).
 
 ```bash
 # 1. Build the compact offline EPIDX004 index once (~94.4 MiB for 148k CODH glyphs)
 epigraphy-rs build-index --zips ./codh/TE*.zip --out ./codh_full.epidx
 
-# 2. Sub-second dual-aspect + dual-binarize retrieval (--mode balanced|quad|strip|ensemble)
-#    Add --merge-variants to unify split orthographic variants (寶/寳/宝, 為/爲/为, 作/乍, etc.)
-#    across --min-book-freq, Multi-Book Consensus, --max-per-char/--per-char & ensemble grouping
-#    while keeping exact source-book citations in JSON & provenance tags on --sheet-out.
+# 2. Sub-second tri-regime (RAW + DoG + SOFT chromatic) retrieval with fair consensus
+#    --save-mask renders a 6-panel RAW + DoG + SOFT diagnostic preview;
+#    --sheet-out stamps [raw]/[dog]/[soft] + book_id provenance badges on every tile.
 epigraphy-rs query-index \
   --index ./codh_full.epidx \
   --query crops/glyph_1.png --query crops/glyph_2.png \
-  --mode balanced --dual-binarize --drop-border-components \
-  --angles -8,0,8 --zscore-books --min-book-freq 6 --merge-variants \
+  --mode balanced --tri-binarize --drop-border-components \
+  --angles -8,0,8 --zscore-books --merge-variants \
   --top 50 --save-mask epidx_mask.png \
   --json-out epidx_results.json --sheet-out epidx_sheet.png
 
-# 3. Single-command in-memory tri-view RRF ensemble (fuses balanced + quad + strip with
+# 3. Automatic compound radical decomposition (Left|Right + Top/Bottom valley split)
+#    + CJKVI IDS structural intersection & full-glyph EPIDX004 re-scoring (v0.17.0+)
+epigraphy-rs decompose-query \
+  --index ./codh_full.epidx \
+  --query crops/compound_glyph.png \
+  --ids-file ./cjkvi_ids.txt \
+  --tri-binarize --radical-top 25 --top 50 \
+  --json-out decompose_results.json --sheet-out decompose_sheet.png
+
+# 4. Single-command in-memory tri-view RRF ensemble (fuses balanced + quad + strip with
 #    top-20 single-view standout preservation!)
 epigraphy-rs query-index \
   --index ./codh_full.epidx \
   --query crops/glyph_1.png \
-  --mode ensemble --dual-binarize --drop-border-components \
+  --mode ensemble --tri-binarize --drop-border-components \
   --angles -8,0,8 --zscore-books --merge-variants --top 50 \
   --json-out epidx_ensemble.json --sheet-out epidx_ensemble.png
 ```

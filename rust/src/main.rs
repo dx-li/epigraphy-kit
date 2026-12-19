@@ -9,6 +9,7 @@ use epigraphy_core::codh::{
 use epigraphy_core::components::{
     parse_id_list, run_components_pipeline, ComponentConfig, CutLine, KeepBox,
 };
+use epigraphy_core::decompose::{run_decompose_query, DecomposeQueryConfig};
 use epigraphy_core::descriptor::{
     build_query_descriptors, compute_glyph_descriptor, score_candidate, DescriptorConfig,
     MatchMode,
@@ -32,6 +33,7 @@ use epigraphy_core::parts::{
 use epigraphy_core::preprocess::{
     binarize_glyph, BinarizeConfig, BinaryMask, GrayImageF32, PreprocessConfig, ThinningMethod,
 };
+use epigraphy_core::rerank::DEFAULT_CONSENSUS_K_REF;
 use epigraphy_core::segment::{
     load_headword_manifest, render_segment_contact_sheets, scan_woodblock_segments, InkPolarity,
     NormalizedCropBox, SegmentScanConfig,
@@ -801,6 +803,15 @@ enum Commands {
         /// Extract and score against BOTH standard RAW (Otsu/local-bg) and DoG de-pooled query variants in a single index pass.
         #[arg(long)]
         dual_binarize: bool,
+        /// Use chromatic-distance + sqrt dynamic-range-compressed soft ink binarization (`binarize_soft_chroma`) on the query.
+        #[arg(long)]
+        soft_binarize: bool,
+        /// Extract and score against ALL THREE query regimes (`raw` + `dog` + `soft` chromatic) in a single index pass (zero index size change).
+        #[arg(long)]
+        tri_binarize: bool,
+        /// Optional square morphological closing radius `R` applied to query mask(s) to bridge `1..2*R` px dry-stamp grain gaps (default: 0 = disabled).
+        #[arg(long, default_value_t = 0)]
+        close_radius: usize,
         /// Small Gaussian sigma for DoG stroke de-pooling (default: 1.2).
         #[arg(long, default_value_t = 1.2)]
         dog_sigma_small: f32,
@@ -888,9 +899,12 @@ enum Commands {
         /// Blend weight in `[0.0, 1.0]` for Stage 2 elastic sliding 2×2 quadrant Chamfer similarity (default: 0.20).
         #[arg(long, default_value_t = DEFAULT_ELASTIC_QUAD_WEIGHT)]
         elastic_quad_weight: f32,
-        /// Weight in `[0.0, 1.0]` for Stage 3 Cross-Edition Multi-Book Consensus boost (default: 0.02).
+        /// Weight in `[0.0, 1.0]` for Stage 3 Frequency-Fair Multi-Book Consensus boost (default: 0.02).
         #[arg(long, default_value_t = DEFAULT_CONSENSUS_WEIGHT)]
         consensus_weight: f32,
+        /// Empirical-Bayes reference book count `k_ref` for frequency-fair multi-book consensus (default: 8.0).
+        #[arg(long, default_value_t = DEFAULT_CONSENSUS_K_REF)]
+        consensus_k_ref: f32,
         /// Blend weight in `[0.0, 1.0]` for opt-in k-Reciprocal Jaccard similarity (default: 0.20).
         #[arg(long, default_value_t = DEFAULT_KREC_WEIGHT)]
         krec_weight: f32,
@@ -909,6 +923,85 @@ enum Commands {
         /// Maximum hits to render in `--sheet-out` contact sheet (default: 48, or all selected hits when --per-char > 0).
         #[arg(long)]
         sheet_limit: Option<usize>,
+    },
+
+    /// Automatic compound radical decomposition (`Left | Right` and `Top / Bottom`) + optional CJKVI IDS intersection and full-glyph EPIDX004 re-scoring.
+    DecomposeQuery {
+        /// Path to the prebuilt `.epidx` binary index.
+        #[arg(long, required = true)]
+        index: PathBuf,
+        /// Path to the query glyph image.
+        #[arg(long, required = true)]
+        query: PathBuf,
+        /// Optional CJKVI `ids.txt` file (`U+XXXX\tCHAR\tIDS`) for structural radical intersection.
+        #[arg(long)]
+        ids_file: Option<PathBuf>,
+        /// Number of top compound matches to return (default: 50).
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+        /// Number of top radical candidates retained per half (`Left`, `Right`, `Top`, `Bottom`; default: 25).
+        #[arg(long, default_value_t = 25)]
+        radical_top: usize,
+        /// Maximum variants per Unicode character in final compound ranking (default: 2).
+        #[arg(long, default_value_t = 2)]
+        max_per_char: usize,
+        /// Optional expected calibration character to report rank for.
+        #[arg(long)]
+        expected: Option<String>,
+        /// Use min(R,G,B) binarization for vermilion red seal queries.
+        #[arg(long)]
+        color_query: bool,
+        /// Apply Difference-of-Gaussians (DoG) stroke ridge de-pooling to query before thresholding.
+        #[arg(long, alias = "ridge")]
+        dog: bool,
+        /// Small Gaussian sigma for DoG stroke de-pooling (default: 1.2).
+        #[arg(long, default_value_t = 1.2)]
+        dog_sigma_small: f32,
+        /// Large Gaussian sigma for DoG stroke de-pooling (default: 12.0).
+        #[arg(long, default_value_t = 12.0)]
+        dog_sigma_large: f32,
+        /// Drop peripheral 8-connected components touching the query image boundary.
+        #[arg(long)]
+        drop_border_components: bool,
+        /// Use chromatic-distance + sqrt dynamic-range-compressed soft ink binarization on the query.
+        #[arg(long)]
+        soft_binarize: bool,
+        /// Extract and query BOTH standard RAW and DoG query masks.
+        #[arg(long)]
+        dual_binarize: bool,
+        /// Extract and query ALL THREE regimes (`raw` + `dog` + `soft`).
+        #[arg(long)]
+        tri_binarize: bool,
+        /// Optional square morphological closing radius `R` applied to query mask(s) (default: 0).
+        #[arg(long, default_value_t = 0)]
+        close_radius: usize,
+        /// Merge orthographic CJK variant groups into canonical headwords.
+        #[arg(long)]
+        merge_variants: bool,
+        /// Score every candidate against both original and horizontally mirrored (`反書`) query.
+        #[arg(long)]
+        mirror: bool,
+        /// Comma-separated query rotation angles in degrees (default: `-8,0,8`).
+        #[arg(long, default_value = "-8,0,8", allow_hyphen_values = true)]
+        angles: String,
+        /// Normalize Stage 1 coarse scores per book via z-score on half queries.
+        #[arg(long)]
+        zscore_books: bool,
+        /// Number of rayon worker threads (0 = all logical cores).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Optional path to write JSON decomposition + compound match report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Optional path to write visual contact-sheet PNG of ranked compound candidates.
+        #[arg(long)]
+        sheet_out: Option<PathBuf>,
+        /// Number of columns in `--sheet-out` contact sheet (default: 6).
+        #[arg(long, default_value_t = 6)]
+        sheet_cols: usize,
+        /// Maximum hits to render in `--sheet-out` contact sheet (default: 48).
+        #[arg(long, default_value_t = 48)]
+        sheet_limit: usize,
     },
 
     /// Built-in offline synthetic benchmark reporting single- and multi-threaded glyphs/sec.
@@ -1260,6 +1353,7 @@ fn main() -> Result<()> {
                     dog_sigma_small,
                     dog_sigma_large,
                     drop_border_components,
+                    ..Default::default()
                 },
                 ..Default::default()
             };
@@ -1579,6 +1673,7 @@ fn main() -> Result<()> {
                     dog_sigma_small,
                     dog_sigma_large,
                     drop_border_components,
+                    ..Default::default()
                 },
                 ..Default::default()
             };
@@ -1996,6 +2091,7 @@ fn main() -> Result<()> {
                     dog_sigma_small,
                     dog_sigma_large,
                     drop_border_components,
+                    ..Default::default()
                 },
                 ..Default::default()
             };
@@ -2159,6 +2255,7 @@ fn main() -> Result<()> {
                     dog_sigma_small,
                     dog_sigma_large,
                     drop_border_components,
+                    ..Default::default()
                 },
                 ..Default::default()
             };
@@ -2388,6 +2485,9 @@ fn main() -> Result<()> {
             color_query,
             dog,
             dual_binarize,
+            soft_binarize,
+            tri_binarize,
+            close_radius,
             dog_sigma_small,
             dog_sigma_large,
             drop_border_components,
@@ -2418,6 +2518,7 @@ fn main() -> Result<()> {
             chamfer_weight,
             elastic_quad_weight,
             consensus_weight,
+            consensus_k_ref,
             krec_weight,
             threads,
             json_out,
@@ -2454,6 +2555,7 @@ fn main() -> Result<()> {
                 zscore_books,
                 save_mask,
                 dual_binarize,
+                tri_binarize,
                 no_hog245,
                 no_topo,
                 no_quad,
@@ -2471,12 +2573,15 @@ fn main() -> Result<()> {
                 chamfer_weight,
                 elastic_quad_weight,
                 consensus_weight,
+                consensus_k_ref,
                 krec_weight,
                 preprocess: PreprocessConfig {
                     dog,
                     dog_sigma_small,
                     dog_sigma_large,
                     drop_border_components,
+                    soft_binarize,
+                    close_radius,
                 },
                 ..Default::default()
             };
@@ -2496,7 +2601,7 @@ fn main() -> Result<()> {
                     );
                 }
                 println!(
-                    "Queried {}/{} indexed glyphs in {:.2} ms (load {:.1} ms, total {:.1} ms) [mode={}, multi_aspect={}, dual_bin={}, merge_var={}, dual_pool={}, hog245={}, fgw={}, mass_guard={}, chamfer={}, equad={}, consensus={}, qe={}, krec={}, topo={}, quad={}, partial_ot={}, pool={}]",
+                    "Queried {}/{} indexed glyphs in {:.2} ms (load {:.1} ms, total {:.1} ms) [mode={}, multi_aspect={}, dual_bin={}, tri_bin={}, soft_bin={}, close_r={}, merge_var={}, dual_pool={}, hog245={}, fgw={}, mass_guard={}, chamfer={}, equad={}, consensus={}, qe={}, krec={}, topo={}, quad={}, partial_ot={}, pool={}]",
                     report.active_entries,
                     report.indexed_entries,
                     report.query_ms,
@@ -2505,6 +2610,9 @@ fn main() -> Result<()> {
                     report.mode.as_str(),
                     report.multi_aspect,
                     report.dual_binarize,
+                    report.tri_binarize,
+                    report.soft_binarize,
+                    report.close_radius,
                     report.merge_variants,
                     matches!(report.mode, IndexQueryMode::Balanced | IndexQueryMode::Ensemble)
                         && !report.no_dual_pool
@@ -2522,10 +2630,11 @@ fn main() -> Result<()> {
                     report.partial_ot,
                     report.rerank_pool
                 );
+                let show_bin = report.dual_binarize || report.tri_binarize || report.soft_binarize;
                 for (rank, h) in report.matches.iter().take(12).enumerate() {
                     let mir_tag = if h.mirrored { " [M]" } else { "" };
                     let ang_tag = format_angle_tag(h.angle);
-                    let bin_tag = if report.dual_binarize {
+                    let bin_tag = if show_bin {
                         h.binarize_mode
                             .as_deref()
                             .map(|m| format!(" [{m}]"))
@@ -2597,7 +2706,7 @@ fn main() -> Result<()> {
                         slice,
                         sp,
                         sheet_cols,
-                        report.dual_binarize,
+                        show_bin,
                     )?;
                     println!("Saved contact sheet -> {}", sp.display());
                 }
@@ -2637,6 +2746,158 @@ fn main() -> Result<()> {
                         render_index_contact_sheets(&report, sp, sheet_cols, effective_sheet_limit)?;
                     println!("Saved {} contact sheet(s)", written.len());
                 }
+            }
+        }
+
+        Commands::DecomposeQuery {
+            index,
+            query,
+            ids_file,
+            top,
+            radical_top,
+            max_per_char,
+            expected,
+            color_query,
+            dog,
+            dog_sigma_small,
+            dog_sigma_large,
+            drop_border_components,
+            soft_binarize,
+            dual_binarize,
+            tri_binarize,
+            close_radius,
+            merge_variants,
+            mirror,
+            angles,
+            zscore_books,
+            threads,
+            json_out,
+            sheet_out,
+            sheet_cols,
+            sheet_limit,
+        } => {
+            configure_rayon_threads(threads);
+            let parsed_angles = parse_angles(&angles)?;
+            let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
+            let cfg = DecomposeQueryConfig {
+                top_k: top,
+                radical_top,
+                max_per_char,
+                color_query,
+                dual_binarize,
+                tri_binarize,
+                merge_variants,
+                mirror,
+                multi_aspect: true,
+                angles: parsed_angles,
+                zscore_books,
+                ids_file,
+                expected: expected_ch,
+                preprocess: PreprocessConfig {
+                    dog,
+                    dog_sigma_small,
+                    dog_sigma_large,
+                    drop_border_components,
+                    soft_binarize,
+                    close_radius,
+                },
+                ..Default::default()
+            };
+            let report = run_decompose_query(&index, &query, &cfg)?;
+            println!(
+                "Decomposed {} ({}x{}, split_x={} [{:.2}, valley={:.3}], split_y={} [{:.2}, valley={:.3}]) in {:.1} ms (load {:.1} ms)",
+                query.display(),
+                report.split.bbox_w,
+                report.split.bbox_h,
+                report.split.split_x,
+                report.split.split_x_frac,
+                report.split.x_valley_cost,
+                report.split.split_y,
+                report.split.split_y_frac,
+                report.split.y_valley_cost,
+                report.query_ms,
+                report.load_ms
+            );
+            let fmt_top = |hits: &[epigraphy_core::epidx::IndexHit]| -> String {
+                hits.iter()
+                    .take(8)
+                    .map(|h| format!("{}({:.2})", h.char, h.score))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            println!("  Left   top: {}", fmt_top(&report.left_matches));
+            println!("  Right  top: {}", fmt_top(&report.right_matches));
+            println!("  Top    top: {}", fmt_top(&report.top_matches));
+            println!("  Bottom top: {}", fmt_top(&report.bottom_matches));
+            if report.ids_file.is_some() {
+                println!(
+                    "  IDS shortlist: {} headwords ({} entries) -> {} ranked compound hits",
+                    report.ids_shortlist_chars,
+                    report.ids_shortlist_entries,
+                    report.matches.len()
+                );
+                for (rank, ch) in report.matches.iter().take(12).enumerate() {
+                    let h = &ch.hit;
+                    let ids_tag = ch
+                        .ids
+                        .as_ref()
+                        .map(|ev| {
+                            format!(
+                                " [{} {}={}({:.2})+{}({:.2})]",
+                                ev.axis,
+                                ev.ids_sequence,
+                                ev.part_a,
+                                ev.part_a_score,
+                                ev.part_b,
+                                ev.part_b_score
+                            )
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "  #{:2} {} ({}) [{}] score={:.4}{}",
+                        rank + 1,
+                        h.char,
+                        h.codepoint,
+                        h.book_name,
+                        h.score,
+                        ids_tag
+                    );
+                }
+                if let Some(exp) = &report.expected_rank {
+                    println!(
+                        "  Expected '{}' ({}): distinct_rank=#{} raw_rank=#{} score={:.4} [{}]",
+                        exp.char,
+                        exp.codepoint,
+                        exp.distinct_char_rank,
+                        exp.raw_rank,
+                        exp.score,
+                        exp.book_name
+                    );
+                }
+            }
+            if let Some(jp) = &json_out {
+                write_json(jp, &report)?;
+                println!("Saved decompose-query JSON report -> {}", jp.display());
+            }
+            if let Some(sp) = &sheet_out {
+                let raw_hits: Vec<epigraphy_core::epidx::IndexHit> = if !report.matches.is_empty() {
+                    report.matches.iter().map(|m| m.hit.clone()).collect()
+                } else {
+                    let mut combined = Vec::new();
+                    combined.extend(report.left_matches.iter().take(6).cloned());
+                    combined.extend(report.right_matches.iter().take(6).cloned());
+                    combined.extend(report.top_matches.iter().take(6).cloned());
+                    combined.extend(report.bottom_matches.iter().take(6).cloned());
+                    combined
+                };
+                let slice = if sheet_limit > 0 {
+                    &raw_hits[..raw_hits.len().min(sheet_limit)]
+                } else {
+                    &raw_hits[..]
+                };
+                let show_bin = report.dual_binarize || report.tri_binarize || report.soft_binarize;
+                render_index_contact_sheet_with_options(&query, slice, sp, sheet_cols, show_bin)?;
+                println!("Saved decompose-query contact sheet -> {}", sp.display());
             }
         }
 

@@ -7,6 +7,7 @@
 
 pub mod codh;
 pub mod components;
+pub mod decompose;
 pub mod descriptor;
 pub mod epidx;
 pub mod features;

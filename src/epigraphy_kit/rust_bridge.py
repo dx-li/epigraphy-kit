@@ -1002,6 +1002,9 @@ def query_rust_index(
     color_query: bool = False,
     dog: bool = False,
     dual_binarize: bool = False,
+    soft_binarize: bool = False,
+    tri_binarize: bool = False,
+    close_radius: int = 0,
     dog_sigma_small: float = 1.2,
     dog_sigma_large: float = 12.0,
     drop_border_components: bool = False,
@@ -1028,6 +1031,7 @@ def query_rust_index(
     chamfer_weight: float = 0.20,
     elastic_quad_weight: float = 0.20,
     consensus_weight: float = 0.02,
+    consensus_k_ref: float = 8.0,
     krec_weight: float = 0.20,
     threads: int = 0,
     json_out: PathLike[str] | str | None = None,
@@ -1079,6 +1083,8 @@ def query_rust_index(
                 str(float(elastic_quad_weight)),
                 "--consensus-weight",
                 str(float(consensus_weight)),
+                "--consensus-k-ref",
+                str(float(consensus_k_ref)),
                 "--krec-weight",
                 str(float(krec_weight)),
                 "--threads",
@@ -1128,6 +1134,21 @@ def query_rust_index(
                         str(float(dog_sigma_large)),
                     ]
                 )
+        if soft_binarize:
+            cmd.append("--soft-binarize")
+        if tri_binarize:
+            cmd.append("--tri-binarize")
+            if not dog and not dual_binarize:
+                cmd.extend(
+                    [
+                        "--dog-sigma-small",
+                        str(float(dog_sigma_small)),
+                        "--dog-sigma-large",
+                        str(float(dog_sigma_large)),
+                    ]
+                )
+        if close_radius and int(close_radius) > 0:
+            cmd.extend(["--close-radius", str(int(close_radius))])
         if drop_border_components:
             cmd.append("--drop-border-components")
         if mirror:
@@ -1179,6 +1200,111 @@ def query_rust_index(
                 cmd.extend(["--sheet-limit", str(int(sheet_limit))])
             elif not (per_char and int(per_char) > 0):
                 cmd.extend(["--sheet-limit", "48"])
+
+        _run_rust_cli(bin_path, cmd)
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def decompose_rust_query(
+    index_path: PathLike[str] | str,
+    query_path: PathLike[str] | str,
+    *,
+    ids_file: PathLike[str] | str | None = None,
+    top: int = 50,
+    radical_top: int = 25,
+    max_per_char: int = 2,
+    expected: str | None = None,
+    color_query: bool = False,
+    dog: bool = False,
+    dog_sigma_small: float = 1.2,
+    dog_sigma_large: float = 12.0,
+    drop_border_components: bool = False,
+    soft_binarize: bool = False,
+    dual_binarize: bool = False,
+    tri_binarize: bool = False,
+    close_radius: int = 0,
+    merge_variants: bool = False,
+    mirror: bool = False,
+    angles: str | Sequence[float] = "-8,0,8",
+    zscore_books: bool = False,
+    threads: int = 0,
+    json_out: PathLike[str] | str | None = None,
+    sheet_out: PathLike[str] | str | None = None,
+    sheet_cols: int = 6,
+    sheet_limit: int = 48,
+    rust_bin: PathLike[str] | str | None = None,
+) -> dict[str, Any]:
+    """Run automatic compound radical decomposition + optional CJKVI IDS intersection via
+    ``epigraphy-rs decompose-query``.
+    """
+    bin_path = _require_rust_binary(rust_bin)
+    angles_spec = _format_angles_spec(angles)
+
+    with tempfile.TemporaryDirectory(prefix="epigraphy_rs_decompose_") as tmpdir:
+        out_json = (
+            Path(json_out) if json_out is not None else (Path(tmpdir) / "decompose_query.json")
+        )
+        cmd: list[str] = [
+            "decompose-query",
+            "--index",
+            str(index_path),
+            "--query",
+            str(query_path),
+            "--top",
+            str(int(top)),
+            "--radical-top",
+            str(int(radical_top)),
+            "--max-per-char",
+            str(int(max_per_char)),
+            f"--angles={angles_spec}",
+            "--threads",
+            str(int(threads)),
+            "--json-out",
+            str(out_json),
+        ]
+        if ids_file is not None:
+            cmd.extend(["--ids-file", str(ids_file)])
+        if expected:
+            cmd.extend(["--expected", str(expected)])
+        if color_query:
+            cmd.append("--color-query")
+        if dog:
+            cmd.extend(
+                [
+                    "--dog",
+                    "--dog-sigma-small",
+                    str(float(dog_sigma_small)),
+                    "--dog-sigma-large",
+                    str(float(dog_sigma_large)),
+                ]
+            )
+        if drop_border_components:
+            cmd.append("--drop-border-components")
+        if soft_binarize:
+            cmd.append("--soft-binarize")
+        if dual_binarize:
+            cmd.append("--dual-binarize")
+        if tri_binarize:
+            cmd.append("--tri-binarize")
+        if close_radius and int(close_radius) > 0:
+            cmd.extend(["--close-radius", str(int(close_radius))])
+        if merge_variants:
+            cmd.append("--merge-variants")
+        if mirror:
+            cmd.append("--mirror")
+        if zscore_books:
+            cmd.append("--zscore-books")
+        if sheet_out is not None:
+            cmd.extend(
+                [
+                    "--sheet-out",
+                    str(sheet_out),
+                    "--sheet-cols",
+                    str(int(sheet_cols)),
+                    "--sheet-limit",
+                    str(int(sheet_limit)),
+                ]
+            )
 
         _run_rust_cli(bin_path, cmd)
         return json.loads(out_json.read_text(encoding="utf-8"))

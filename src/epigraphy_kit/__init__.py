@@ -84,6 +84,7 @@ from epigraphy_kit.preprocess import (
 from epigraphy_kit.rust_bridge import (
     ENV_RUST_BIN,
     build_rust_index,
+    decompose_rust_query,
     extract_components,
     find_rust_binary,
     has_rust_engine,
@@ -148,7 +149,7 @@ from epigraphy_kit.woodblock_scan import (
     scan_woodblock_pages,
 )
 
-__version__ = "0.16.1"
+__version__ = "0.17.0"
 
 __all__ = [
     "__version__",
@@ -219,6 +220,7 @@ __all__ = [
     "compute_ink_darkness_map",
     "compute_skeleton_descriptor",
     "decode_glyph_b64",
+    "decompose_rust_query",
     "detect_horizontal_bars",
     "export_hits_json",
     "extract_artifact_ink",

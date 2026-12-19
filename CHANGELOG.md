@@ -2,6 +2,23 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.17.0] - 2026-12-19
+
+### Added & Improved
+- **Chromatic-Distance + Dynamic-Range-Compressed Soft Ink Binarization (`--soft-binarize`, `--tri-binarize`, `--close-radius`)** (`rust/src/preprocess.rs`, `codh.rs`, `epidx.rs`, `sheet.rs`, `main.rs`, `rust_bridge.py`):
+  - Added `extract_chroma_drop_rgb(img, sigma_frac)` computing full 3-channel positive Euclidean color drop $d(x,y) = \sqrt{\sum_{c \in \{R,G,B\}} \max(0, \mathrm{bg}_c(x,y) - I_c(x,y))^2}$ against a local Gaussian-blurred RGB background (capturing vermilion, cobalt, sepia, and black inks at full 3-channel SNR).
+  - Added `binarize_soft_chroma(img, cfg)` applying square-root dynamic-range compression $s = \sqrt{d}$ (preventing heavy pooled ink blotches from pushing thresholds above faint dry-stamped strokes) with a MAD-floored adaptive threshold $\max(\mathrm{med}(s) + 3.5\max(\mathrm{MAD}(s), 0.4),\, p_{99}(s)\cdot 0.36,\, \sqrt{18})$, honoring `--drop-border-components`, `border_trim`, and dust-speck removal.
+  - Wired `--soft-binarize` (single-pass soft chromatic mask), `--tri-binarize` (`raw` + `dog` + `soft` 3-regime query bank with **zero index format or size change**), and `--close-radius <R>` (optional square morphological closing healing `1..2R` px dry-stamp grain gaps) into `query-index` and `rust_bridge.query_rust_index(...)`.
+  - Upgraded `--save-mask` to render a **6-panel (`RAW + DoG + SOFT`)** 3-row diagnostic preview when `--tri-binarize` is enabled, and updated contact-sheet provenance badges to display `[raw]`, `[dog]`, and `[soft]`.
+- **Frequency-Fair Empirical-Bayes Multi-Book Consensus (`apply_multibook_consensus_fair`, `--consensus-k-ref`)** (`rust/src/rerank.rs`, `epidx.rs`, `main.rs`, `rust_bridge.py`):
+  - Replaced unnormalized multi-book consensus sums with an Empirical-Bayes frequency-normalized estimator scaling corroborating excess by $\sqrt{k_{\text{ref}} / (k_{\text{ref}} + n_{\text{other\_total}})}$ (`k_ref = 8.0` default, computed in `< 1 ms` from `active_indices`) plus a calibrated support-rate bonus for rare headwords achieving high corroboration across their attested editions, while strictly preserving zero boost for 1-book distractors and same-book duplicates.
+- **Pure-Rust Automatic Compound Radical Decomposition & Optional CJKVI IDS Intersection (`epigraphy-rs decompose-query`)** (`rust/src/decompose.rs`, `lib.rs`, `main.rs`, `rust_bridge.py`, `__init__.py`):
+  - Added `auto_split_glyph_halves(mask)` performing component-aware minimum ink-crossing valley bipartition along X (`[0.25W, 0.75W]`) and Y (`[0.25H, 0.75H]`) without amputating overhanging stroke tips.
+  - Added the `decompose-query` CLI subcommand and Python `decompose_rust_query(...)` wrapper: queries `EPIDX004` in-memory on `Left`, `Right`, `Top`, and `Bottom` sub-glyphs, optionally intersects Top-`K` radical candidates against standard CJKVI `ids.txt` (`⿰`/`⿲`/`⿺`/`⿸`/`⿹`/`⿵`/`⿶`/`⿴` for LR; `⿱`/`⿳` + vertical surrounds for TB) with built-in radical-variant (`氵↔水`, `亻↔人`, `忄↔心`, `扌↔手`, `衤↔衣`, `礻↔示`, `阝↔阜/邑`, `辶↔辵`, `艹↔艸`, `⺮↔竹`, `釒↔金`, `飠↔食`, `糹↔糸`, `犭↔犬`, `王↔玉`, etc.) and orthographic CJK variant expansion, and re-scores every IDS-shortlisted compound headword directly against the full query glyph in `EPIDX004`.
+- **Verified `v0.17.0` Public `EpiBench` Results (`docs/BENCHMARKS.md`):**
+  - **`EpiBench-CrossBook-600` (`148,842` disjoint gallery, `--threads 4`):** Frequency-fair Empirical-Bayes consensus (`k_ref=8.0`) improves overall retrieval from `39.83% → 41.00% R@1` (`+1.17 pp`), `57.00% → 57.33% R@5`, and `0.4797 → 0.4858 MRR` (`+0.0061`, `70W/43L/487T`) at identical latency (`148.8 ms/q`), while boosting **rare headwords (`total_books <= 3`, $n = 76$)** from **`11.84% → 15.79% R@1`** (`+3.95 pp`, `+33%` relative) and **`0.1987 → 0.2241 MRR`** (`+0.0254`, `16W/3L/57T`, **$p = 0.0298$**).
+  - **`EpiBench-PhysDeg-300` (`148,842` disjoint gallery, `--threads 4`):** `--tri-binarize` leaps from `16.00% → 18.00% R@1` (`+2.00 pp`), `27.67% → 30.33% R@5`, `34.00% → 35.67% R@10`, `49.33% → 50.33% R@50`, and **`0.2179 → 0.2355 MRR`** (**`+0.0176 MRR`**, 95% CI `[+0.0018, +0.0346]`, **$p = 0.0366$** vs. `v0.16.1 dual`), while `--tri-binarize --close-radius 1` reaches **`18.33% R@1` / `36.33% R@10` / `0.2399 MRR`** (`+0.0221 MRR`), and single-pass `--soft-binarize` matches/exceeds `v0.16.1 dual` on `R@5` (`29.33%`) and `R@20` (`42.00%`) at **`152.2 ms/q`** (`43%` faster).
+
 ## [0.16.1] - 2026-12-18
 
 ### Added & Improved

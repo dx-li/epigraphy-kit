@@ -7,9 +7,9 @@ use crate::descriptor::{
 };
 use crate::features::{format_angle_short, ChamferGrid};
 use crate::preprocess::{
-    binarize_glyph, extract_artifact_mask, extract_grayscale, extract_min_rgb, load_image_bytes,
-    load_image_path, tight_bbox, ArtifactExtractConfig, BinarizeConfig, BinaryMask,
-    PreprocessConfig,
+    binarize_glyph, binarize_soft_chroma, close_binary_box, extract_artifact_mask,
+    extract_grayscale, extract_min_rgb, load_image_bytes, load_image_path, tight_bbox,
+    ArtifactExtractConfig, BinarizeConfig, BinaryMask, PreprocessConfig,
 };
 use crate::sheet::{
     draw_ascii_text, paste_tile_card, render_mask_skeleton_preview, resolve_query_sheet_path,
@@ -548,7 +548,9 @@ pub fn extract_query_mask_from_path(
     )
 }
 
-/// Extract query binary mask from an image file path with optional DoG stroke de-pooling.
+/// Extract query binary mask from an image file path with optional DoG stroke de-pooling,
+/// dynamic-range-compressed chromatic soft binarization (`soft_binarize`), border-component
+/// rejection, and morphological box closing (`close_radius`).
 pub fn extract_query_mask_from_path_with_preprocess(
     query_path: &Path,
     color_mode: bool,
@@ -566,10 +568,21 @@ pub fn extract_query_mask_from_path_with_preprocess(
     if preprocess.drop_border_components {
         bcfg.drop_border_components = true;
     }
-    if color_mode {
+    let mask = if preprocess.soft_binarize {
+        binarize_soft_chroma(&img, &bcfg).ok_or_else(|| {
+            anyhow!(
+                "failed to soft-binarize query glyph: {}",
+                query_path.display()
+            )
+        })?
+    } else if color_mode {
         let lum = extract_min_rgb(&img);
-        binarize_glyph(&lum, &bcfg)
-            .ok_or_else(|| anyhow!("failed to binarize color query glyph: {}", query_path.display()))
+        binarize_glyph(&lum, &bcfg).ok_or_else(|| {
+            anyhow!(
+                "failed to binarize color query glyph: {}",
+                query_path.display()
+            )
+        })?
     } else {
         let lum = extract_grayscale(&img);
         let mut acfg = ArtifactExtractConfig::default();
@@ -581,15 +594,22 @@ pub fn extract_query_mask_from_path_with_preprocess(
         if preprocess.drop_border_components {
             acfg.drop_border_components = true;
         }
-        let mask = extract_artifact_mask(&lum, &acfg);
-        if mask.count_ones() >= 12 {
-            Ok(mask)
+        let m = extract_artifact_mask(&lum, &acfg);
+        if m.count_ones() >= 12 {
+            m
         } else {
             // Fall back to min-RGB adaptive binarization for clean black-on-white query crops
             let lum_min = extract_min_rgb(&img);
-            binarize_glyph(&lum_min, &bcfg)
-                .ok_or_else(|| anyhow!("no foreground ink found in query: {}", query_path.display()))
+            binarize_glyph(&lum_min, &bcfg).ok_or_else(|| {
+                anyhow!("no foreground ink found in query: {}", query_path.display())
+            })?
         }
+    };
+
+    if preprocess.close_radius > 0 {
+        Ok(close_binary_box(&mask, preprocess.close_radius))
+    } else {
+        Ok(mask)
     }
 }
 

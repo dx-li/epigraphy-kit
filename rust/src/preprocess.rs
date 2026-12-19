@@ -181,8 +181,9 @@ pub enum ThinningMethod {
     GuoHall,
 }
 
-/// Preprocessing configuration for stroke de-pooling (`--dog` / `--ridge`) and optional
-/// border-touching shadow rejection (`--drop-border-components`).
+/// Preprocessing configuration for stroke de-pooling (`--dog` / `--ridge`), dynamic-range-compressed
+/// chromatic binarization (`--soft-binarize`), optional border-touching shadow rejection
+/// (`--drop-border-components`), and optional morphological box closing (`--close-radius`).
 ///
 /// DoG suppresses broad pooled ink blobs and uneven background illumination while preserving
 /// closely spaced dark stroke ridges (common in underglaze porcelain, wet brush, or heavy rubbings).
@@ -194,6 +195,8 @@ pub struct PreprocessConfig {
     pub dog_sigma_small: f32,
     pub dog_sigma_large: f32,
     pub drop_border_components: bool,
+    pub soft_binarize: bool,
+    pub close_radius: usize,
 }
 
 impl Default for PreprocessConfig {
@@ -203,6 +206,8 @@ impl Default for PreprocessConfig {
             dog_sigma_small: 1.2,
             dog_sigma_large: 12.0,
             drop_border_components: false,
+            soft_binarize: false,
+            close_radius: 0,
         }
     }
 }
@@ -355,6 +360,50 @@ pub fn extract_grayscale(img: &DynamicImage) -> GrayImageF32 {
         height: h as usize,
         data,
     }
+}
+
+/// Extract per-pixel Euclidean positive color drop from a local Gaussian-blurred RGB background:
+///
+/// `d(x, y) = sqrt(sum_{c in R,G,B} max(0, bg_c(x, y) - I_c(x, y))^2)`
+///
+/// Captures vermilion, cobalt, sepia, and black inks at full 3-channel SNR rather than collapsing
+/// to a single channel via `min(R, G, B)` or Rec. 601 luma.
+pub fn extract_chroma_drop_rgb(img: &DynamicImage, sigma_frac: f32) -> GrayImageF32 {
+    let rgb = img.to_rgb8();
+    let (w_u32, h_u32) = rgb.dimensions();
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
+    let n = w * h;
+    if n == 0 {
+        return GrayImageF32::zeros(w, h);
+    }
+
+    let raw = rgb.as_raw();
+    let mut r_data = Vec::with_capacity(n);
+    let mut g_data = Vec::with_capacity(n);
+    let mut b_data = Vec::with_capacity(n);
+    for px in raw.chunks_exact(3) {
+        r_data.push(px[0] as f32);
+        g_data.push(px[1] as f32);
+        b_data.push(px[2] as f32);
+    }
+
+    let sigma = (w.max(h) as f32 * sigma_frac).max(1.0);
+    let r_img = GrayImageF32::from_vec(w, h, r_data);
+    let g_img = GrayImageF32::from_vec(w, h, g_data);
+    let b_img = GrayImageF32::from_vec(w, h, b_data);
+    let bg_r = gaussian_blur_f32(&r_img, sigma);
+    let bg_g = gaussian_blur_f32(&g_img, sigma);
+    let bg_b = gaussian_blur_f32(&b_img, sigma);
+
+    let mut d_data = Vec::with_capacity(n);
+    for i in 0..n {
+        let dr = (bg_r.data[i] - r_img.data[i]).max(0.0);
+        let dg = (bg_g.data[i] - g_img.data[i]).max(0.0);
+        let db = (bg_b.data[i] - b_img.data[i]).max(0.0);
+        d_data.push((dr * dr + dg * dg + db * db).sqrt());
+    }
+    GrayImageF32::from_vec(w, h, d_data)
 }
 
 /// Compute linear-interpolated percentile (`q` in `[0, 100]`), matching `numpy.percentile`.
@@ -801,6 +850,79 @@ pub fn binarize_glyph(lum: &GrayImageF32, cfg: &BinarizeConfig) -> Option<Binary
         data,
     };
     Some(remove_dust_specks(&mask))
+}
+
+/// Chromatic-distance + dynamic-range-compressed soft ink binarization.
+///
+/// Computes the full 3-channel positive color drop `d = extract_chroma_drop_rgb(img, cfg.bg_sigma_frac)`,
+/// applies square-root dynamic-range compression `s = sqrt(d)` so heavy pooled ink blotches do not
+/// push the global threshold above faint dry-stamped strokes, thresholds at:
+///
+/// `thr = max(med(s) + 3.5 * max(MAD(s), 0.4), hi_99 * 0.36, sqrt(18.0))`
+///
+/// (honoring `cfg.percentile`, `cfg.threshold_frac`, `cfg.threshold_min`, `cfg.drop_border_components`,
+/// and `cfg.border_trim`), and strips isolated dust specks.
+pub fn binarize_soft_chroma(img: &DynamicImage, cfg: &BinarizeConfig) -> Option<BinaryMask> {
+    let d_img = extract_chroma_drop_rgb(img, cfg.bg_sigma_frac);
+    let w = d_img.width;
+    let h = d_img.height;
+    if h < cfg.min_dim || w < cfg.min_dim {
+        return None;
+    }
+
+    let s: Vec<f32> = d_img.data.iter().map(|&d| d.max(0.0).sqrt()).collect();
+    let hi_99 = percentile_f32(&s, cfg.percentile);
+    let floor_thr = cfg.threshold_min.max(0.0).sqrt();
+    if hi_99 < floor_thr {
+        return None;
+    }
+
+    let med = median_f32(&s);
+    let abs_dev: Vec<f32> = s.iter().map(|&v| (v - med).abs()).collect();
+    let mad = median_f32(&abs_dev);
+    let mad_thr = med + 3.5 * mad.max(0.4);
+    let pct_thr = hi_99 * cfg.threshold_frac;
+    let thr = mad_thr.max(pct_thr).max(floor_thr);
+
+    let mut data: Vec<u8> = s
+        .iter()
+        .map(|&v| if v > thr { 1u8 } else { 0u8 })
+        .collect();
+
+    if cfg.drop_border_components {
+        let pre = BinaryMask {
+            width: w,
+            height: h,
+            data,
+        };
+        data = drop_border_touching_components(&pre).data;
+    }
+
+    if cfg.border_trim > 0 && h > 16 && w > 16 {
+        let bt = cfg.border_trim.min(h / 2).min(w / 2);
+        for y in 0..bt {
+            for x in 0..w {
+                data[y * w + x] = 0;
+                data[(h - 1 - y) * w + x] = 0;
+            }
+        }
+        for y in 0..h {
+            for x in 0..bt {
+                data[y * w + x] = 0;
+                data[y * w + (w - 1 - x)] = 0;
+            }
+        }
+    }
+
+    let mask = remove_dust_specks(&BinaryMask {
+        width: w,
+        height: h,
+        data,
+    });
+    if mask.count_ones() == 0 {
+        return None;
+    }
+    Some(mask)
 }
 
 /// Remove tiny isolated dust specks (`< max(6, 0.5% of total ink)`) via 4-connected
@@ -2373,5 +2495,62 @@ mod tests {
         // Outer bounding box stays exact [10, 10, 32, 20]
         let bb = tight_bbox(&closed).unwrap();
         assert_eq!((bb.x0, bb.y0, bb.x1, bb.y1), (10, 10, 32, 20));
+    }
+
+    #[test]
+    fn test_extract_chroma_drop_rgb_and_soft_binarize_recover_faint_strokes_beside_pooled_ink() {
+        // 96x96 warm-paper canvas (235, 228, 214) containing:
+        // (1) Heavy pooled dark cobalt/black ink blotch on the left (x in 16..34, y in 20..76 -> rgb [15, 18, 28])
+        // (2) Faint dry-stamped vermilion/sepia vertical stroke on the right (x in 64..70, y in 20..76 -> rgb [205, 182, 168])
+        // In linear min(R,G,B), the heavy blotch pushes hi_99 ~ 200 -> thr ~ 72, wiping out the faint stroke (drop ~ 46).
+        // Under sqrt-compressed 3-channel chroma drop (binarize_soft_chroma), BOTH strokes survive cleanly!
+        let mut rgb = RgbImage::from_pixel(96, 96, Rgb([235, 228, 214]));
+        for y in 20..76 {
+            for x in 16..34 {
+                rgb.put_pixel(x, y, Rgb([15, 18, 28]));
+            }
+            for x in 64..70 {
+                rgb.put_pixel(x, y, Rgb([205, 182, 168]));
+            }
+        }
+        let dyn_img = DynamicImage::ImageRgb8(rgb);
+
+        let d_map = extract_chroma_drop_rgb(&dyn_img, 0.25);
+        assert!(
+            d_map.get(25, 48) > 250.0,
+            "heavy dark ink should have high 3-channel drop, got {}",
+            d_map.get(25, 48)
+        );
+        assert!(
+            d_map.get(67, 48) > 45.0,
+            "faint chromatic stroke should gain full 3-channel SNR, got {}",
+            d_map.get(67, 48)
+        );
+
+        let raw_mask = binarize_glyph(&extract_min_rgb(&dyn_img), &BinarizeConfig::default()).unwrap();
+        let soft_mask = binarize_soft_chroma(&dyn_img, &BinarizeConfig::default()).unwrap();
+
+        // Linear binarization loses the faint dry-stamped stroke due to the pooled blotch
+        assert!(
+            !raw_mask.get(67, 48),
+            "expected linear raw binarization to drop faint stroke next to heavy blotch"
+        );
+        // Soft chromatic sqrt-compressed binarization retains BOTH strokes cleanly
+        assert!(
+            soft_mask.get(25, 48),
+            "soft chroma must keep heavy left stroke"
+        );
+        assert!(
+            soft_mask.get(67, 48),
+            "soft chroma must recover faint dry-stamped right stroke"
+        );
+        assert!(
+            !soft_mask.get(48, 48),
+            "clean interior background must stay zero"
+        );
+
+        // Uniform blank canvas returns None cleanly
+        let blank = DynamicImage::ImageRgb8(RgbImage::from_pixel(48, 48, Rgb([230, 225, 215])));
+        assert!(binarize_soft_chroma(&blank, &BinarizeConfig::default()).is_none());
     }
 }

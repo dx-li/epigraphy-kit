@@ -2988,3 +2988,200 @@ fn test_cli_v015_build_index_and_query_index_end_to_end() {
     assert!(mv_mask.exists());
     assert!(mv_sheet.exists());
 }
+
+#[test]
+fn test_cli_v017_tri_binarize_close_radius_and_decompose_query() {
+    let dir = tempdir().unwrap();
+
+    let encode_rgb = |im: &RgbImage| -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(im.clone())
+            .write_to(&mut Cursor::new(&mut bytes), ImageOutputFormat::Png)
+            .unwrap();
+        bytes
+    };
+
+    // Draw distinct left radical (水), right radical (工), compound (江 = left + right), distractor (回)
+    let mut left_im = RgbImage::from_pixel(64, 64, Rgb([242, 238, 228]));
+    for y in 10..54 {
+        for x in 26..38 {
+            left_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    for x in 14..50 {
+        for y in 28..36 {
+            left_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+
+    let mut right_im = RgbImage::from_pixel(64, 64, Rgb([242, 238, 228]));
+    for x in 12..52 {
+        for y in 10..18 {
+            right_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+        for y in 46..54 {
+            right_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    for y in 10..54 {
+        for x in 28..36 {
+            right_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+
+    let mut comp_im = RgbImage::from_pixel(96, 64, Rgb([242, 238, 228]));
+    for y in 10..54 {
+        for x in 18..26 {
+            comp_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    for x in 8..36 {
+        for y in 28..36 {
+            comp_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    for x in 52..88 {
+        for y in 10..18 {
+            comp_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+        for y in 46..54 {
+            comp_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    for y in 10..54 {
+        for x in 66..74 {
+            comp_im.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+
+    let mut box_im = RgbImage::from_pixel(64, 64, Rgb([242, 238, 228]));
+    for y in 10..54 {
+        for x in 10..54 {
+            if !(16..48).contains(&y) || !(16..48).contains(&x) {
+                box_im.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+    }
+
+    let zpath = dir.path().join("TE00001_v017.zip");
+    {
+        let f = File::create(&zpath).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = FileOptions::default();
+        for (code, im) in [
+            ("U+6C34", &left_im),
+            ("U+5DE5", &right_im),
+            ("U+6C5F", &comp_im),
+            ("U+56DE", &box_im),
+        ] {
+            zw.start_file(format!("TE00001/characters/{code}/001.png"), opts)
+                .unwrap();
+            zw.write_all(&encode_rgb(im)).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    let idx_path = dir.path().join("v017.epidx");
+    let out_b = Command::new(epigraphy_bin())
+        .args([
+            "build-index",
+            "--zips",
+            zpath.to_str().unwrap(),
+            "--out",
+            idx_path.to_str().unwrap(),
+            "--threads",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_b.status.success(),
+        "build-index failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+
+    let q_path = dir.path().join("q_jiang.png");
+    comp_im.save(&q_path).unwrap();
+
+    let ids_path = dir.path().join("ids_v017.txt");
+    std::fs::write(&ids_path, "U+6C5F\t江\t⿰氵工\nU+56DE\t回\t⿴口口\n").unwrap();
+
+    // 1. query-index with --tri-binarize --close-radius 1 --save-mask (6-panel)
+    let tri_json = dir.path().join("tri.json");
+    let tri_mask = dir.path().join("tri_mask.png");
+    let tri_sheet = dir.path().join("tri_sheet.png");
+    let out_tri = Command::new(epigraphy_bin())
+        .args([
+            "query-index",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--query",
+            q_path.to_str().unwrap(),
+            "--tri-binarize",
+            "--close-radius",
+            "1",
+            "--angles",
+            "0",
+            "--threads",
+            "2",
+            "--save-mask",
+            tri_mask.to_str().unwrap(),
+            "--sheet-out",
+            tri_sheet.to_str().unwrap(),
+            "--json-out",
+            tri_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_tri.status.success(),
+        "query-index --tri-binarize failed: {}",
+        String::from_utf8_lossy(&out_tri.stderr)
+    );
+    let tdata: Value = serde_json::from_str(&std::fs::read_to_string(&tri_json).unwrap()).unwrap();
+    assert_eq!(tdata["tri_binarize"], true);
+    assert_eq!(tdata["close_radius"], 1);
+    assert_eq!(tdata["matches"][0]["char"], "江");
+    assert!(tri_mask.exists());
+    assert!(tri_sheet.exists());
+
+    // 2. decompose-query with --ids-file + --tri-binarize + --sheet-out
+    let dec_json = dir.path().join("dec.json");
+    let dec_sheet = dir.path().join("dec_sheet.png");
+    let out_dec = Command::new(epigraphy_bin())
+        .args([
+            "decompose-query",
+            "--index",
+            idx_path.to_str().unwrap(),
+            "--query",
+            q_path.to_str().unwrap(),
+            "--ids-file",
+            ids_path.to_str().unwrap(),
+            "--tri-binarize",
+            "--radical-top",
+            "10",
+            "--expected",
+            "江",
+            "--angles",
+            "0",
+            "--threads",
+            "2",
+            "--json-out",
+            dec_json.to_str().unwrap(),
+            "--sheet-out",
+            dec_sheet.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_dec.status.success(),
+        "decompose-query failed: {}",
+        String::from_utf8_lossy(&out_dec.stderr)
+    );
+    let ddata: Value = serde_json::from_str(&std::fs::read_to_string(&dec_json).unwrap()).unwrap();
+    assert_eq!(ddata["tri_binarize"], true);
+    assert_eq!(ddata["matches"][0]["char"], "江");
+    assert_eq!(ddata["matches"][0]["ids"]["axis"], "LR");
+    assert_eq!(ddata["expected_rank"]["distinct_char_rank"], 1);
+    assert!(dec_sheet.exists());
+}

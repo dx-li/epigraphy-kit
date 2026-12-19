@@ -1910,6 +1910,97 @@ def test_rust_bridge_v015_epidx_build_query_and_border_drop(tmp_path: Path) -> N
         rust_bridge.query_rust_index(idx_path, q_clean, mode="invalid")
 
 
+def test_rust_bridge_v017_soft_tri_binarize_close_and_decompose_query(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    import epigraphy_kit
+
+    assert epigraphy_kit.decompose_rust_query is rust_bridge.decompose_rust_query
+
+    if not rust_bridge.has_rust_engine():
+        pytest.skip("compiled epigraphy-rs binary not available")
+
+    def _encode_rgb(arr: np.ndarray) -> bytes:
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+        return buf.getvalue()
+
+    left = np.full((64, 64, 3), (242, 238, 228), dtype=np.uint8)
+    left[10:54, 26:38] = (20, 20, 20)
+    left[28:36, 14:50] = (20, 20, 20)
+
+    right = np.full((64, 64, 3), (242, 238, 228), dtype=np.uint8)
+    right[10:18, 12:52] = (20, 20, 20)
+    right[46:54, 12:52] = (20, 20, 20)
+    right[10:54, 28:36] = (20, 20, 20)
+
+    comp = np.full((64, 96, 3), (242, 238, 228), dtype=np.uint8)
+    comp[10:54, 18:26] = (20, 20, 20)
+    comp[28:36, 8:36] = (20, 20, 20)
+    comp[10:18, 52:88] = (20, 20, 20)
+    comp[46:54, 52:88] = (20, 20, 20)
+    comp[10:54, 66:74] = (20, 20, 20)
+
+    z_path = tmp_path / "TE00001_v017.zip"
+    with zipfile.ZipFile(z_path, "w") as zf:
+        zf.writestr("TE00001/characters/U+6C34/001.png", _encode_rgb(left))
+        zf.writestr("TE00001/characters/U+5DE5/001.png", _encode_rgb(right))
+        zf.writestr("TE00001/characters/U+6C5F/001.png", _encode_rgb(comp))
+
+    idx_path = tmp_path / "v017.epidx"
+    rust_bridge.build_rust_index([z_path], idx_path, threads=2)
+
+    q_path = tmp_path / "q_comp.png"
+    q_path.write_bytes(_encode_rgb(comp))
+    ids_path = tmp_path / "ids.txt"
+    ids_path.write_text("U+6C5F\t江\t⿰氵工\n", encoding="utf-8")
+
+    tri_mask = tmp_path / "tri_mask.png"
+    res_tri = rust_bridge.query_rust_index(
+        idx_path,
+        q_path,
+        tri_binarize=True,
+        close_radius=1,
+        angles="0",
+        save_mask=tri_mask,
+        threads=2,
+    )
+    assert res_tri["tri_binarize"] is True
+    assert res_tri["close_radius"] == 1
+    assert res_tri["matches"][0]["char"] == "江"
+    assert tri_mask.is_file()
+
+    res_soft = rust_bridge.query_rust_index(
+        idx_path,
+        q_path,
+        soft_binarize=True,
+        angles="0",
+        threads=2,
+    )
+    assert res_soft["soft_binarize"] is True
+    assert res_soft["matches"][0]["binarize_mode"] == "soft"
+
+    dec_sheet = tmp_path / "dec_sheet.png"
+    res_dec = rust_bridge.decompose_rust_query(
+        idx_path,
+        q_path,
+        ids_file=ids_path,
+        tri_binarize=True,
+        radical_top=10,
+        expected="江",
+        angles="0",
+        sheet_out=dec_sheet,
+        threads=2,
+    )
+    assert res_dec["tri_binarize"] is True
+    assert res_dec["matches"][0]["char"] == "江"
+    assert res_dec["matches"][0]["ids"]["axis"] == "LR"
+    assert res_dec["expected_rank"]["distinct_char_rank"] == 1
+    assert dec_sheet.is_file()
+
+
+
 
 
 

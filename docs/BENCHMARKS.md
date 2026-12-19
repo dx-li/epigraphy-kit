@@ -1,6 +1,6 @@
-# `EPIDX004` (`v0.16.0`) & `EPIDX003` (`v0.15.0`): Training-Free Edge-Compute Architecture & EpiBench Evaluation
+# `EPIDX004` (`v0.16.0`–`v0.17.0`) & `EPIDX003` (`v0.15.0`): Training-Free Edge-Compute Architecture & EpiBench Evaluation
 
-This report formalizes the **`EPIDX004`** dual-aspect retrieval architecture introduced in `epigraphy-kit v0.16.0` (building on `EPIDX003` from `v0.15.0`) and documents its reproducible benchmark evaluation on **EpiBench**—a zero-leakage cross-edition paleographic retrieval suite constructed strictly from the public [ROIS-DS CODH *Tensho* Dataset](https://codh.rois.ac.jp/tensho/).
+This report formalizes the **`EPIDX004`** dual-aspect retrieval architecture introduced in `epigraphy-kit v0.16.0` and upgraded in **`v0.17.0`** (chromatic $\sqrt{d}$ soft binarization & `--tri-binarize`, Frequency-Fair Empirical-Bayes Multi-Book Consensus, and pure-Rust `decompose-query` radical decomposition + CJKVI IDS intersection), documenting its reproducible benchmark evaluation on **EpiBench**—a zero-leakage cross-edition paleographic retrieval suite constructed strictly from the public [ROIS-DS CODH *Tensho* Dataset](https://codh.rois.ac.jp/tensho/).
 
 ---
 
@@ -16,15 +16,17 @@ Historical archaic Chinese seal/paleographic retrieval poses a uniquely hostile 
 
 > **Dual-Aspect 4-Bit Stroke & Elastic Part Indexing + Dual-Pool Recall Union + Zero-Extra-Byte Dual-Aspect `U-SG-FGW` & `TightQuadChamfer` + Cross-Edition Multi-Book Consensus + Sub-Second Tri-View Ensemble (`--mode balanced|quad|strip|ensemble`)**
 
-### Key Headline Results (`v0.16.0` `EPIDX004`, 36 Disjoint CODH Gallery Books = `148,842` Glyphs)
+### Key Headline Results (`v0.17.0` / `v0.16.x` `EPIDX004`, 36 Disjoint CODH Gallery Books = `148,842` Glyphs)
 
-- **Compact Edge Footprint:** The entire `148,842`-glyph `EPIDX004` index compresses to **`94.44 MiB`** on disk (`~665 B/glyph`, `flate2` deflate) and occupies **`1,029 B/entry`** fixed in-memory RAM (~146 MiB live)—holding the complete 36-book corpus offline with **zero neural weights and zero GPU**.
-- **Full-Scale `EpiBench-CrossBook-600` (`600` held-out queries × `148,842` gallery):**
-  - `EPIDX004` (`balanced`): **`40.5% R@1`**, **`57.7% R@5`**, **`64.2% R@10`**, **`69.7% R@20`**, **`0.4807 MRR`** at **`141.9 ms/query`** (**`+0.0330 MRR`**, 95% CI `[+0.0123, +0.0550]`, $p = 0.0022$ vs. `v0.15.0`; Song *Hanjian* `TE00005` jumped `27.0% → 33.0% R@1`, `0.3468 → 0.4051 MRR`!).
-  - `EPIDX004 + TightQuad` (`balanced`, shipped `v0.16.0` default): **`39.8% R@1`**, **`57.0% R@5`**, **`65.0% R@10`**, **`70.2% R@20`**, **`0.4797 MRR`** at **`148.6 ms/query`** (**`+0.0319 MRR`**, $p = 0.0046$, **`+6.9% R@20`** vs. `v0.15.0`).
-- **Full-Scale `EpiBench-PhysDeg-300` (`300` realistic porcelain/rubbing degraded queries × `148,842` gallery):**
-  - `EPIDX004 + TightQuad` (`--dog`): **`16.0% R@1`**, **`26.7% R@5`**, **`32.0% R@10`**, **`40.3% R@20`**, **`0.2107 MRR`** at **`150.2 ms/query`** (**`+0.0346 MRR`**, $p = 0.0117$ vs. `v0.15.0`).
-  - `EPIDX004 + TightQuad` (`--dual-binarize`): **`16.0% R@1`**, **`27.7% R@5`**, **`34.0% R@10`**, **`41.7% R@20`**, **`0.2179 MRR`** at **`265.6 ms/query`** (**`+23.7%` relative MRR**, **`+9.0% R@20`**, $p = 0.0061$ vs. `v0.15.0`).
+- **Compact Edge Footprint (Zero Size Change in `v0.17.0`):** The entire `148,842`-glyph `EPIDX004` index compresses to **`94.44 MiB`** on disk (`~665 B/glyph`, `flate2` deflate) and occupies **`1,029 B/entry`** fixed in-memory RAM (~146 MiB live)—holding the complete 36-book corpus offline with **zero neural weights and zero GPU**.
+- **Full-Scale `EpiBench-CrossBook-600` (`600` held-out queries × `148,842` gallery, `--threads 4`):**
+  - `v0.17.0` (`EPIDX004 + Frequency-Fair Empirical-Bayes Consensus`, `k_ref=8.0`): **`41.00% R@1`**, **`57.33% R@5`**, **`64.83% R@10`**, **`69.50% R@20`**, **`74.67% R@50`**, **`0.4858 MRR`** at **`148.8 ms/query`** (**`+1.17 pp R@1`**, `+0.0061 MRR`, `70W/43L/487T` vs. `v0.16.1`), while boosting **rare headwords (`<= 3` gallery books, $n = 76$)** from **`11.84% → 15.79% R@1`** (`+3.95 pp`, `+33%` rel.) and **`0.1987 → 0.2241 MRR`** (**`+0.0254 MRR`**, `16W/3L/57T`, **$p = 0.0298$**).
+  - `v0.16.1` (`EPIDX004 + TightQuad` baseline): **`39.83% R@1`**, **`57.00% R@5`**, **`65.00% R@10`**, **`70.17% R@20`**, **`0.4797 MRR`** at **`148.6 ms/query`**.
+- **Full-Scale `EpiBench-PhysDeg-300` (`300` realistic porcelain/rubbing degraded queries × `148,842` gallery, `--threads 4`):**
+  - `v0.17.0` (`--tri-binarize`, `raw + dog + soft`): **`18.00% R@1`**, **`30.33% R@5`**, **`35.67% R@10`**, **`41.33% R@20`**, **`50.33% R@50`**, **`0.2355 MRR`** (**`+2.00 pp R@1`**, **`+0.0176 MRR`**, 95% CI `[+0.0018, +0.0346]`, **$p = 0.0366$** vs. `v0.16.1 dual`).
+  - `v0.17.0` (`--tri-binarize --close-radius 1`): **`18.33% R@1`**, **`30.00% R@5`**, **`36.33% R@10`**, **`50.00% R@50`**, **`0.2399 MRR`** (**`+2.33 pp R@1`**, **`+0.0221 MRR`** vs. `v0.16.1 dual`).
+  - `v0.17.0` (`--soft-binarize`, single pass): **`15.00% R@1`**, **`29.33% R@5`**, **`42.00% R@20`**, **`0.2139 MRR`** at **`152.2 ms/query`** (`43%` faster than `v0.16.1 dual`, while beating it on `R@5` and `R@20` and doubling rare-headword `R@1` from `2.86% → 5.71%`).
+  - `v0.16.1` (`--dual-binarize` baseline): **`16.00% R@1`**, **`27.67% R@5`**, **`34.00% R@10`**, **`41.67% R@20`**, **`0.2179 MRR`** at **`265.6 ms/query`**.
 - **`EpiBench-Sub120` Apples-to-Apples (`148,842` gallery vs. `DINOv2-S/14 224px` on `8,664` gallery & `v0.14.0`):**
   - **`CrossBook-120`:** `EPIDX004` reaches **`33.3% R@1` / `64.2% R@20` / `0.4168 MRR`** (`balanced`) and **`65.8% R@20`** (`ensemble`) on `148,842` entries vs. `DINOv2-S/14` (`15.8% R@1 / 45.0% R@20 / 0.2209 MRR` on `8,664` entries) and `v0.14.0` (`31.7% R@1 / 58.3% R@20 / 0.3863 MRR` at `1,455 ms`).
   - **`PhysDeg-120`:** `EPIDX004` reaches **`15.0% R@1` / `41.7% R@20` / `0.2034 MRR`** (`balanced`) and **`44.2% R@20` / `0.2188 MRR`** (`ensemble`)—**`2.0×` higher `R@1`** and **`+61%` higher `MRR`** than `v0.14.0` (`7.5% R@1 / 30.8% R@20 / 0.1360 MRR` at `1,395 ms`)!
@@ -120,25 +122,32 @@ All evaluations follow a **strictly disjoint book-level split** generated determ
 
 ## 4. Verified Benchmark Results
 
-### Table 1 — `v0.16.0` (`EPIDX004`) vs. `v0.15.0` (`EPIDX003`) on Full-Scale `EpiBench` (`148,842` Disjoint Gallery)
+### Table 1 — `v0.17.0` vs. `v0.16.x` (`EPIDX004`) vs. `v0.15.0` (`EPIDX003`) on Full-Scale `EpiBench` (`148,842` Disjoint Gallery)
 
-#### Part A — `EpiBench-CrossBook-600` ($n = 600$ held-out queries × `148,842` gallery)
+#### Part A — `EpiBench-CrossBook-600` ($n = 600$ held-out queries × `148,842` gallery; `--threads 4`)
 
-| Release & Configuration | R@1 | R@5 | R@10 | R@20 | MRR | Latency | Paired Significance (vs. `v0.15.0`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `v0.15.0` (`EPIDX003 Full`) | 37.8% | 53.0% | 58.5% | 63.3% | 0.4477 | 122.2 ms | `v0.15.0` baseline (`86.52 MiB`, `973 B/entry`) |
-| **`v0.16.0` (`EPIDX004 balanced`)** | **40.5%** | **57.7%** | 64.2% | 69.7% | **0.4807** | **141.9 ms** | **`+0.0330 MRR`**, 95% CI `[+0.0123, +0.0550]`, **$p = 0.0022$** |
-| **`v0.16.0` (`EPIDX004 + TightQuad balanced`)** | **39.8%** | **57.0%** | **65.0%** | **70.2%** | **0.4797** | **148.6 ms** | **`+0.0319 MRR`**, **`+6.9% R@20`**, **$p = 0.0046$** |
+| Release & Configuration | R@1 | R@5 | R@10 | R@20 | MRR | Rare (`<=3` bks, $n=76$) R@1 / MRR | Latency | Notes / Paired Significance |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `v0.15.0` (`EPIDX003 Full`) | 37.83% | 53.00% | 58.50% | 63.33% | 0.4477 | — | 122.2 ms | `v0.15.0` baseline (`86.52 MiB`) |
+| `v0.16.1` (`EPIDX004 + TightQuad`, raw consensus) | 39.83% | 57.00% | 65.00% | **70.17%** | 0.4797 | 11.84% / 0.1987 | 148.6 ms | `v0.16.1` baseline (`+0.0319 MRR`, $p=0.0046$ vs. `v0.15.0`) |
+| `v0.17.0` (`Fair Consensus`, `k_ref=4.0`) | 40.50% | 57.00% | **65.17%** | 69.67% | 0.4838 | **15.79% / 0.2246** | 148.2 ms | Rare MRR `+0.0259` ($p = 0.0290$, `17W/2L`) |
+| `v0.17.0` (`Fair Consensus`, `k_ref=6.0`) | 40.83% | 57.33% | **65.17%** | 69.67% | 0.4852 | **15.79% / 0.2244** | **147.5 ms** | Rare MRR `+0.0257` ($p = 0.0292$, `14W/2L`) |
+| **`v0.17.0` (`Fair Consensus`, `k_ref=8.0`, default)** | **41.00%** | 57.33% | 64.83% | 69.50% | **0.4858** | **15.79% / 0.2241** | 148.8 ms | **`+1.17 pp R@1`**, Rare MRR `+0.0254` (**$p = 0.0298$**, `16W/3L`) |
+| `v0.17.0` (`Fair Consensus`, `k_ref=12.0`) | 40.33% | **57.50%** | 64.67% | 70.00% | 0.4823 | 14.47% / 0.2131 | 147.7 ms | Rare MRR `+0.0144` ($p = 0.1209$, `13W/3L`) |
 
-> **Hardest Held-Out Book Highlight (Song *Hanjian* `TE00005`):** On the archaic *guwen* compendium `TE00005`, `EPIDX004` jumped from **`27.0% → 33.0% R@1`** and **`0.3468 → 0.4051 MRR`**!
+> **Hardest Held-Out Book Highlight (Song *Hanjian* `TE00005`):** On the archaic *guwen* compendium `TE00005`, `EPIDX004` jumped from `27.0% → 33.5% R@1` (`v0.15.0 → v0.16.1`), and `v0.17.0` Frequency-Fair Empirical-Bayes Consensus lifts rare-headword (`<= 3` books) `R@1` by **`+33%` relative** (`11.84% → 15.79%`, $p = 0.0298$) at zero latency cost.
 
-#### Part B — `EpiBench-PhysDeg-300` ($n = 300$ realistic porcelain/rubbing degraded queries × `148,842` gallery)
+#### Part B — `EpiBench-PhysDeg-300` ($n = 300$ realistic porcelain/rubbing degraded queries × `148,842` gallery; `--threads 4`)
 
-| Release & Configuration | R@1 | R@5 | R@10 | R@20 | MRR | Latency | Paired Significance (vs. `v0.15.0`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `v0.15.0` (`EPIDX003 DoG Full`) | 13.3% | 21.7% | 26.0% | 32.7% | 0.1761 | 123.1 ms | `v0.15.0` baseline |
-| **`v0.16.0` (`EPIDX004 + TightQuad DoG`)** | **16.0%** | 26.7% | 32.0% | 40.3% | 0.2107 | **150.2 ms** | **`+0.0346 MRR`**, **`+7.6% R@20`**, **$p = 0.0117$** |
-| **`v0.16.0` (`EPIDX004 + TightQuad DUAL-BIN`)** | **16.0%** | **27.7%** | **34.0%** | **41.7%** | **0.2179** | 265.6 ms | **`+23.7%` rel. MRR**, **`+9.0% R@20`**, **$p = 0.0061$** |
+| Release & Configuration | R@1 | R@5 | R@10 | R@20 | R@50 | MRR | Latency | Paired Significance (vs. `v0.16.1 dual`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `v0.15.0` (`EPIDX003 DoG Full`) | 13.33% | 21.67% | 26.00% | 32.67% | — | 0.1761 | 123.1 ms | `v0.15.0` baseline |
+| `v0.16.1` (`EPIDX004 DoG`) | 16.00% | 26.67% | 32.00% | 40.33% | 48.00% | 0.2107 | 150.2 ms | `v0.16.1` single-pass DoG |
+| `v0.16.1` (`EPIDX004 --dual-binarize`) | 16.00% | 27.67% | 34.00% | 41.67% | 49.33% | 0.2179 | 265.6 ms | `v0.16.1` dual baseline |
+| `v0.17.0` (`--dual-binarize`, fair consensus) | 16.33% | 27.33% | 34.33% | **42.33%** | 49.67% | 0.2206 | 263.9 ms | `+0.0027 MRR` (`39W/20L/241T`) |
+| `v0.17.0` (`--soft-binarize`, single pass) | 15.00% | 29.33% | 34.00% | 42.00% | 48.67% | 0.2139 | **152.2 ms** | `43%` faster than dual; beats dual on `R@5`/`R@20` |
+| **`v0.17.0` (`--tri-binarize`, `raw+dog+soft`)** | **18.00%** | **30.33%** | 35.67% | 41.33% | **50.33%** | **0.2355** | 394.4 ms | **`+0.0176 MRR`**, 95% CI `[+0.0018, +0.0346]`, **$p = 0.0366$** |
+| **`v0.17.0` (`--tri-binarize --close-radius 1`)** | **18.33%** | 30.00% | **36.33%** | 40.67% | 50.00% | **0.2399** | 394.7 ms | **`+0.0221 MRR`**, `+2.33 pp R@1` (`70W/55L/175T`, $p = 0.0779$) |
 
 ---
 

@@ -644,6 +644,85 @@ pub fn render_dual_mask_skeleton_preview(
     Ok(())
 }
 
+/// Render a 3-row (6-panel) side-by-side diagnostic PNG showing `RAW`, `DoG`, and `SOFT`
+/// normalized masks + 1px thinned skeletons stacked vertically.
+///
+/// Used when `--tri-binarize` and `--save-mask <PATH>` are both passed on `query-index`.
+pub fn render_tri_mask_skeleton_preview(
+    label: &str,
+    raw_pair: Option<(&BinaryMask, &BinaryMask)>,
+    dog_pair: Option<(&BinaryMask, &BinaryMask)>,
+    soft_pair: Option<(&BinaryMask, &BinaryMask)>,
+    out_path: &Path,
+) -> Result<()> {
+    let scale: u32 = 4;
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
+    for (m, s) in [raw_pair, dog_pair, soft_pair].into_iter().flatten() {
+        max_w = max_w.max((m.width as u32).max(s.width as u32) * scale);
+        max_h = max_h.max((m.height as u32).max(s.height as u32) * scale);
+    }
+    let panel_w = max_w.max(192);
+    let panel_h = max_h.max(192);
+
+    let pad = 16u32;
+    let header_h = 34u32;
+    let sub_h = 22u32;
+    let row_gap = 16u32;
+    let total_w = pad * 3 + panel_w * 2;
+    let total_h = header_h + (sub_h + panel_h) * 3 + row_gap * 2 + pad;
+
+    let mut canvas = RgbImage::from_pixel(total_w, total_h, COLOR_BG);
+    let short_label = fit_tail_label(label, 24);
+    let header = format!("TRI MASK/SKEL: {} (RAW + DOG + SOFT)", short_label);
+    draw_ascii_text(&mut canvas, pad, 12, &header, COLOR_TEXT, 1);
+
+    let left_x = pad;
+    let right_x = pad * 2 + panel_w;
+    let rows = [
+        ("RAW", raw_pair),
+        ("DOG", dog_pair),
+        ("SOFT", soft_pair),
+    ];
+
+    for (idx, (tag, pair)) in rows.into_iter().enumerate() {
+        let row_top = header_h + (idx as u32) * (sub_h + panel_h + row_gap);
+        let sub_y = row_top + 4;
+        let img_y = row_top + sub_h;
+        let left_title = match pair {
+            Some((m, _)) => format!("{tag} MASK / 1PX SKEL (INK={})", m.count_ones()),
+            None => format!("{tag} MASK / 1PX SKEL (EMPTY)"),
+        };
+        let right_title = match pair {
+            Some((_, s)) => format!("{tag} 1PX SKEL (PX={})", s.count_ones()),
+            None => format!("{tag} 1PX SKEL (EMPTY)"),
+        };
+        draw_mask_skeleton_row(
+            &mut canvas,
+            left_x,
+            right_x,
+            sub_y,
+            img_y,
+            panel_w,
+            panel_h,
+            scale,
+            &left_title,
+            &right_title,
+            pair,
+        );
+    }
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    canvas
+        .save(out_path)
+        .with_context(|| format!("failed to save tri mask preview: {}", out_path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +849,24 @@ mod tests {
             "dual 2-row 4-panel preview must be ~2x taller than single-row preview ({} vs {})",
             dual_im.height(),
             single_im.height()
+        );
+
+        let tri_path = dir.path().join("tri_mask.png");
+        render_tri_mask_skeleton_preview(
+            "q_test",
+            Some((&raw_m, &raw_s)),
+            Some((&dog_m, &dog_s)),
+            Some((&raw_m, &raw_s)),
+            &tri_path,
+        )
+        .unwrap();
+        let tri_im = image::open(&tri_path).unwrap().to_rgb8();
+        assert_eq!(tri_im.width(), dual_im.width());
+        assert!(
+            tri_im.height() > dual_im.height() + 240,
+            "tri 3-row 6-panel preview must be ~1 row taller than dual preview ({} vs {})",
+            tri_im.height(),
+            dual_im.height()
         );
     }
 }

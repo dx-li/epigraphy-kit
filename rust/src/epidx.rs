@@ -30,13 +30,15 @@ use crate::preprocess::{
     BinarizeConfig, BinaryMask, PreprocessConfig,
 };
 use crate::rerank::{
-    alpha_qe_rerank, apply_multibook_consensus, k_reciprocal_jaccard_scores, DEFAULT_KREC_K1,
-    DEFAULT_KREC_K2, DEFAULT_KREC_TEMP, DEFAULT_QE_ALPHA, DEFAULT_QE_K,
+    alpha_qe_rerank, apply_multibook_consensus_fair, k_reciprocal_jaccard_scores,
+    DEFAULT_CONSENSUS_K_REF, DEFAULT_KREC_K1, DEFAULT_KREC_K2, DEFAULT_KREC_TEMP, DEFAULT_QE_ALPHA,
+    DEFAULT_QE_K,
 };
 use crate::sheet::{
     draw_ascii_text, fit_tail_label, paste_tile_card, render_dual_mask_skeleton_preview,
-    render_mask_skeleton_preview, resolve_query_sheet_path, COLOR_BG, COLOR_MIRROR_BORDER,
-    COLOR_ORIG_BORDER, COLOR_QUERY_ACCENT, COLOR_QUERY_BORDER, COLOR_TEXT,
+    render_mask_skeleton_preview, render_tri_mask_skeleton_preview, resolve_query_sheet_path,
+    COLOR_BG, COLOR_MIRROR_BORDER, COLOR_ORIG_BORDER, COLOR_QUERY_ACCENT, COLOR_QUERY_BORDER,
+    COLOR_TEXT,
 };
 use crate::topo::{
     aspect_compat, dequantize_i4_packed_into, dequantize_u4_packed_into, dot_i4_packed_f32,
@@ -953,6 +955,8 @@ pub struct QueryIndexConfig {
     pub save_mask: Option<PathBuf>,
     /// Opt-in dual binarization: extract and union both standard `RAW` and `--dog` query variants.
     pub dual_binarize: bool,
+    /// Opt-in tri-regime binarization: extract and union `RAW` + `DoG` + `SOFT` chromatic query variants.
+    pub tri_binarize: bool,
     /// Ablation: disable 5-shift-tolerant `245-d` thinned-density + 4-orient HOG channel.
     pub no_hog245: bool,
     /// Ablation: disable 72-d topological invariants.
@@ -985,8 +989,10 @@ pub struct QueryIndexConfig {
     pub chamfer_weight: f32,
     /// Blending weight in `[0, 1]` for Stage 2 elastic sliding `2×2` quadrant Chamfer similarity (default: `0.20`).
     pub elastic_quad_weight: f32,
-    /// Weight in `[0, 1]` for Stage 3 Cross-Edition Multi-Book Consensus log-boost (default: `0.02`).
+    /// Weight in `[0, 1]` for Stage 3 Frequency-Fair Multi-Book Consensus boost (default: `0.02`).
     pub consensus_weight: f32,
+    /// Empirical-Bayes reference book count `k_ref` for frequency-fair multi-book consensus (default: `8.0`).
+    pub consensus_k_ref: f32,
     /// Blending weight in `[0, 1]` for opt-in `k-Reciprocal` Jaccard similarity (default: `0.20`).
     pub krec_weight: f32,
     pub binarize: BinarizeConfig,
@@ -1010,6 +1016,7 @@ impl Default for QueryIndexConfig {
             zscore_books: false,
             save_mask: None,
             dual_binarize: false,
+            tri_binarize: false,
             no_hog245: false,
             no_topo: false,
             no_quad: false,
@@ -1027,6 +1034,7 @@ impl Default for QueryIndexConfig {
             chamfer_weight: DEFAULT_CHAMFER_WEIGHT,
             elastic_quad_weight: DEFAULT_ELASTIC_QUAD_WEIGHT,
             consensus_weight: DEFAULT_CONSENSUS_WEIGHT,
+            consensus_k_ref: DEFAULT_CONSENSUS_K_REF,
             krec_weight: DEFAULT_KREC_WEIGHT,
             binarize: BinarizeConfig::default(),
             preprocess: PreprocessConfig::default(),
@@ -1061,6 +1069,12 @@ impl QueryIndexConfig {
             return Err(anyhow!(
                 "--consensus-weight must be finite and in [0.0, 1.0], got {}",
                 self.consensus_weight
+            ));
+        }
+        if !self.consensus_k_ref.is_finite() || self.consensus_k_ref <= 0.0 {
+            return Err(anyhow!(
+                "--consensus-k-ref must be finite and > 0.0, got {}",
+                self.consensus_k_ref
             ));
         }
         if !self.krec_weight.is_finite() || !(0.0..=1.0).contains(&self.krec_weight) {
@@ -1134,6 +1148,12 @@ pub struct IndexQueryReport {
     pub multi_aspect: bool,
     pub dog: bool,
     pub dual_binarize: bool,
+    #[serde(default)]
+    pub soft_binarize: bool,
+    #[serde(default)]
+    pub tri_binarize: bool,
+    #[serde(default)]
+    pub close_radius: usize,
     pub drop_border_components: bool,
     pub angles: Vec<f32>,
     pub no_hog245: bool,
@@ -1188,6 +1208,12 @@ pub struct IndexBatchQueryReport {
     pub multi_aspect: bool,
     pub dog: bool,
     pub dual_binarize: bool,
+    #[serde(default)]
+    pub soft_binarize: bool,
+    #[serde(default)]
+    pub tri_binarize: bool,
+    #[serde(default)]
+    pub close_radius: usize,
     pub drop_border_components: bool,
     pub angles: Vec<f32>,
     pub no_hog245: bool,
@@ -1639,10 +1665,12 @@ fn select_final_index_hits(deduped_hits: Vec<IndexHit>, cfg: &QueryIndexConfig) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_single_view_pool(
     pq: &PreparedIndexQuery,
     index: &EpidxIndex,
     active_indices: &[usize],
+    total_books_by_cp: &HashMap<u32, usize>,
     cfg: &QueryIndexConfig,
     view_mode: IndexQueryMode,
     min_pool_m: usize,
@@ -2072,11 +2100,17 @@ fn execute_single_view_pool(
         pool_books.push(index.book_idx[eidx]);
     }
 
-    // Stage 3: Cross-Edition Multi-Book Consensus (default ON, zero query drift)
+    // Stage 3: Frequency-Fair Empirical-Bayes Multi-Book Consensus (default ON, zero query drift)
     let use_consensus = !cfg.no_consensus && cfg.consensus_weight > 0.0;
     let (final_scores, consensus_boosts): (Vec<f32>, Option<Vec<f32>>) = if use_consensus {
-        let (fs, bs) =
-            apply_multibook_consensus(&pool_cps, &pool_books, &stage2_scores, cfg.consensus_weight);
+        let (fs, bs) = apply_multibook_consensus_fair(
+            &pool_cps,
+            &pool_books,
+            &stage2_scores,
+            total_books_by_cp,
+            cfg.consensus_weight,
+            cfg.consensus_k_ref,
+        );
         (fs, Some(bs))
     } else {
         (stage2_scores, None)
@@ -2240,6 +2274,7 @@ fn execute_ensemble_query(
     pq: &PreparedIndexQuery,
     index: &EpidxIndex,
     active_indices: &[usize],
+    total_books_by_cp: &HashMap<u32, usize>,
     cfg: &QueryIndexConfig,
     parallel_inner: bool,
 ) -> QueryIndexResult {
@@ -2269,6 +2304,7 @@ fn execute_ensemble_query(
             pq,
             index,
             active_indices,
+            total_books_by_cp,
             cfg,
             vmode,
             view_top,
@@ -2448,6 +2484,7 @@ fn execute_single_prepared_query(
     pq: &PreparedIndexQuery,
     index: &EpidxIndex,
     active_indices: &[usize],
+    total_books_by_cp: &HashMap<u32, usize>,
     cfg: &QueryIndexConfig,
     parallel_inner: bool,
 ) -> QueryIndexResult {
@@ -2462,13 +2499,21 @@ fn execute_single_prepared_query(
     }
 
     if cfg.mode == IndexQueryMode::Ensemble {
-        return execute_ensemble_query(pq, index, active_indices, cfg, parallel_inner);
+        return execute_ensemble_query(
+            pq,
+            index,
+            active_indices,
+            total_books_by_cp,
+            cfg,
+            parallel_inner,
+        );
     }
 
     let view_out = execute_single_view_pool(
         pq,
         index,
         active_indices,
+        total_books_by_cp,
         cfg,
         cfg.mode,
         cfg.top_k,
@@ -2483,6 +2528,274 @@ fn execute_single_prepared_query(
         expected_rank: view_out.expected_rank,
         matches: selected,
     }
+}
+
+/// Count the number of distinct books containing each headword across `active_indices` (`< 1 ms`).
+pub(crate) fn compute_total_books_by_cp(
+    index: &EpidxIndex,
+    active_indices: &[usize],
+    merge_variants: bool,
+) -> HashMap<u32, usize> {
+    let mut cp_books: HashMap<u32, Vec<u16>> = HashMap::new();
+    for &eidx in active_indices {
+        let cp = headword_group_cp(index.codepoint[eidx], merge_variants);
+        let bid = index.book_idx[eidx];
+        let entry = cp_books.entry(cp).or_default();
+        if !entry.contains(&bid) {
+            entry.push(bid);
+        }
+    }
+    cp_books
+        .into_iter()
+        .map(|(cp, bids)| (cp, bids.len()))
+        .collect()
+}
+
+/// Extract query binary mask(s) for a single image according to `cfg` (single-pass `raw`/`dog`/`soft`,
+/// `--dual-binarize` `raw+dog`, or `--tri-binarize` `raw+dog+soft`).
+pub(crate) fn extract_query_masks_for_index(
+    qp: &Path,
+    cfg: &QueryIndexConfig,
+) -> Result<Vec<(BinaryMask, &'static str)>> {
+    if cfg.tri_binarize {
+        let raw_pp = PreprocessConfig {
+            dog: false,
+            soft_binarize: false,
+            ..cfg.preprocess
+        };
+        let dog_pp = PreprocessConfig {
+            dog: true,
+            soft_binarize: false,
+            ..cfg.preprocess
+        };
+        let soft_pp = PreprocessConfig {
+            dog: false,
+            soft_binarize: true,
+            ..cfg.preprocess
+        };
+        let mut masks = Vec::with_capacity(3);
+        let mut first_err: Option<anyhow::Error> = None;
+        for (pp, label) in [(raw_pp, "raw"), (dog_pp, "dog"), (soft_pp, "soft")] {
+            match extract_query_mask_from_path_with_preprocess(qp, cfg.color_query, &cfg.binarize, &pp) {
+                Ok(m) => masks.push((m, label)),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if masks.is_empty() {
+            return Err(first_err.unwrap_or_else(|| {
+                anyhow!("all tri-binarize regimes failed on query: {}", qp.display())
+            }));
+        }
+        Ok(masks)
+    } else if cfg.dual_binarize {
+        let raw_pp = PreprocessConfig {
+            dog: false,
+            soft_binarize: false,
+            ..cfg.preprocess
+        };
+        let dog_pp = PreprocessConfig {
+            dog: true,
+            soft_binarize: false,
+            ..cfg.preprocess
+        };
+        let raw_res = extract_query_mask_from_path_with_preprocess(
+            qp,
+            cfg.color_query,
+            &cfg.binarize,
+            &raw_pp,
+        );
+        let dog_res = extract_query_mask_from_path_with_preprocess(
+            qp,
+            cfg.color_query,
+            &cfg.binarize,
+            &dog_pp,
+        );
+        let mut masks = Vec::with_capacity(2);
+        match (raw_res, dog_res) {
+            (Ok(rm), Ok(dm)) => {
+                masks.push((rm, "raw"));
+                masks.push((dm, "dog"));
+            }
+            (Ok(rm), Err(_)) => {
+                masks.push((rm, "raw"));
+            }
+            (Err(_), Ok(dm)) => {
+                masks.push((dm, "dog"));
+            }
+            (Err(e), Err(_)) => return Err(e),
+        }
+        Ok(masks)
+    } else {
+        let query_mask = extract_query_mask_from_path_with_preprocess(
+            qp,
+            cfg.color_query,
+            &cfg.binarize,
+            &cfg.preprocess,
+        )?;
+        let mode_label = if cfg.preprocess.soft_binarize {
+            "soft"
+        } else if cfg.preprocess.dog {
+            "dog"
+        } else {
+            "raw"
+        };
+        Ok(vec![(query_mask, mode_label)])
+    }
+}
+
+/// Build all `PreparedQueryVariant` descriptors (masks x angles x optional mirror x optional multi-aspect).
+fn prepare_query_variants_from_masks(
+    query_masks: &[(BinaryMask, &'static str)],
+    effective_angles: &[f32],
+    cfg: &QueryIndexConfig,
+) -> Vec<PreparedQueryVariant> {
+    let aspect_mult = if cfg.multi_aspect { 2 } else { 1 };
+    let mut variants: Vec<PreparedQueryVariant> = Vec::with_capacity(
+        query_masks.len()
+            * effective_angles.len()
+            * if cfg.mirror { 2 } else { 1 }
+            * aspect_mult,
+    );
+    let mirror_flags: &[bool] = if cfg.mirror { &[false, true] } else { &[false] };
+
+    for (query_mask, binarize_mode) in query_masks {
+        for &mirrored in mirror_flags {
+            let base_mask = if mirrored {
+                query_mask.flip_horizontal()
+            } else {
+                query_mask.clone()
+            };
+            for &angle in effective_angles {
+                let rot_mask = if angle.abs() < 1e-4 {
+                    base_mask.clone()
+                } else {
+                    rotate_binary_mask(&base_mask, angle)
+                };
+                let stretched_prep = prepare_topo_canvas_and_skeleton_stretched(&rot_mask);
+                let hog245_shifts_st = if cfg.no_hog245 {
+                    None
+                } else {
+                    stretched_prep
+                        .as_ref()
+                        .map(|(_, skel_s, _)| extract_hog245_shifts(skel_s))
+                };
+                if let Some((canvas, skel, aspect)) =
+                    prepare_topo_canvas_and_skeleton(&rot_mask)
+                {
+                    let sig = extract_topo_signature_from_prepared_with_stretched(
+                        &rot_mask,
+                        &canvas,
+                        &skel,
+                        stretched_prep.as_ref().map(|(_, s, _)| s),
+                        aspect,
+                    );
+                    let hog245_shifts = if cfg.no_hog245 {
+                        [[0.0f32; HOG245_DIM]; 5]
+                    } else if let Some(shifts) = hog245_shifts_st {
+                        shifts
+                    } else {
+                        extract_hog245_shifts(&skel)
+                    };
+                    let graph = extract_stroke_graph_from_prepared(&canvas, &skel);
+                    let graph_stretched = graph.tight_stretch();
+                    let skel32_lb = unpack_skel32_bits(&sig.skel32_bits);
+                    let chamfer = ChamferGrid::from_mask(&skel32_lb);
+                    let mut skel32_st = BinaryMask::zeros(SKEL32_SIZE, SKEL32_SIZE);
+                    stretch_mask_32x32(&skel32_lb, &mut skel32_st);
+                    let chamfer_stretched = ChamferGrid::from_mask(&skel32_st);
+                    let tight_quad = TightQuadChamfer::from_stretched_mask(&skel32_st);
+                    let skel32_mass = skel32_popcnt(&sig.skel32_bits);
+                    variants.push(PreparedQueryVariant {
+                        sig,
+                        hog245_shifts,
+                        graph,
+                        graph_stretched,
+                        chamfer,
+                        chamfer_stretched,
+                        tight_quad,
+                        skel32_mass,
+                        binarize_mode,
+                        mirrored,
+                        angle,
+                        score_scale: 1.0,
+                    });
+                }
+                if cfg.multi_aspect {
+                    if let Some((canvas_s, skel_s, aspect_s)) = stretched_prep {
+                        let sig = extract_topo_signature_from_prepared_with_stretched(
+                            &rot_mask,
+                            &canvas_s,
+                            &skel_s,
+                            Some(&skel_s),
+                            aspect_s,
+                        );
+                        let hog245_shifts = if cfg.no_hog245 {
+                            [[0.0f32; HOG245_DIM]; 5]
+                        } else if let Some(shifts) = hog245_shifts_st {
+                            shifts
+                        } else {
+                            extract_hog245_shifts(&skel_s)
+                        };
+                        let graph = extract_stroke_graph_from_prepared(&canvas_s, &skel_s);
+                        let graph_stretched = graph.tight_stretch();
+                        let skel32_s = unpack_skel32_bits(&sig.skel32_bits);
+                        let chamfer = ChamferGrid::from_mask(&skel32_s);
+                        let mut skel32_st = BinaryMask::zeros(SKEL32_SIZE, SKEL32_SIZE);
+                        stretch_mask_32x32(&skel32_s, &mut skel32_st);
+                        let chamfer_stretched = ChamferGrid::from_mask(&skel32_st);
+                        let tight_quad = TightQuadChamfer::from_stretched_mask(&skel32_st);
+                        let skel32_mass = skel32_popcnt(&sig.skel32_bits);
+                        variants.push(PreparedQueryVariant {
+                            sig,
+                            hog245_shifts,
+                            graph,
+                            graph_stretched,
+                            chamfer,
+                            chamfer_stretched,
+                            tight_quad,
+                            skel32_mass,
+                            binarize_mode,
+                            mirrored,
+                            angle,
+                            score_scale: MULTI_ASPECT_STRETCH_SCALE,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    variants
+}
+
+/// Query an already-loaded `EpidxIndex` directly using pre-extracted binary mask(s).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_loaded_epidx_masks(
+    index: &EpidxIndex,
+    active_indices: &[usize],
+    total_books_by_cp: &HashMap<u32, usize>,
+    query_path: &Path,
+    query_name: &str,
+    query_masks: &[(BinaryMask, &'static str)],
+    expected: Option<char>,
+    cfg: &QueryIndexConfig,
+) -> QueryIndexResult {
+    let effective_angles: Vec<f32> = if cfg.angles.is_empty() {
+        vec![0.0]
+    } else {
+        cfg.angles.clone()
+    };
+    let variants = prepare_query_variants_from_masks(query_masks, &effective_angles, cfg);
+    let pq = PreparedIndexQuery {
+        query_path: query_path.to_path_buf(),
+        query_name: query_name.to_string(),
+        expected,
+        variants,
+    };
+    execute_single_prepared_query(&pq, index, active_indices, total_books_by_cp, cfg, true)
 }
 
 /// Query a `.epidx` binary index with one or more glyph images.
@@ -2542,56 +2855,14 @@ pub fn query_epidx_index_batch(
         (pre_indices, 0)
     };
 
+    // Count distinct books per headword once over active_indices (< 1 ms) for frequency-fair consensus
+    let total_books_by_cp = compute_total_books_by_cp(&index, &active_indices, cfg.merge_variants);
+
     // Prepare all query variants (binarize modes x angles x optional mirror x optional multi-aspect)
     let total_queries = query_paths.len();
     let mut prepared_queries: Vec<PreparedIndexQuery> = Vec::with_capacity(total_queries);
     for (q_idx, qp) in query_paths.iter().enumerate() {
-        let query_masks: Vec<(BinaryMask, &'static str)> = if cfg.dual_binarize {
-            let raw_pp = PreprocessConfig {
-                dog: false,
-                ..cfg.preprocess
-            };
-            let dog_pp = PreprocessConfig {
-                dog: true,
-                ..cfg.preprocess
-            };
-            let raw_res = extract_query_mask_from_path_with_preprocess(
-                qp,
-                cfg.color_query,
-                &cfg.binarize,
-                &raw_pp,
-            );
-            let dog_res = extract_query_mask_from_path_with_preprocess(
-                qp,
-                cfg.color_query,
-                &cfg.binarize,
-                &dog_pp,
-            );
-            let mut masks = Vec::with_capacity(2);
-            match (raw_res, dog_res) {
-                (Ok(rm), Ok(dm)) => {
-                    masks.push((rm, "raw"));
-                    masks.push((dm, "dog"));
-                }
-                (Ok(rm), Err(_)) => {
-                    masks.push((rm, "raw"));
-                }
-                (Err(_), Ok(dm)) => {
-                    masks.push((dm, "dog"));
-                }
-                (Err(e), Err(_)) => return Err(e),
-            }
-            masks
-        } else {
-            let query_mask = extract_query_mask_from_path_with_preprocess(
-                qp,
-                cfg.color_query,
-                &cfg.binarize,
-                &cfg.preprocess,
-            )?;
-            let mode_label = if cfg.preprocess.dog { "dog" } else { "raw" };
-            vec![(query_mask, mode_label)]
-        };
+        let query_masks = extract_query_masks_for_index(qp, cfg)?;
 
         let qname = qp
             .file_stem()
@@ -2601,7 +2872,29 @@ pub fn query_epidx_index_batch(
 
         if let Some(ref mask_base) = cfg.save_mask {
             let target = resolve_query_sheet_path(mask_base, &qname, total_queries);
-            if cfg.dual_binarize {
+            if cfg.tri_binarize {
+                let raw_prep = query_masks
+                    .iter()
+                    .find(|(_, m)| *m == "raw")
+                    .and_then(|(mask, _)| prepare_topo_canvas_and_skeleton(mask));
+                let dog_prep = query_masks
+                    .iter()
+                    .find(|(_, m)| *m == "dog")
+                    .and_then(|(mask, _)| prepare_topo_canvas_and_skeleton(mask));
+                let soft_prep = query_masks
+                    .iter()
+                    .find(|(_, m)| *m == "soft")
+                    .and_then(|(mask, _)| prepare_topo_canvas_and_skeleton(mask));
+                if raw_prep.is_some() || dog_prep.is_some() || soft_prep.is_some() {
+                    render_tri_mask_skeleton_preview(
+                        &qname,
+                        raw_prep.as_ref().map(|(c, s, _)| (c, s)),
+                        dog_prep.as_ref().map(|(c, s, _)| (c, s)),
+                        soft_prep.as_ref().map(|(c, s, _)| (c, s)),
+                        &target,
+                    )?;
+                }
+            } else if cfg.dual_binarize {
                 let raw_prep = query_masks
                     .iter()
                     .find(|(_, m)| *m == "raw")
@@ -2625,121 +2918,7 @@ pub fn query_epidx_index_batch(
             }
         }
 
-        let aspect_mult = if cfg.multi_aspect { 2 } else { 1 };
-        let mut variants: Vec<PreparedQueryVariant> = Vec::with_capacity(
-            query_masks.len()
-                * effective_angles.len()
-                * if cfg.mirror { 2 } else { 1 }
-                * aspect_mult,
-        );
-        let mirror_flags: &[bool] = if cfg.mirror { &[false, true] } else { &[false] };
-
-        for (query_mask, binarize_mode) in &query_masks {
-            for &mirrored in mirror_flags {
-                let base_mask = if mirrored {
-                    query_mask.flip_horizontal()
-                } else {
-                    query_mask.clone()
-                };
-                for &angle in &effective_angles {
-                    let rot_mask = if angle.abs() < 1e-4 {
-                        base_mask.clone()
-                    } else {
-                        rotate_binary_mask(&base_mask, angle)
-                    };
-                    let stretched_prep = prepare_topo_canvas_and_skeleton_stretched(&rot_mask);
-                    let hog245_shifts_st = if cfg.no_hog245 {
-                        None
-                    } else {
-                        stretched_prep
-                            .as_ref()
-                            .map(|(_, skel_s, _)| extract_hog245_shifts(skel_s))
-                    };
-                    if let Some((canvas, skel, aspect)) =
-                        prepare_topo_canvas_and_skeleton(&rot_mask)
-                    {
-                        let sig = extract_topo_signature_from_prepared_with_stretched(
-                            &rot_mask,
-                            &canvas,
-                            &skel,
-                            stretched_prep.as_ref().map(|(_, s, _)| s),
-                            aspect,
-                        );
-                        let hog245_shifts = if cfg.no_hog245 {
-                            [[0.0f32; HOG245_DIM]; 5]
-                        } else if let Some(shifts) = hog245_shifts_st {
-                            shifts
-                        } else {
-                            extract_hog245_shifts(&skel)
-                        };
-                        let graph = extract_stroke_graph_from_prepared(&canvas, &skel);
-                        let graph_stretched = graph.tight_stretch();
-                        let skel32_lb = unpack_skel32_bits(&sig.skel32_bits);
-                        let chamfer = ChamferGrid::from_mask(&skel32_lb);
-                        let mut skel32_st = BinaryMask::zeros(SKEL32_SIZE, SKEL32_SIZE);
-                        stretch_mask_32x32(&skel32_lb, &mut skel32_st);
-                        let chamfer_stretched = ChamferGrid::from_mask(&skel32_st);
-                        let tight_quad = TightQuadChamfer::from_stretched_mask(&skel32_st);
-                        let skel32_mass = skel32_popcnt(&sig.skel32_bits);
-                        variants.push(PreparedQueryVariant {
-                            sig,
-                            hog245_shifts,
-                            graph,
-                            graph_stretched,
-                            chamfer,
-                            chamfer_stretched,
-                            tight_quad,
-                            skel32_mass,
-                            binarize_mode,
-                            mirrored,
-                            angle,
-                            score_scale: 1.0,
-                        });
-                    }
-                    if cfg.multi_aspect {
-                        if let Some((canvas_s, skel_s, aspect_s)) = stretched_prep {
-                            let sig = extract_topo_signature_from_prepared_with_stretched(
-                                &rot_mask,
-                                &canvas_s,
-                                &skel_s,
-                                Some(&skel_s),
-                                aspect_s,
-                            );
-                            let hog245_shifts = if cfg.no_hog245 {
-                                [[0.0f32; HOG245_DIM]; 5]
-                            } else if let Some(shifts) = hog245_shifts_st {
-                                shifts
-                            } else {
-                                extract_hog245_shifts(&skel_s)
-                            };
-                            let graph = extract_stroke_graph_from_prepared(&canvas_s, &skel_s);
-                            let graph_stretched = graph.tight_stretch();
-                            let skel32_s = unpack_skel32_bits(&sig.skel32_bits);
-                            let chamfer = ChamferGrid::from_mask(&skel32_s);
-                            let mut skel32_st = BinaryMask::zeros(SKEL32_SIZE, SKEL32_SIZE);
-                            stretch_mask_32x32(&skel32_s, &mut skel32_st);
-                            let chamfer_stretched = ChamferGrid::from_mask(&skel32_st);
-                            let tight_quad = TightQuadChamfer::from_stretched_mask(&skel32_st);
-                            let skel32_mass = skel32_popcnt(&sig.skel32_bits);
-                            variants.push(PreparedQueryVariant {
-                                sig,
-                                hog245_shifts,
-                                graph,
-                                graph_stretched,
-                                chamfer,
-                                chamfer_stretched,
-                                tight_quad,
-                                skel32_mass,
-                                binarize_mode,
-                                mirrored,
-                                angle,
-                                score_scale: MULTI_ASPECT_STRETCH_SCALE,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        let variants = prepare_query_variants_from_masks(&query_masks, &effective_angles, cfg);
 
         if variants.is_empty() {
             return Err(anyhow!(
@@ -2761,12 +2940,30 @@ pub fn query_epidx_index_batch(
     let results: Vec<QueryIndexResult> = if total_queries >= n_threads {
         prepared_queries
             .par_iter()
-            .map(|pq| execute_single_prepared_query(pq, &index, &active_indices, cfg, false))
+            .map(|pq| {
+                execute_single_prepared_query(
+                    pq,
+                    &index,
+                    &active_indices,
+                    &total_books_by_cp,
+                    cfg,
+                    false,
+                )
+            })
             .collect()
     } else {
         prepared_queries
             .iter()
-            .map(|pq| execute_single_prepared_query(pq, &index, &active_indices, cfg, true))
+            .map(|pq| {
+                execute_single_prepared_query(
+                    pq,
+                    &index,
+                    &active_indices,
+                    &total_books_by_cp,
+                    cfg,
+                    true,
+                )
+            })
             .collect()
     };
 
@@ -2781,6 +2978,9 @@ pub fn query_epidx_index_batch(
         multi_aspect: cfg.multi_aspect,
         dog: cfg.preprocess.dog,
         dual_binarize: cfg.dual_binarize,
+        soft_binarize: cfg.preprocess.soft_binarize,
+        tri_binarize: cfg.tri_binarize,
+        close_radius: cfg.preprocess.close_radius,
         drop_border_components: cfg.preprocess.drop_border_components,
         angles: effective_angles,
         no_hog245: cfg.no_hog245,
@@ -2857,6 +3057,9 @@ pub fn query_epidx_index(
         multi_aspect: batch.multi_aspect,
         dog: batch.dog,
         dual_binarize: batch.dual_binarize,
+        soft_binarize: batch.soft_binarize,
+        tri_binarize: batch.tri_binarize,
+        close_radius: batch.close_radius,
         drop_border_components: batch.drop_border_components,
         angles: batch.angles,
         no_hog245: batch.no_hog245,
@@ -2917,17 +3120,19 @@ pub fn render_index_contact_sheet(
 ) -> Result<()> {
     let has_raw = hits.iter().any(|h| h.binarize_mode.as_deref() == Some("raw"));
     let has_dog = hits.iter().any(|h| h.binarize_mode.as_deref() == Some("dog"));
-    render_index_contact_sheet_with_options(query_path, hits, out_path, cols, has_raw && has_dog)
+    let has_soft = hits.iter().any(|h| h.binarize_mode.as_deref() == Some("soft"));
+    let multi_mode = (has_raw as u8 + has_dog as u8 + has_soft as u8) >= 2 || has_soft;
+    render_index_contact_sheet_with_options(query_path, hits, out_path, cols, multi_mode)
 }
 
 /// Render a visual contact-sheet PNG directly in Rust for `query-index` matches, with explicit
-/// provenance tags (`book_id`, plus `[raw]`/`[dog]` when `dual_binarize` is active).
+/// provenance tags (`book_id`, plus `[raw]`/`[dog]`/`[soft]` when `show_binarize` is active).
 pub fn render_index_contact_sheet_with_options(
     query_path: &Path,
     hits: &[IndexHit],
     out_path: &Path,
     cols: usize,
-    dual_binarize: bool,
+    show_binarize: bool,
 ) -> Result<()> {
     let cols = cols.max(2);
     let tile_w = 148u32;
@@ -2942,14 +3147,29 @@ pub fn render_index_contact_sheet_with_options(
 
     let mut canvas = RgbImage::from_pixel(sheet_w, sheet_h, COLOR_BG);
     let any_mirrored = hits.iter().any(|h| h.mirrored);
-    let header = match (any_mirrored, dual_binarize) {
-        (true, true) => format!(
-            "EPIGRAPHY-RS EPIDX ({} HITS) [DUAL RAW+DOG] [B=ORIG R=MIR]",
-            hits.len()
-        ),
-        (true, false) => format!("EPIGRAPHY-RS EPIDX ({} HITS) [B=ORIG R=MIR]", hits.len()),
-        (false, true) => format!("EPIGRAPHY-RS EPIDX ({} HITS) [DUAL RAW+DOG]", hits.len()),
-        (false, false) => format!("EPIGRAPHY-RS EPIDX MATCH ({} HITS)", hits.len()),
+    let any_soft = hits.iter().any(|h| h.binarize_mode.as_deref() == Some("soft"));
+    let any_non_soft = hits
+        .iter()
+        .any(|h| matches!(h.binarize_mode.as_deref(), Some("raw") | Some("dog")));
+    let bin_header_tag = if !show_binarize {
+        ""
+    } else if any_soft && any_non_soft {
+        " [TRI RAW+DOG+SOFT]"
+    } else if any_soft {
+        " [SOFT]"
+    } else {
+        " [DUAL RAW+DOG]"
+    };
+    let mir_header_tag = if any_mirrored { " [B=ORIG R=MIR]" } else { "" };
+    let header = if bin_header_tag.is_empty() && mir_header_tag.is_empty() {
+        format!("EPIGRAPHY-RS EPIDX MATCH ({} HITS)", hits.len())
+    } else {
+        format!(
+            "EPIGRAPHY-RS EPIDX ({} HITS){}{}",
+            hits.len(),
+            bin_header_tag,
+            mir_header_tag
+        )
     };
     draw_ascii_text(&mut canvas, pad, 10, &header, COLOR_TEXT, 2);
 
@@ -3005,7 +3225,7 @@ pub fn render_index_contact_sheet_with_options(
             (true, false) => format!("#{} {} {:.2} M {}", idx + 1, hit.codepoint, hit.score, ang_s),
             (false, false) => format!("#{} {} {:.2} {}", idx + 1, hit.codepoint, hit.score, ang_s),
         };
-        let prov = format_index_tile_provenance(hit, dual_binarize);
+        let prov = format_index_tile_provenance(hit, show_binarize);
         let accent = if hit.mirrored {
             COLOR_MIRROR_BORDER
         } else {
@@ -3058,7 +3278,7 @@ pub fn render_index_contact_sheets(
             slice,
             &target,
             cols,
-            report.dual_binarize,
+            report.dual_binarize || report.tri_binarize || report.soft_binarize,
         )?;
         written.push(target);
     }
@@ -3748,5 +3968,107 @@ mod tests {
         )
         .unwrap();
         assert!(sheet_path.exists());
+    }
+
+    #[test]
+    fn test_soft_and_tri_binarize_close_radius_save_mask_and_fair_consensus() {
+        let dir = tempdir().unwrap();
+        let zip_a = dir.path().join("TE00001.zip");
+        let zip_b = dir.path().join("TE00002.zip");
+        for (zp, bid) in [(&zip_a, "TE00001"), (&zip_b, "TE00002")] {
+            let f = File::create(zp).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file(format!("{bid}/characters/U+4F5C/001.png"), opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("window4")).unwrap();
+            zw.start_file(format!("{bid}/characters/U+5341/001.png"), opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross")).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let idx_path = dir.path().join("tri.epidx");
+        build_epidx_index(&[zip_a, zip_b], &idx_path, &BuildIndexConfig::default()).unwrap();
+
+        let index = EpidxIndex::load_from_path(&idx_path).unwrap();
+        let all_idx: Vec<usize> = (0..index.len()).collect();
+        let totals = compute_total_books_by_cp(&index, &all_idx, false);
+        assert_eq!(totals.get(&0x4F5C), Some(&2));
+        assert_eq!(totals.get(&0x5341), Some(&2));
+
+        let q_path = dir.path().join("q_window.png");
+        std::fs::write(&q_path, make_glyph_png("window4")).unwrap();
+
+        // 1. Single-pass --soft-binarize + --close-radius 1
+        let cfg_soft = QueryIndexConfig {
+            angles: vec![0.0],
+            multi_aspect: false,
+            preprocess: PreprocessConfig {
+                soft_binarize: true,
+                close_radius: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rep_soft = query_epidx_index(&idx_path, &q_path, None, Some('作'), &cfg_soft).unwrap();
+        assert!(rep_soft.soft_binarize);
+        assert!(!rep_soft.tri_binarize);
+        assert_eq!(rep_soft.close_radius, 1);
+        assert_eq!(rep_soft.matches[0].char, "作");
+        assert_eq!(rep_soft.matches[0].binarize_mode.as_deref(), Some("soft"));
+        assert_eq!(
+            format_index_tile_provenance(&rep_soft.matches[0], true),
+            format!("[soft] {}", rep_soft.matches[0].book_id)
+        );
+
+        // 2. --tri-binarize renders a 3-row 6-panel --save-mask preview
+        let dual_mask = dir.path().join("mask_dual.png");
+        let tri_mask = dir.path().join("mask_tri.png");
+        let tri_sheet = dir.path().join("sheet_tri.png");
+
+        let cfg_dual = QueryIndexConfig {
+            angles: vec![0.0],
+            multi_aspect: false,
+            dual_binarize: true,
+            save_mask: Some(dual_mask.clone()),
+            ..Default::default()
+        };
+        query_epidx_index(&idx_path, &q_path, None, None, &cfg_dual).unwrap();
+
+        let cfg_tri = QueryIndexConfig {
+            angles: vec![0.0],
+            multi_aspect: false,
+            tri_binarize: true,
+            save_mask: Some(tri_mask.clone()),
+            ..Default::default()
+        };
+        let rep_tri = query_epidx_index(&idx_path, &q_path, None, Some('作'), &cfg_tri).unwrap();
+        assert!(rep_tri.tri_binarize);
+        assert_eq!(rep_tri.matches[0].char, "作");
+        assert!(matches!(
+            rep_tri.matches[0].binarize_mode.as_deref(),
+            Some("raw") | Some("dog") | Some("soft")
+        ));
+
+        let im_dual = image::open(&dual_mask).unwrap().to_rgb8();
+        let im_tri = image::open(&tri_mask).unwrap().to_rgb8();
+        assert_eq!(im_tri.width(), im_dual.width());
+        assert!(
+            im_tri.height() > im_dual.height() + 240,
+            "tri-binarize --save-mask must render a 3-row 6-panel preview ({} vs {})",
+            im_tri.height(),
+            im_dual.height()
+        );
+
+        render_index_contact_sheet_with_options(
+            &q_path,
+            &rep_tri.matches,
+            &tri_sheet,
+            4,
+            rep_tri.tri_binarize,
+        )
+        .unwrap();
+        assert!(tri_sheet.exists());
     }
 }
