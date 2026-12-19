@@ -2,6 +2,13 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.17.1] - 2026-12-19
+
+### Fixed
+- **Prevented False Polarity Inversion on Tight Crops & Dim/Cool Ceramic Glazes (`rust/src/preprocess.rs`):**
+  - `binarize_glyph` previously triggered white-on-black stone-rubbing inversion whenever the 1-px outer border median fell below `inverted_bg_threshold` (`95.0`). On tightly cropped colored or dark ink marks (where strokes touch the 1-px border) or dimly lit cool-toned glazes, this inverted the background to foreground in `RAW` mode.
+  - Added a 3-clause polarity invariant requiring **both** the border median and global image median to be dark (`< inverted_bg_threshold`) **and** the intensity distribution to be right-skewed (`p95 - global_med > global_med - p05`, bright minority strokes on a dark majority ground). Genuine white-on-black stone rubbings remain bit-exact, while tight dark-on-dim-substrate crops no longer invert.
+
 ## [0.17.0] - 2026-12-19
 
 ### Added & Improved

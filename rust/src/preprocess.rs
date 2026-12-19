@@ -794,8 +794,19 @@ pub fn binarize_glyph(lum: &GrayImageF32, cfg: &BinarizeConfig) -> Option<Binary
             border.push(lum.data[y * w + (w - 1)]);
         }
         let bg_med = median_f32(&border);
+        let global_med = median_f32(&lum.data);
+        let p05 = percentile_f32(&lum.data, 5.0);
+        let p95 = percentile_f32(&lum.data, 95.0);
+        // Only treat the glyph as an inverted white-on-black rubbing when BOTH the
+        // border and overall majority background are dark AND the intensity tail is
+        // right-skewed (bright minority strokes on dark ground). Prevents false
+        // inversion on tight crops where dark strokes touch the 1px border or on
+        // dimly lit/cool-toned ceramic glazes.
+        let is_inverted = bg_med < cfg.inverted_bg_threshold
+            && global_med < cfg.inverted_bg_threshold
+            && (p95 - global_med) > (global_med - p05);
 
-        let diff: Vec<f32> = if bg_med < cfg.inverted_bg_threshold {
+        let diff: Vec<f32> = if is_inverted {
             lum.data.iter().map(|&v| v - bg_med).collect()
         } else {
             let sigma = (w.max(h) as f32 * cfg.bg_sigma_frac).max(1.0);
@@ -2552,5 +2563,53 @@ mod tests {
         // Uniform blank canvas returns None cleanly
         let blank = DynamicImage::ImageRgb8(RgbImage::from_pixel(48, 48, Rgb([230, 225, 215])));
         assert!(binarize_soft_chroma(&blank, &BinarizeConfig::default()).is_none());
+    }
+
+    #[test]
+    fn test_binarize_glyph_no_false_inversion_on_tight_dim_crop_and_preserves_rubbings() {
+        // Case 1: Tightly cropped glyph on a dim/cool glaze (bg=135) where dark strokes (lum=45)
+        // cover >60% of the 1px outer border (pushing border median < 95 while interior is light).
+        let mut tight = GrayImageF32::from_vec(64, 64, vec![135.0; 64 * 64]);
+        for x in 0..64 {
+            tight.set(x, 0, 45.0);
+            tight.set(x, 63, 45.0);
+        }
+        for y in 0..64 {
+            tight.set(0, y, 45.0);
+            tight.set(63, y, 45.0);
+        }
+        // Interior cross stroke
+        for y in 16..48 {
+            for x in 29..35 {
+                tight.set(x, y, 45.0);
+            }
+        }
+        let m_tight = binarize_glyph(&tight, &BinarizeConfig::default()).unwrap();
+        assert!(m_tight.get(32, 32), "interior dark stroke must be foreground");
+        assert!(!m_tight.get(16, 16), "cool glaze background must NOT invert to foreground");
+
+        // Case 2: Very dimly lit gray substrate (bg=86 < 95) with dark ink (lum=16):
+        // left-skewed tail (global_med - p05 >> p95 - global_med) must NOT invert.
+        let mut dim = GrayImageF32::from_vec(64, 64, vec![86.0; 64 * 64]);
+        for y in 16..48 {
+            for x in 28..36 {
+                dim.set(x, y, 16.0);
+            }
+        }
+        let m_dim = binarize_glyph(&dim, &BinarizeConfig::default()).unwrap();
+        assert!(m_dim.get(32, 32), "dark stroke on dim gray ground must be foreground");
+        assert!(!m_dim.get(10, 10), "dim gray ground must stay background");
+
+        // Case 3: Genuine white-on-black stone rubbing (black ground=30, white stroke=220)
+        // MUST still invert cleanly.
+        let mut rub = GrayImageF32::from_vec(64, 64, vec![30.0; 64 * 64]);
+        for y in 16..48 {
+            for x in 28..36 {
+                rub.set(x, y, 220.0);
+            }
+        }
+        let m_rub = binarize_glyph(&rub, &BinarizeConfig::default()).unwrap();
+        assert!(m_rub.get(32, 32), "white carved rubbing stroke must be foreground");
+        assert!(!m_rub.get(10, 10), "black rubbing paper must stay background");
     }
 }
