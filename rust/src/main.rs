@@ -15,10 +15,14 @@ use epigraphy_core::descriptor::{
     MatchMode,
 };
 use epigraphy_core::epidx::{
-    build_epidx_index, query_epidx_index, query_epidx_index_batch,
-    render_index_contact_sheet_with_options, render_index_contact_sheets, BuildIndexConfig,
-    IndexQueryMode, QueryIndexConfig, DEFAULT_CHAMFER_WEIGHT, DEFAULT_CONSENSUS_WEIGHT,
-    DEFAULT_ELASTIC_QUAD_WEIGHT, DEFAULT_FGW_WEIGHT, DEFAULT_KREC_WEIGHT, DEFAULT_RERANK_POOL,
+    build_epidx_index, query_epidx_index, query_epidx_index_batch, query_neural_only,
+    query_neural_only_batch, render_index_contact_sheet_with_options, render_index_contact_sheets,
+    BuildIndexConfig, IndexQueryMode, QueryIndexConfig, DEFAULT_CHAMFER_WEIGHT,
+    DEFAULT_CONSENSUS_WEIGHT, DEFAULT_ELASTIC_QUAD_WEIGHT, DEFAULT_FGW_WEIGHT, DEFAULT_KREC_WEIGHT,
+    DEFAULT_RERANK_POOL,
+};
+use epigraphy_core::epinet::{
+    build_neural_index, BuildNeuralIndexConfig, DEFAULT_NEURAL_WEIGHT,
 };
 use epigraphy_core::features::{format_angle_tag, parse_angles};
 use epigraphy_core::ink_trace::{
@@ -753,14 +757,39 @@ enum Commands {
         json_out: Option<PathBuf>,
     },
 
-    /// Multi-stage training-free query against a `.epidx` binary index (5-shift u4 HOG245 + i4 TopoSignature + dual-pool union + 24-node U-SG-FGW + rigid & elastic quad Chamfer + Multi-Book Consensus).
+    /// Build a compact `.epin` (`EPIN0001`) neural embedding sidecar index from one or more CODH Tensho ZIP archives.
     #[command(
-        after_help = "JSON output schema (--json-out):\n  Single --query: { matches: [{ char, codepoint, book_id, book_name, score, coarse_score, fgw_score, chamfer_score, elastic_quad_score, consensus_boost, hog245_score, binarize_mode, angle, mirrored, ... }], expected_rank, ... }\n  Multi  --query: { results: [{ query, query_name, matches: [...], expected_rank, ... }], ... }"
+        after_help = "JSON output schema (--json-out):\n  { engine, format, arch, model_path, out_path, zip_count, book_count, scanned_entries, valid_entries, duplicates_skipped, filtered_out, elapsed_ms, entries_per_sec, index_bytes, index_mb }"
+    )]
+    BuildNeuralIndex {
+        /// Path to an EpiNet `.safetensors` model (`RepVGG-Tiny` or `ConvNeXtV2-Micro`).
+        #[arg(long, required = true)]
+        model: PathBuf,
+        /// One or more CODH Tensho ZIP archives to index in parallel.
+        #[arg(long = "zips", alias = "zip", num_args = 1.., required = true)]
+        zips: Vec<PathBuf>,
+        /// Output `.epin` binary neural sidecar index path.
+        #[arg(long, required = true)]
+        out: PathBuf,
+        /// Deduplicate identical normalized 64×64 masks per codepoint (e.g. overlapping `TE00040..47` volumes).
+        #[arg(long)]
+        dedup_identical: bool,
+        /// Number of rayon worker threads (0 = all logical cores).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Optional path to write build summary JSON report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+
+    /// Multi-stage training-free query against a `.epidx` binary index (optionally fused with pure-Rust EpiNet `.epin` neural sidecars or `--neural-only`).
+    #[command(
+        after_help = "JSON output schema (--json-out):\n  Single --query: { matches: [{ char, codepoint, book_id, book_name, score, coarse_score, fgw_score, chamfer_score, elastic_quad_score, consensus_boost, hog245_score, neural_score, binarize_mode, angle, mirrored, ... }], expected_rank, ... }\n  Multi  --query: { results: [{ query, query_name, matches: [...], expected_rank, ... }], ... }"
     )]
     QueryIndex {
-        /// Path to the prebuilt `.epidx` binary index.
-        #[arg(long, required = true)]
-        index: PathBuf,
+        /// Path to the prebuilt `.epidx` binary index (optional when `--neural-only` is set).
+        #[arg(long, required_unless_present = "neural_only")]
+        index: Option<PathBuf>,
         /// One or more query glyph image paths (repeatable: `--query Q1 --query Q2` or `--query Q1 Q2`).
         #[arg(long, num_args = 1.., required = true)]
         query: Vec<PathBuf>,
@@ -908,6 +937,18 @@ enum Commands {
         /// Blend weight in `[0.0, 1.0]` for opt-in k-Reciprocal Jaccard similarity (default: 0.20).
         #[arg(long, default_value_t = DEFAULT_KREC_WEIGHT)]
         krec_weight: f32,
+        /// Optional EpiNet `.safetensors` model path(s) (repeatable: pass 1 pair for single model or 2 pairs for 2-model diversity ensemble).
+        #[arg(long = "neural-model", num_args = 1..)]
+        neural_model: Vec<PathBuf>,
+        /// Optional `.epin` (`EPIN0001`) neural sidecar index path(s), paired 1:1 with `--neural-model`.
+        #[arg(long = "neural-index", num_args = 1..)]
+        neural_index: Vec<PathBuf>,
+        /// Per-query z-score fusion weight in `[0.0, 1.0]` for EpiNet vs `EPIDX004` (default: 0.78).
+        #[arg(long, default_value_t = DEFAULT_NEURAL_WEIGHT)]
+        neural_weight: f32,
+        /// Skip `EPIDX004` Stage 1/2 completely for pure ~5 ms neural search (requires `--neural-model` & `--neural-index`).
+        #[arg(long)]
+        neural_only: bool,
         /// Number of rayon worker threads (0 = all logical cores).
         #[arg(long, default_value_t = 0)]
         threads: usize,
@@ -2469,6 +2510,40 @@ fn main() -> Result<()> {
             }
         }
 
+        Commands::BuildNeuralIndex {
+            model,
+            zips,
+            out,
+            dedup_identical,
+            threads,
+            json_out,
+        } => {
+            configure_rayon_threads(threads);
+            let cfg = BuildNeuralIndexConfig {
+                dedup_identical,
+                ..Default::default()
+            };
+            let report = build_neural_index(&model, &zips, &out, &cfg)?;
+            println!(
+                "Built {} [{}] index -> {} ({} valid / {} scanned, {} deduped, {} filtered, {} books) in {:.1} ms ({:.1} entries/sec, {:.2} MB)",
+                report.format,
+                report.arch,
+                report.out_path,
+                report.valid_entries,
+                report.scanned_entries,
+                report.duplicates_skipped,
+                report.filtered_out,
+                report.book_count,
+                report.elapsed_ms,
+                report.entries_per_sec,
+                report.index_mb
+            );
+            if let Some(jp) = &json_out {
+                write_json(jp, &report)?;
+                println!("Saved build-neural-index JSON -> {}", jp.display());
+            }
+        }
+
         Commands::QueryIndex {
             index,
             query,
@@ -2520,6 +2595,10 @@ fn main() -> Result<()> {
             consensus_weight,
             consensus_k_ref,
             krec_weight,
+            neural_model,
+            neural_index,
+            neural_weight,
+            neural_only,
             threads,
             json_out,
             sheet_out,
@@ -2575,6 +2654,10 @@ fn main() -> Result<()> {
                 consensus_weight,
                 consensus_k_ref,
                 krec_weight,
+                neural_models: neural_model,
+                neural_indices: neural_index,
+                neural_weight,
+                neural_only,
                 preprocess: PreprocessConfig {
                     dog,
                     dog_sigma_small,
@@ -2589,8 +2672,14 @@ fn main() -> Result<()> {
             if query.len() == 1 {
                 let single_query = &query[0];
                 let expected_ch = expected.as_deref().and_then(|s| s.chars().next());
-                let report =
-                    query_epidx_index(&index, single_query, pool.as_ref(), expected_ch, &cfg)?;
+                let report = if cfg.neural_only {
+                    query_neural_only(single_query, pool.as_ref(), expected_ch, &cfg)?
+                } else {
+                    let index_path = index
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("--index is required unless --neural-only is set"))?;
+                    query_epidx_index(index_path, single_query, pool.as_ref(), expected_ch, &cfg)?
+                };
                 if report.min_book_freq > 1 {
                     println!(
                         "min_book_freq={} -> kept {}/{} entries across {} headwords",
@@ -2662,8 +2751,12 @@ fn main() -> Result<()> {
                         .krec_score
                         .map(|v| format!(" krec={v:.3}"))
                         .unwrap_or_default();
+                    let neural_tag = h
+                        .neural_score
+                        .map(|v| format!(" neural={v:.3}"))
+                        .unwrap_or_default();
                     println!(
-                        "  #{:2} {} ({}) [{}] score={:.4}{}{}{} (coarse={:.3}{}{}{}{}{})",
+                        "  #{:2} {} ({}) [{}] score={:.4}{}{}{} (coarse={:.3}{}{}{}{}{}{})",
                         rank + 1,
                         h.char,
                         h.codepoint,
@@ -2677,7 +2770,8 @@ fn main() -> Result<()> {
                         cham_tag,
                         equad_tag,
                         cons_tag,
-                        krec_tag
+                        krec_tag,
+                        neural_tag
                     );
                 }
                 if let Some(exp) = &report.expected_rank {
@@ -2712,13 +2806,20 @@ fn main() -> Result<()> {
                 }
             } else {
                 let expected_chars = parse_expected_chars(expected.as_deref(), query.len());
-                let report = query_epidx_index_batch(
-                    &index,
-                    &query,
-                    pool.as_ref(),
-                    &expected_chars,
-                    &cfg,
-                )?;
+                let report = if cfg.neural_only {
+                    query_neural_only_batch(&query, pool.as_ref(), &expected_chars, &cfg)?
+                } else {
+                    let index_path = index
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("--index is required unless --neural-only is set"))?;
+                    query_epidx_index_batch(
+                        index_path,
+                        &query,
+                        pool.as_ref(),
+                        &expected_chars,
+                        &cfg,
+                    )?
+                };
                 let ms_per_q = report.query_ms / (report.results.len().max(1) as f64);
                 println!(
                     "Batch-queried {} queries over {}/{} indexed glyphs in {:.1} ms ({:.2} ms/query, load {:.1} ms)",

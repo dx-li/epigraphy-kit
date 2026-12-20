@@ -1,10 +1,88 @@
-# `EPIDX004` (`v0.16.0`–`v0.17.0`) & `EPIDX003` (`v0.15.0`): Training-Free Edge-Compute Architecture & EpiBench Evaluation
+# `epigraphy-kit` Benchmarks (`v0.15.0`–`v0.18.0`): Model-Free `EPIDX004` vs. Tiny Neural `EpiNet` (`tinygrad`) vs. Hybrid Fusion
 
-This report formalizes the **`EPIDX004`** dual-aspect retrieval architecture introduced in `epigraphy-kit v0.16.0` and upgraded in **`v0.17.0`** (chromatic $\sqrt{d}$ soft binarization & `--tri-binarize`, Frequency-Fair Empirical-Bayes Multi-Book Consensus, and pure-Rust `decompose-query` radical decomposition + CJKVI IDS intersection), documenting its reproducible benchmark evaluation on **EpiBench**—a zero-leakage cross-edition paleographic retrieval suite constructed strictly from the public [ROIS-DS CODH *Tensho* Dataset](https://codh.rois.ac.jp/tensho/).
+This report formalizes both the **training-free `EPIDX004`** dual-aspect retrieval engine (`v0.16.0`–`v0.17.1`) and the **`v0.18.0` tiny neural `EpiNet`** encoders (`< 1.9 MB int8`, trained in `tinygrad 0.14+` and deployed inside pure-Rust `epigraphy-rs`) + **Hybrid `EPIDX004 + EpiNet`** fusion, documenting reproducible zero-leakage evaluations on **EpiBench**—constructed strictly from the public [ROIS-DS CODH *Tensho* Dataset](https://codh.rois.ac.jp/tensho/).
 
 ---
 
-## 1. Executive Summary
+## 0. `v0.18.0` Headline: Model-Free (`EPIDX004`) vs. Tiny Neural (`EpiNet`) vs. Hybrid (`EPIDX004 + EpiNet`)
+
+While `EPIDX004` (`v0.16.0`–`v0.17.1`) excels as a zero-weight, zero-training geometric engine—outperforming zero-shot `DINOv2-S/14` (`88.2 MB`) by `+17.5 pp R@1` on a `17.2×` larger gallery—`v0.18.0` adds an **optional `< 1.9 MB int8` domain-trained pure-Rust neural tier (`EpiNet`)** trained end-to-end in `tinygrad 0.14+` ([`training/`](../training/README.md)) on the `133,845` deduplicated public CODH gallery glyphs (strictly zero overlap with held-out query books `TE00002`, `TE00004`, and `TE00005`).
+
+### 0.1 Strictly Held-Out Evaluation Protocol (`133,845` Deduplicated Gallery)
+
+- **Gallery Corpus:** `133,845` deduplicated clean CODH glyphs (`46` books / `9` compendium families / `12,895` unique Unicode headwords) after removing `14,997` cross-ZIP duplicates (`TE00040..47`).
+- **Held-Out Query Books (Zero Leakage):** `TE00002`, `TE00004`, and `TE00005` (Song *Hanjian* 汗簡) — `0` shared pages, `0` shared editions, and `0` exact-mask-hash overlaps (`pack_codh_dataset.py` verified).
+- **Two Training Regimes:**
+  - **7-Family (`Val-A` held-out):** Trained on 7 compendium families only (`Val-A` = `TE00003` + `TE00006` + `TE00007` held out for checkpoint selection), testing double-unseen generalization.
+  - **All-9 Release (`--use-all-train`):** Trained on all 9 gallery compendium families (still strictly `0` glyphs from held-out test books `TE00002`, `TE00004`, `TE00005`).
+- **Apples-to-Apples Pairing:** All `EPIDX004 v0.17.1` baselines, standalone `EpiNet` runs, MRL ensembles, and Hybrid fusions below are evaluated on the **exact same `133,845`-glyph deduplicated gallery** and **exact same `600` / `300` query sets**, with paired statistical significance computed via **10,000-resample paired bootstrap 95% CIs** and **two-sided paired sign-flip permutation $p$-values** (`benchmarks/eval_metrics.py`).
+
+### 0.2 Table 0A — `EpiBench-CrossBook-600` ($n = 600$ Held-Out Queries × `133,845` Deduplicated Gallery)
+
+| Configuration | Weights / Gallery (`int8`) | R@1 | R@5 | R@10 | R@20 | MRR | Paired ΔR@1 [95% CI] vs. `EPIDX004` | Paired ΔMRR [95% CI] ($p$-val) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `EPIDX004 v0.17.1` (model-free baseline) | `0 MB` / `94.4 MiB` | 40.00% | 60.67% | 67.00% | 71.67% | 0.4930 | — (baseline) | — (baseline) |
+| `RepVGG-Tiny` (7-Fam, `128d int8`) | `1.50 MB` / `17.1 MB` | 54.83% | 78.50% | 81.67% | 85.67% | 0.6540 | `+14.83 pp` `[+11.00, +18.67]` (`121W/32L`) | `+0.1610` `[+0.1314, +0.1913]` ($p=0.0001$) |
+| `ConvNeXtV2-Micro` (7-Fam, `128d int8`) | `1.87 MB` / `17.1 MB` | 58.50% | 80.00% | 82.83% | 86.00% | 0.6804 | `+18.50 pp` `[+14.50, +22.67]` (`143W/32L`) | `+0.1873` `[+0.1564, +0.2193]` ($p=0.0001$) |
+| `2-Model Ens Clean` (7-Fam, `CSLS+EB`) | `3.37 MB` / `34.3 MB` | 60.33% | 80.33% | 83.67% | 87.50% | 0.6947 | `+20.33 pp` `[+16.50, +24.33]` (`146W/24L`) | `+0.2017` `[+0.1716, +0.2334]` ($p=0.0001$) |
+| `Hybrid 7-Fam Ens + EPIDX004` (`z=0.80`) | `3.37 MB` + `EPIDX` | 60.00% | 80.67% | 83.83% | 87.67% | 0.6955 | `+20.00 pp` `[+16.33, +23.67]` (`135W/15L`) | `+0.2025` `[+0.1748, +0.2314]` ($p=0.0001$) |
+| `RepVGG-Tiny` (All-9, `128d raw fp16`) | `2.97 MB` / `34.3 MB` | 56.83% | 79.50% | 83.33% | 87.17% | 0.6712 | `+16.83 pp` `[+12.67, +21.00]` (`140W/39L`) | `+0.1781` `[+0.1474, +0.2101]` ($p=0.0001$) |
+| **`RepVGG-Tiny` (All-9, `128d int8`)** | **`1.50 MB` / `17.1 MB`** | **56.83%** | **79.67%** | **83.50%** | **87.17%** | **0.6722** | **`+16.83 pp` `[+12.67, +21.00]` (`140W/39L`)** | **`+0.1792` `[+0.1484, +0.2111]` ($p=0.0001$)** |
+| `RepVGG-Tiny` (All-9, `TTA+CSLS+EB`) | `1.50 MB` / `17.1 MB` | 58.17% | 79.83% | 83.33% | 87.00% | 0.6800 | `+18.17 pp` `[+14.17, +22.33]` (`139W/30L`) | `+0.1869` `[+0.1568, +0.2183]` ($p=0.0001$) |
+| `Hybrid RepVGG + EPIDX004` (`z=0.72`) | `1.50 MB` + `EPIDX` | 58.33% | 80.17% | 84.83% | 87.33% | 0.6826 | `+18.33 pp` `[+14.67, +22.00]` (`128W/18L`) | `+0.1896` `[+0.1629, +0.2176]` ($p=0.0001$) |
+| **`ConvNeXtV2-Micro` (All-9, `128d int8`)** | **`1.87 MB` / `17.1 MB`** | **58.17%** | **80.83%** | **86.17%** | **88.17%** | **0.6831** | **`+18.17 pp` `[+14.17, +22.33]` (`144W/35L`)** | **`+0.1900` `[+0.1584, +0.2229]` ($p=0.0001$)** |
+| `ConvNeXtV2-Micro` (All-9, `TTA+CSLS+EB`) | `1.87 MB` / `17.1 MB` | 59.00% | 79.67% | 85.33% | 88.67% | 0.6881 | `+19.00 pp` `[+15.00, +23.00]` (`146W/32L`) | `+0.1950` `[+0.1635, +0.2272]` ($p=0.0001$) |
+| `Hybrid ConvNeXtV2 + EPIDX004` (`z=0.72`) | `1.87 MB` + `EPIDX` | 60.00% | 81.67% | 84.50% | 89.17% | 0.6983 | `+20.00 pp` `[+16.33, +23.67]` (`135W/15L`) | `+0.2052` `[+0.1776, +0.2337]` ($p=0.0001$) |
+| **`2-Model MRL 64+64=128d` (`TTA+CSLS+EB`)** | **`3.37 MB` / `17.1 MB`** | **60.67%** | **82.17%** | **85.83%** | **89.00%** | **0.7044** | **`+20.67 pp` `[+16.67, +24.67]` (`151W/27L`)** | **`+0.2114` `[+0.1804, +0.2433]` ($p=0.0001$)** |
+| **`Full 2-Model Ens Clean` (`CSLS+EB`)** | **`3.37 MB` / `34.3 MB`** | **61.83%** | **82.17%** | 85.50% | **89.33%** | **0.7083** | **`+21.83 pp` `[+17.83, +26.00]` (`158W/27L`)** | **`+0.2152` `[+0.1838, +0.2478]` ($p=0.0001$)** |
+| **`Ultimate Hybrid Ens + EPIDX004` (`z=0.80`)** | **`3.37 MB` + `EPIDX`** | **61.50%** | 81.83% | **86.17%** | 89.17% | **0.7090** | **`+21.50 pp` `[+17.67, +25.33]` (`149W/20L`)** | **`+0.2160` `[+0.1864, +0.2465]` ($p=0.0001$)** |
+
+### 0.3 Table 0B — `EpiBench-PhysDeg-300` ($n = 300$ Physically Degraded Queries × `133,845` Deduplicated Gallery)
+
+| Configuration | Weights / Gallery (`int8`) | R@1 | R@5 | R@10 | R@20 | MRR | Paired ΔR@1 [95% CI] vs. `EPIDX004` | Paired ΔMRR [95% CI] ($p$-val) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `EPIDX004 v0.17.1` (model-free baseline) | `0 MB` / `94.4 MiB` | 11.33% | 24.33% | 28.67% | 34.67% | 0.1761 | — (baseline) | — (baseline) |
+| `RepVGG-Tiny` (7-Fam, `128d int8`) | `1.50 MB` / `17.1 MB` | 27.00% | 45.33% | 50.33% | 54.33% | 0.3546 | `+15.67 pp` `[+10.33, +21.00]` (`61W/14L`) | `+0.1784` `[+0.1324, +0.2243]` ($p=0.0001$) |
+| `ConvNeXtV2-Micro` (7-Fam, `128d int8`) | `1.87 MB` / `17.1 MB` | 27.67% | 43.00% | 49.33% | 54.33% | 0.3507 | `+16.33 pp` `[+11.00, +21.67]` (`62W/13L`) | `+0.1746` `[+0.1279, +0.2210]` ($p=0.0001$) |
+| `Hybrid 7-Fam Ens + EPIDX004` (`z=0.80`) | `3.37 MB` + `EPIDX` | 33.00% | 48.33% | 53.67% | 60.67% | 0.4062 | `+21.67 pp` `[+16.67, +27.00]` (`70W/5L`) | `+0.2301` `[+0.1864, +0.2751]` ($p=0.0001$) |
+| **`RepVGG-Tiny` (All-9, `128d int8`)** | **`1.50 MB` / `17.1 MB`** | **30.67%** | **46.67%** | **51.67%** | **57.00%** | **0.3784** | **`+19.33 pp` `[+13.33, +25.00]` (`74W/16L`)** | **`+0.2022` `[+0.1519, +0.2523]` ($p=0.0001$)** |
+| `RepVGG-Tiny` (All-9, `TTA+CSLS+EB`) | `1.50 MB` / `17.1 MB` | 30.33% | 49.33% | 54.00% | 60.33% | 0.3879 | `+19.00 pp` `[+13.33, +24.33]` (`69W/12L`) | `+0.2118` `[+0.1633, +0.2593]` ($p=0.0001$) |
+| **`ConvNeXtV2-Micro` (All-9, `128d int8`)** | **`1.87 MB` / `17.1 MB`** | **31.00%** | **45.33%** | **51.00%** | **55.67%** | **0.3845** | **`+19.67 pp` `[+14.33, +25.00]` (`69W/10L`)** | **`+0.2083` `[+0.1608, +0.2559]` ($p=0.0001$)** |
+| `Hybrid ConvNeXtV2 + EPIDX004` (`z=0.72`) | `1.87 MB` + `EPIDX` | 32.00% | 47.33% | 53.00% | 59.33% | 0.3958 | `+20.67 pp` `[+15.33, +26.00]` (`69W/7L`) | `+0.2196` `[+0.1749, +0.2644]` ($p=0.0001$) |
+| `2-Model MRL 64+64=128d` (`TTA+CSLS+EB`) | `3.37 MB` / `17.1 MB` | 30.00% | 49.33% | 55.67% | 60.33% | 0.3944 | `+18.67 pp` `[+13.00, +24.00]` (`68W/12L`) | `+0.2183` `[+0.1702, +0.2652]` ($p=0.0001$) |
+| **`Full 2-Model Ens Clean` (`CSLS+EB`)** | **`3.37 MB` / `34.3 MB`** | **33.33%** | **52.00%** | 57.00% | **64.33%** | **0.4167** | **`+22.00 pp` `[+16.33, +27.33]` (`76W/10L`)** | **`+0.2405` `[+0.1920, +0.2884]` ($p=0.0001$)** |
+| **`Ultimate Hybrid Ens + EPIDX004` (`z=0.80`)** | **`3.37 MB` + `EPIDX`** | **33.00%** | 51.33% | **58.00%** | 63.33% | **0.4196** | **`+21.67 pp` `[+16.33, +27.00]` (`72W/7L`)** | **`+0.2435` `[+0.1976, +0.2894]` ($p=0.0001$)** |
+
+> **Zero `int8` Quantization Loss:** Quantizing the `133,845 × 128-d` gallery to per-vector `int8` (`17.13 MB`, `4×` smaller than `fp32`) preserves or slightly improves accuracy on both splits (`RepVGG-Tiny` CB600 `56.83% → 56.83% R@1`, `0.6712 → 0.6722 MRR`; PD300 `30.33% → 30.67% R@1`; `ConvNeXtV2-Micro` CB600 `58.17% → 58.17% R@1`; PD300 `30.67% → 31.00% R@1`).
+
+### 0.4 Table 0C — Per-Book Breakdown Across Strictly Held-Out Test Books (`TE00002`, `TE00004`, `TE00005` Song *Hanjian*)
+
+| System (`All-9` Release) | `CB600` `TE00002` R@1 / MRR | `CB600` `TE00004` R@1 / MRR | `CB600` `TE00005` (*Hanjian*) R@1 / MRR | `PD300` `TE00002` R@1 / MRR | `PD300` `TE00004` R@1 / MRR | `PD300` `TE00005` (*Hanjian*) R@1 / MRR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `EPIDX004 v0.17.1` (model-free) | 58.5% / 0.6704 | 29.0% / 0.3808 | 32.5% / 0.4279 | 19.0% / 0.2748 | 8.0% / 0.1182 | 7.0% / 0.1354 |
+| `RepVGG-Tiny` (`1.50 MB int8`) | 67.5% / 0.7833 | 56.0% / 0.6532 | 47.0% / 0.5802 | 46.0% / 0.5339 | 26.0% / 0.3437 | 20.0% / 0.2575 |
+| `ConvNeXtV2-Micro` (`1.87 MB int8`) | 68.5% / 0.7878 | 56.5% / 0.6723 | 49.5% / 0.5891 | 50.0% / 0.5594 | 26.0% / 0.3381 | 17.0% / 0.2559 |
+| `Hybrid ConvNeXtV2 + EPIDX004` (`z=0.72`) | **70.5% / 0.8001** | 59.5% / 0.6877 | 50.0% / 0.6071 | 50.0% / 0.5564 | 24.0% / 0.3420 | **22.0% / 0.2889** |
+| `2-Model MRL 64+64=128d` (`TTA+CSLS+EB`) | 68.5% / 0.7902 | 62.5% / 0.7043 | 51.0% / 0.6187 | 49.0% / 0.5623 | 25.0% / 0.3502 | 16.0% / 0.2708 |
+| `Full 2-Model Ens Clean` (`CSLS+EB`) | 70.0% / 0.7971 | **62.5% / 0.7041** | **53.0% / 0.6236** | 51.0% / 0.5834 | **28.0% / 0.3711** | 21.0% / 0.2954 |
+| **`Ultimate Hybrid Ens + EPIDX004` (`z=0.80`)** | 69.0% / 0.7944 | **62.5% / 0.7053** | **53.0% / 0.6273** | **52.0% / 0.5889** | 27.0% / 0.3732 | 20.0% / **0.2967** |
+
+- **Hardest Books Jump Most:** On `TE00004`, `R@1` more than doubles (`29.0% → 62.5%`, `+33.5 pp` on `CB600`; `8.0% → 28.0%`, `3.5×` on `PD300`). On Song *Hanjian* (`TE00005`), `R@1` leaps from `32.5% → 53.0%` (`+20.5 pp`) on `CB600` and triples from `7.0% → 22.0%` on `PD300`.
+- **Hybrid Fusion Risk Reduction:** Combining `EpiNet` with model-free `EPIDX004` slashes paired regressions against `EPIDX004` by **~40–60%** (`ConvNeXtV2` CB600 losses drop `35L → 15L` while raising `R@1` `58.17% → 60.00%`; `Ultimate Hybrid` PD300 achieves `72W / 7L` on `R@1` and `184W / 25L` on `MRR`, $p = 0.0001$).
+
+### 0.5 Table 0D — Engineering Trade-Off Matrix (Choosing the Right Mode)
+
+| Deployment Mode | Model Weights | Gallery Index (`133.8k`) | `CB600` R@1 / MRR | `PD300` R@1 / MRR | Best For |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`EPIDX004` (Model-Free)** | **`0 MB`** | `94.4 MiB` | `40.00% / 0.4930` (`41.0%` on 148.8k) | `11.33% / 0.1761` (`18.3%` tri-bin) | Zero-shot unseen scripts, explainable `U-SG-FGW` stroke graphs, `decompose-query` radical search, strict zero-ML workflows |
+| **`RepVGG-Tiny` (`int8` Edge)** | **`1.50 MB`** | **`17.1 MB`** | `56.83% / 0.6722` (`58.2%` TTA) | `30.67% / 0.3784` | Ultra-compact edge / mobile / browser-sized deployment (`18.6 MB` total!), fastest branchless `Conv3x3` CPU inference |
+| **`ConvNeXtV2-Micro` (`int8`)** | **`1.87 MB`** | **`17.1 MB`** | `58.17% / 0.6831` (`59.0%` TTA) | `31.00% / 0.3845` | Strongest single-model accuracy (`7×7` DW + GRN) in `< 19 MB` total disk footprint |
+| **`2-Model MRL 64+64=128d`** | `3.37 MB` | **`17.1 MB`** | `60.67% / 0.7044` | `30.00% / 0.3944` | Architectural diversity (`RepVGG + ConvNeXtV2`) at **single-model `17.1 MB` gallery cost** |
+| **`Hybrid EPIDX004 + EpiNet`** | `1.50–3.37 MB` | `94.4 MiB + 17–34 MB` | **`61.50% / 0.7090`** | **`33.00% / 0.4196`** | Maximum scholar accuracy + lowest regression risk (`149W/20L` CB600, `72W/7L` PD300) + full `EPIDX004` geometric/radical tooling |
+
+---
+
+## 1. Executive Summary (`EPIDX004` Model-Free Architecture)
 
 Historical archaic Chinese seal/paleographic retrieval poses a uniquely hostile regime for both conventional OCR and off-the-shelf vision foundation models:
 
@@ -284,4 +362,41 @@ python3 benchmarks/run_dinov2_nnx_baseline.py \
 python3 benchmarks/eval_metrics.py \
   ./epibench_results/crossbook/v015_baseline.json \
   ./epibench_results/crossbook/v016_epidx004.json
+```
+
+### 6. Reproduce `v0.18.0` `EpiNet` (`tinygrad`) & Hybrid `EPIDX004 + EpiNet` Benchmarks
+
+```bash
+# 1. Pack 133,845 deduplicated gallery glyphs + CJKVI IDS targets (zero held-out overlap)
+python3 training/pack_codh_dataset.py \
+  --manifest ./epibench_data/epibench_manifest.json \
+  --cjkvi-ids ./cjkvi_ids.txt \
+  --out-dir ./training_data --workers 4
+
+# 2. Train RepVGG-Tiny & ConvNeXtV2-Micro in tinygrad 0.14+ (GPU)
+DEV=CUDA python3 training/train_epinet.py \
+  --train-npz ./training_data/epibench_train64_clean.npz \
+  --eval-npz ./training_data/epibench_eval64.npz \
+  --arch repvgg_tiny --use-all-train --epochs 25 \
+  --out-dir ./runs/repvgg_all9
+
+DEV=CUDA python3 training/train_epinet.py \
+  --train-npz ./training_data/epibench_train64_clean.npz \
+  --eval-npz ./training_data/epibench_eval64.npz \
+  --arch convnextv2_micro --use-all-train --epochs 25 \
+  --out-dir ./runs/convnextv2_all9
+
+# 3. Fold & export compact int8 edge checkpoints (pure NumPy, CPU)
+python3 training/export_epinet.py ./runs/repvgg_all9/best_encoder.safetensors ./models/repvgg_tiny_all9 --formats int8
+python3 training/export_epinet.py ./runs/convnextv2_all9/best_encoder.safetensors ./models/convnextv2_micro_all9 --formats int8
+
+# 4. Run apples-to-apples standalone, MRL ensemble & Hybrid EPIDX004 fusion evaluation
+python3 training/eval_hybrid_fusion.py \
+  --train-npz ./training_data/epibench_train64_clean.npz \
+  --eval-npz ./training_data/epibench_eval64.npz \
+  --epidx-cb ./epibench_results/epidx004_cb600_top200.json \
+  --epidx-pd ./epibench_results/epidx004_pd300_top200.json \
+  --emb RepVGG_All9=./runs/repvgg_all9/embeddings_fp16.npz \
+        ConvNeXtV2_All9=./runs/convnextv2_all9/embeddings_fp16.npz \
+  --out-json ./epibench_results/final_all9_report.json
 ```

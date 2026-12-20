@@ -149,7 +149,7 @@ from epigraphy_kit.woodblock_scan import (
     scan_woodblock_pages,
 )
 
-__version__ = "0.17.1"
+__version__ = "0.18.0"
 
 __all__ = [
     "__version__",

@@ -10,6 +10,7 @@ pub mod components;
 pub mod decompose;
 pub mod descriptor;
 pub mod epidx;
+pub mod epinet;
 pub mod features;
 pub mod fgw;
 pub mod ink_trace;

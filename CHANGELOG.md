@@ -2,6 +2,31 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.18.0] - 2026-12-20
+
+### Added & Improved
+- **Open-Source `EpiNet` Tiny Neural Training, Export & Hybrid Evaluation Pipeline (`training/`, `tinygrad 0.14+`):**
+  - Added reproducible, zero-PyTorch / zero-ONNX training code under [`training/`](training/README.md):
+    - `training/epinet_models.py`: `< 1.9M`-parameter stride-1 glyph encoders (**`RepVGG-Tiny`**, **`ConvNeXtV2-Micro (GRN)`**, **`ResNet-Tiny + CoordAtt`**, **`StarNet-S050`**), GPU-native 4-channel geometric input (`[Mask, SoftSkel, L_inf-SDF, BoundaryDecay]`), Quadrant `Avg+Max` `BNNeck1d` (`128-d` Matryoshka `64/128-d`), Sub-Center CosFace (`K=2`) with dynamic long-tail margins, Cross-Book PK SupCon with `image_group_id` alias masking, and CJKVI IDS multi-label ASL + 12-class IDC layout auxiliary heads.
+    - `training/epinet_data.py`: Pure-NumPy multi-threaded Cross-Book PK sampler + 3-tier physical degradation pipeline (25% mild / 45% medium / 30% heavy: mask-only anisotropic ink bleed/erosion, multi-octave dry-stamp dropout, seal-frame border bleed, CutOut chips, and dust speckles).
+    - `training/pack_codh_dataset.py`: Parameterized zero-leakage CODH *Tensho* packer (`--manifest`, `--cjkvi-ids`, `--out-dir`, `--workers`) with deduplicated `133,845`-glyph training/gallery corpus, whole-family `Val-A` split, and CJKVI IDS bit matrices.
+    - `training/train_epinet.py`: End-to-end `@TinyJit` CUDA training + Polyak EMA + held-out `EpiBench` evaluation driver.
+    - `training/export_epinet.py`: Pure-NumPy edge exporter supporting both **exact RepVGG branch folding** (`3×3 + 1×1 + Identity → Conv3x3`, `1.50 MB int8`) and **generic per-output-channel `int8` quantization** (`ConvNeXtV2-Micro`, `1.87 MB int8`).
+    - `training/eval_hybrid_fusion.py` & `training/epinet_eval.py`: Apples-to-apples EpiBench evaluator with `int8` gallery quantization (`~17.1 MB`), CSLS hubness removal, Empirical-Bayes multi-book consensus, MRL `64+64=128d` diversity ensembling, z-score / RRF hybrid fusion with `EPIDX004`, and paired bootstrap 95% CIs + sign-flip permutation tests.
+  - Added fast offline unit test suite [`tests/test_epinet_training.py`](tests/test_epinet_training.py) verifying `safetensors` I/O, exact RepVGG folding (`max_abs_diff < 1e-5`), per-channel `int8` roundtrip for both RepVGG and ConvNeXtV2, retrieval/fusion metrics, and 3-tier PhysDeg augmentation without requiring `tinygrad` or GPUs.
+- **Verified `v0.18.0` Model-Free vs. Tiny Neural vs. Hybrid `EpiBench` Results (`docs/BENCHMARKS.md`):**
+  - Strictly held-out **`EpiBench-CrossBook-600`** (`600` unseen queries across `TE00002`/`TE00004`/`TE00005` × `133,845` deduplicated gallery, paired against `EPIDX004 v0.17.1` `40.00% R@1 / 0.4930 MRR`):
+    - **`RepVGG-Tiny` (`1.50 MB int8`, All-9):** `56.83% R@1 / 0.6722 MRR` raw `int8` (`+16.83 pp R@1`, $p = 0.0001$), `58.17% R@1 / 0.6800 MRR` with TTA+CSLS+EB, and **`58.33% R@1 / 0.6826 MRR`** fused with `EPIDX004` (`z=0.72`).
+    - **`ConvNeXtV2-Micro` (`1.87 MB int8`, All-9):** `58.17% R@1 / 0.6831 MRR` raw `int8` (`+18.17 pp R@1`, $p = 0.0001$), `59.00% R@1 / 0.6881 MRR` with TTA+CSLS+EB, and **`60.00% R@1 / 0.6983 MRR`** fused with `EPIDX004` (`z=0.72`).
+    - **2-Model `MRL 64+64=128d` Ensemble (`17.1 MB` gallery):** **`60.67% R@1 / 82.17% R@5 / 89.00% R@20 / 0.7044 MRR`** (`+20.67 pp R@1`, $p = 0.0001$).
+    - **Full 2-Model Ensemble (`Clean` + `CSLS+EB`) & Ultimate Hybrid (`+ EPIDX004`, `z=0.80`):** **`61.83% R@1 / 82.17% R@5 / 89.33% R@20 / 0.7083 MRR`** (`+21.83 pp R@1`, 95% CI `[+17.83, +26.00]`, $p = 0.0001$) and **`61.50% R@1 / 86.17% R@10 / 89.17% R@20 / 0.7090 MRR`** (`+0.2160 MRR`, `285W/34L`, $p = 0.0001$).
+  - Strictly held-out **`EpiBench-PhysDeg-300`** (`300` degraded queries × `133,845` gallery, paired against `EPIDX004 v0.17.1` `11.33% R@1 / 0.1761 MRR`):
+    - **`RepVGG-Tiny` (`1.50 MB int8`, All-9):** **`30.67% R@1 / 0.3784 MRR`** (`int8`, `2.7×` baseline R@1, $p = 0.0001$).
+    - **`ConvNeXtV2-Micro` (`1.87 MB int8`, All-9):** **`31.00% R@1 / 0.3845 MRR`** (`int8`), rising to **`32.00% R@1 / 0.3958 MRR`** fused with `EPIDX004`.
+    - **Full 2-Model Ensemble (`Clean`) & Ultimate Hybrid (`+ EPIDX004`, `z=0.80`):** **`33.33% R@1 / 52.00% R@5 / 64.33% R@20 / 0.4167 MRR`** (`2.9×` baseline R@1) and **`33.00% R@1 / 58.00% R@10 / 63.33% R@20 / 0.4196 MRR`** (`+0.2435 MRR`, 95% CI `[+0.1976, +0.2894]`, `184W/25L`, $p = 0.0001$).
+- **Interactive Showcase GIFs & Documentation Refresh (`README.md`, `docs/BENCHMARKS.md`):**
+  - Embedded 3 new animated showcase demos (`epinet_crossbook_demo.gif`, `epinet_physdeg_pipeline.gif`, `decompose_query_demo.gif`) alongside `demo_epidx004.gif` and documented pure-Rust `epigraphy-rs build-neural-index` / `query-index --neural-model ... --neural-index ...` usage.
+
 ## [0.17.1] - 2026-12-19
 
 ### Fixed

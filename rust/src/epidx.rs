@@ -16,6 +16,11 @@ use crate::codh::{
     extract_query_mask_from_path_with_preprocess, find_book_id, is_zero_usize, parse_codh_member,
     resolve_codh_book_label, ExpectedRankInfo, ParsedCodhMember,
 };
+use crate::epinet::{
+    embed_query_masks, fuse_unaligned_neural_hits, indices_are_aligned, query_neural_aligned,
+    query_neural_index, EpiNetIndex, EpiNetModel, NeuralHeadwordHit, NeuralQueryConfig,
+    NeuralSearchContext, DEFAULT_NEURAL_CONSENSUS_WEIGHT, DEFAULT_NEURAL_WEIGHT, EPINET_EMBED_DIM,
+};
 use crate::features::{
     chamfer_similarity, elastic_quad_chamfer_similarity, format_angle_short, rotate_binary_mask,
     stretch_mask_32x32, tight_quad_chamfer_similarity_grids, ChamferGrid, TightQuadChamfer,
@@ -995,6 +1000,14 @@ pub struct QueryIndexConfig {
     pub consensus_k_ref: f32,
     /// Blending weight in `[0, 1]` for opt-in `k-Reciprocal` Jaccard similarity (default: `0.20`).
     pub krec_weight: f32,
+    /// Optional EpiNet `.safetensors` model path(s) for hybrid or pure-neural retrieval (1 pair = single model; 2 pairs = 2-model diversity ensemble).
+    pub neural_models: Vec<PathBuf>,
+    /// Optional `.epin` (`EPIN0001`) sidecar index path(s), paired 1:1 with `neural_models`.
+    pub neural_indices: Vec<PathBuf>,
+    /// Per-query z-score fusion weight in `[0.0, 1.0]` for EpiNet vs `EPIDX004` (default: `0.78`).
+    pub neural_weight: f32,
+    /// Skip `EPIDX004` Stage 1/2 completely and run pure neural search (~5 ms/query).
+    pub neural_only: bool,
     pub binarize: BinarizeConfig,
     pub preprocess: PreprocessConfig,
 }
@@ -1036,6 +1049,10 @@ impl Default for QueryIndexConfig {
             consensus_weight: DEFAULT_CONSENSUS_WEIGHT,
             consensus_k_ref: DEFAULT_CONSENSUS_K_REF,
             krec_weight: DEFAULT_KREC_WEIGHT,
+            neural_models: Vec::new(),
+            neural_indices: Vec::new(),
+            neural_weight: DEFAULT_NEURAL_WEIGHT,
+            neural_only: false,
             binarize: BinarizeConfig::default(),
             preprocess: PreprocessConfig::default(),
         }
@@ -1083,6 +1100,24 @@ impl QueryIndexConfig {
                 self.krec_weight
             ));
         }
+        if self.neural_models.len() != self.neural_indices.len() {
+            return Err(anyhow!(
+                "--neural-model ({}) and --neural-index ({}) must be provided in 1:1 pairs",
+                self.neural_models.len(),
+                self.neural_indices.len()
+            ));
+        }
+        if !self.neural_weight.is_finite() || !(0.0..=1.0).contains(&self.neural_weight) {
+            return Err(anyhow!(
+                "--neural-weight must be finite and in [0.0, 1.0], got {}",
+                self.neural_weight
+            ));
+        }
+        if self.neural_only && self.neural_models.is_empty() {
+            return Err(anyhow!(
+                "--neural-only requires at least one --neural-model and --neural-index pair"
+            ));
+        }
         Ok(())
     }
 }
@@ -1112,6 +1147,8 @@ pub struct IndexHit {
     pub consensus_boost: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub krec_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neural_score: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binarize_mode: Option<String>,
     pub aspect: f32,
@@ -1174,6 +1211,12 @@ pub struct IndexQueryReport {
     pub elastic_quad_weight: f32,
     pub consensus_weight: f32,
     pub krec_weight: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neural_weight: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub neural_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neural_models: Vec<String>,
     pub dedup_identical: bool,
     pub zscore_books: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -1234,6 +1277,12 @@ pub struct IndexBatchQueryReport {
     pub elastic_quad_weight: f32,
     pub consensus_weight: f32,
     pub krec_weight: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neural_weight: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub neural_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neural_models: Vec<String>,
     pub dedup_identical: bool,
     pub zscore_books: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -2165,6 +2214,7 @@ fn execute_single_view_pool(
             elastic_quad_score: equad_s.map(|v| (v * 10000.0).round() / 10000.0),
             consensus_boost: cons_b.map(|v| (v * 10000.0).round() / 10000.0),
             krec_score: krec_s.map(|v| (v * 10000.0).round() / 10000.0),
+            neural_score: None,
             binarize_mode: Some(pv.binarize_mode.to_string()),
             aspect: (index.aspect(eidx) * 1000.0).round() / 1000.0,
             mirrored: pv.mirrored,
@@ -2798,9 +2848,264 @@ pub(crate) fn query_loaded_epidx_masks(
     execute_single_prepared_query(&pq, index, active_indices, total_books_by_cp, cfg, true)
 }
 
-/// Query a `.epidx` binary index with one or more glyph images.
-pub fn query_epidx_index_batch(
-    index_path: &Path,
+fn compute_expected_rank_from_hits(
+    hits: &[IndexHit],
+    expected: Option<char>,
+    merge_variants: bool,
+) -> Option<ExpectedRankInfo> {
+    let target = expected?;
+    let mut seen_distinct: HashSet<u32> = HashSet::new();
+    for (idx, h) in hits.iter().enumerate() {
+        let primary_match = h
+            .char
+            .chars()
+            .next()
+            .map(|c| chars_equivalent(c, target))
+            .unwrap_or(false);
+        if primary_match {
+            let raw_rank = idx + 1;
+            let distinct_char_rank = seen_distinct.len() + 1;
+            return Some(ExpectedRankInfo {
+                char: h.char.clone(),
+                codepoint: h.codepoint.clone(),
+                rank: distinct_char_rank,
+                raw_rank,
+                distinct_char_rank,
+                score: h.score,
+                z_score: h.z_score,
+                book_id: h.book_id.clone(),
+                book_name: h.book_name.clone(),
+                mirrored: h.mirrored,
+                angle: h.angle,
+            });
+        }
+        seen_distinct.insert(hit_group_key(h, merge_variants));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_neural_ensemble_for_query(
+    models: &[EpiNetModel],
+    indices: &[EpiNetIndex],
+    contexts: &[NeuralSearchContext<'_>],
+    aligned: bool,
+    query_masks: &[(BinaryMask, &'static str)],
+    cfg: &QueryIndexConfig,
+    top_k: usize,
+    parallel_inner: bool,
+) -> Vec<NeuralHeadwordHit> {
+    let ncfg = NeuralQueryConfig {
+        top_k,
+        min_book_freq: cfg.min_book_freq,
+        merge_variants: cfg.merge_variants,
+        use_csls: true,
+        use_consensus: !cfg.no_consensus,
+        consensus_weight: if cfg.no_consensus {
+            0.0
+        } else {
+            DEFAULT_NEURAL_CONSENSUS_WEIGHT
+        },
+        consensus_k_ref: cfg.consensus_k_ref,
+    };
+
+    let per_model_embs: Vec<Vec<([f32; EPINET_EMBED_DIM], bool)>> = models
+        .iter()
+        .map(|m| embed_query_masks(m, query_masks, cfg.mirror))
+        .collect();
+
+    if aligned {
+        let idx_refs: Vec<&EpiNetIndex> = indices.iter().collect();
+        let emb_refs: Vec<&[([f32; EPINET_EMBED_DIM], bool)]> =
+            per_model_embs.iter().map(|v| v.as_slice()).collect();
+        query_neural_aligned(&idx_refs, &contexts[0], &emb_refs, &ncfg, parallel_inner)
+    } else {
+        let per_model_hits: Vec<Vec<NeuralHeadwordHit>> = contexts
+            .iter()
+            .zip(per_model_embs.iter())
+            .map(|(ctx, embs)| query_neural_index(ctx, embs, &ncfg))
+            .collect();
+        fuse_unaligned_neural_hits(&per_model_hits, top_k)
+    }
+}
+
+fn find_epidx_exemplar(
+    index: &EpidxIndex,
+    codepoint: u32,
+    book_id: &str,
+) -> Option<(String, String, f32)> {
+    let mut fallback: Option<(String, String, f32)> = None;
+    for i in 0..index.len() {
+        if index.codepoint[i] == codepoint {
+            let (ref bid, _) = index.books[index.book_idx[i] as usize];
+            let zp = index.zips[index.zip_idx[i] as usize].clone();
+            let mem = index.member_str(i).to_string();
+            let asp = (index.aspect(i) * 1000.0).round() / 1000.0;
+            if bid == book_id {
+                return Some((zp, mem, asp));
+            }
+            if fallback.is_none() {
+                fallback = Some((zp, mem, asp));
+            }
+        }
+    }
+    fallback
+}
+
+fn neural_hit_to_index_hit(
+    nh: &NeuralHeadwordHit,
+    score_override: Option<f32>,
+    epidx: Option<&EpidxIndex>,
+) -> IndexHit {
+    let (zip_path, member, aspect) = epidx
+        .and_then(|idx| find_epidx_exemplar(idx, nh.codepoint, &nh.book_id))
+        .unwrap_or_else(|| (String::new(), String::new(), 1.0));
+    let sc = score_override.unwrap_or(nh.score);
+    IndexHit {
+        char: nh.char.clone(),
+        codepoint: format!("U+{:04X}", nh.codepoint),
+        book_id: nh.book_id.clone(),
+        book_name: nh.book_name.clone(),
+        zip_path,
+        member,
+        score: (sc * 10000.0).round() / 10000.0,
+        z_score: None,
+        coarse_score: (nh.csls_score * 10000.0).round() / 10000.0,
+        hog245_score: None,
+        fgw_score: None,
+        chamfer_score: None,
+        elastic_quad_score: None,
+        consensus_boost: (nh.consensus_boost > 0.0)
+            .then_some((nh.consensus_boost * 10000.0).round() / 10000.0),
+        krec_score: None,
+        neural_score: Some((nh.score * 10000.0).round() / 10000.0),
+        binarize_mode: None,
+        aspect,
+        mirrored: nh.mirrored,
+        angle: 0.0,
+        aliases: Vec::new(),
+        mask_hash: 0,
+    }
+}
+
+fn mean_std_floor(vals: &[f32]) -> (f32, f32, f32) {
+    if vals.is_empty() {
+        return (0.0, 1.0, -0.5);
+    }
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut min_v = f32::INFINITY;
+    for &v in vals {
+        let vf = v as f64;
+        sum += vf;
+        sum_sq += vf * vf;
+        if v < min_v {
+            min_v = v;
+        }
+    }
+    let n = vals.len() as f64;
+    let mu = (sum / n) as f32;
+    let sd = ((sum_sq / n - (mu as f64) * (mu as f64)).max(0.0).sqrt() as f32).max(1e-6);
+    let floor = min_v - 0.5 * sd;
+    (mu, sd, floor)
+}
+
+fn fuse_epidx_and_neural(
+    epidx_res: QueryIndexResult,
+    neural_hits: Vec<NeuralHeadwordHit>,
+    index: &EpidxIndex,
+    expected: Option<char>,
+    cfg: &QueryIndexConfig,
+) -> QueryIndexResult {
+    if neural_hits.is_empty() {
+        return QueryIndexResult {
+            matches: select_final_index_hits(epidx_res.matches, cfg),
+            ..epidx_res
+        };
+    }
+
+    // Group EPIDX hits by headword key, tracking best EPIDX score per headword
+    let mut e_groups: HashMap<u32, (f32, Vec<IndexHit>)> = HashMap::new();
+    for hit in epidx_res.matches {
+        let key = hit_group_key(&hit, cfg.merge_variants);
+        let entry = e_groups
+            .entry(key)
+            .or_insert_with(|| (hit.score, Vec::new()));
+        if hit.score > entry.0 {
+            entry.0 = hit.score;
+        }
+        entry.1.push(hit);
+    }
+
+    let mut n_map: HashMap<u32, NeuralHeadwordHit> = HashMap::with_capacity(neural_hits.len());
+    for nh in neural_hits {
+        n_map.insert(nh.group_cp, nh);
+    }
+
+    let e_vals: Vec<f32> = e_groups.values().map(|(s, _)| *s).collect();
+    let n_vals: Vec<f32> = n_map.values().map(|h| h.score).collect();
+    let (em, es, ef) = mean_std_floor(&e_vals);
+    let (nm, ns, nf) = mean_std_floor(&n_vals);
+    let w_n = cfg.neural_weight.clamp(0.0, 1.0);
+    let w_e = 1.0 - w_n;
+
+    let mut all_keys: HashSet<u32> = HashSet::with_capacity(e_groups.len() + n_map.len());
+    all_keys.extend(e_groups.keys().copied());
+    all_keys.extend(n_map.keys().copied());
+
+    let mut fused_hits: Vec<IndexHit> = Vec::with_capacity(all_keys.len() * 2);
+    for key in all_keys {
+        let e_score_opt = e_groups.get(&key).map(|(s, _)| *s);
+        let n_hit_opt = n_map.get(&key);
+        let n_score_opt = n_hit_opt.map(|h| h.score);
+
+        let zn = (n_score_opt.unwrap_or(nf) - nm) / ns;
+        let ze = (e_score_opt.unwrap_or(ef) - em) / es;
+        let fused_z = w_n * zn + w_e * ze;
+        let rounded_z = (fused_z * 10000.0).round() / 10000.0;
+
+        if let Some((_, hits)) = e_groups.remove(&key) {
+            let n_rounded = n_score_opt.map(|v| (v * 10000.0).round() / 10000.0);
+            for mut h in hits {
+                h.score = rounded_z;
+                h.neural_score = n_rounded;
+                fused_hits.push(h);
+            }
+        } else if let Some(nh) = n_hit_opt {
+            fused_hits.push(neural_hit_to_index_hit(nh, Some(fused_z), Some(index)));
+        }
+    }
+
+    fused_hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| {
+                b.neural_score
+                    .unwrap_or(f32::NEG_INFINITY)
+                    .total_cmp(&a.neural_score.unwrap_or(f32::NEG_INFINITY))
+            })
+            .then_with(|| b.coarse_score.total_cmp(&a.coarse_score))
+            .then_with(|| a.book_id.cmp(&b.book_id))
+            .then_with(|| a.member.cmp(&b.member))
+    });
+
+    let expected_rank =
+        compute_expected_rank_from_hits(&fused_hits, expected, cfg.merge_variants)
+            .or(epidx_res.expected_rank);
+    let selected = select_final_index_hits(fused_hits, cfg);
+
+    QueryIndexResult {
+        query: epidx_res.query,
+        query_name: epidx_res.query_name,
+        duplicates_collapsed: epidx_res.duplicates_collapsed,
+        expected_rank,
+        matches: selected,
+    }
+}
+
+/// Pure neural batch query over one or more `.epin` (`EPIN0001`) sidecar indices (skips `EPIDX004`
+/// Stage 1/2 completely for ~5 ms/query neural retrieval).
+pub fn query_neural_only_batch(
     query_paths: &[PathBuf],
     char_pool: Option<&HashSet<char>>,
     expected_chars: &[Option<char>],
@@ -2811,9 +3116,269 @@ pub fn query_epidx_index_batch(
     if query_paths.is_empty() {
         return Err(anyhow!("provide at least one --query glyph image"));
     }
+    if cfg.neural_models.is_empty() {
+        return Err(anyhow!(
+            "--neural-only requires at least one --neural-model and --neural-index pair"
+        ));
+    }
 
     let t_load = Instant::now();
+    let mut models = Vec::with_capacity(cfg.neural_models.len());
+    let mut indices = Vec::with_capacity(cfg.neural_indices.len());
+    for (mp, ip) in cfg.neural_models.iter().zip(cfg.neural_indices.iter()) {
+        models.push(EpiNetModel::load_from_path(mp)?);
+        indices.push(EpiNetIndex::load_from_path(ip)?);
+    }
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let t_query = Instant::now();
+    let idx_refs: Vec<&EpiNetIndex> = indices.iter().collect();
+    let aligned = indices_are_aligned(&idx_refs);
+    let contexts: Vec<NeuralSearchContext<'_>> = if aligned {
+        vec![NeuralSearchContext::build(
+            &indices[0],
+            char_pool,
+            cfg.min_book_freq,
+            cfg.merge_variants,
+        )]
+    } else {
+        indices
+            .iter()
+            .map(|idx| {
+                NeuralSearchContext::build(idx, char_pool, cfg.min_book_freq, cfg.merge_variants)
+            })
+            .collect()
+    };
+
+    struct PreparedNeuralQuery {
+        query_path: PathBuf,
+        query_name: String,
+        expected: Option<char>,
+        masks: Vec<(BinaryMask, &'static str)>,
+    }
+
+    let mut prepared: Vec<PreparedNeuralQuery> = Vec::with_capacity(query_paths.len());
+    for (q_idx, qp) in query_paths.iter().enumerate() {
+        let masks = extract_query_masks_for_index(qp, cfg)?;
+        let qname = qp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("query")
+            .to_string();
+        prepared.push(PreparedNeuralQuery {
+            query_path: qp.clone(),
+            query_name: qname,
+            expected: expected_chars.get(q_idx).copied().flatten(),
+            masks,
+        });
+    }
+
+    let search_top = if cfg.top_k == 0 {
+        200
+    } else {
+        cfg.top_k.max(200)
+    };
+    let n_threads = rayon::current_num_threads().max(1);
+    let eval_one = |p: &PreparedNeuralQuery, parallel_inner: bool| -> QueryIndexResult {
+        let nhits = run_neural_ensemble_for_query(
+            &models,
+            &indices,
+            &contexts,
+            aligned,
+            &p.masks,
+            cfg,
+            search_top,
+            parallel_inner,
+        );
+        let all_hits: Vec<IndexHit> = nhits
+            .iter()
+            .map(|nh| neural_hit_to_index_hit(nh, None, None))
+            .collect();
+        let expected_rank = compute_expected_rank_from_hits(&all_hits, p.expected, cfg.merge_variants);
+        let selected = if cfg.top_k > 0 && all_hits.len() > cfg.top_k {
+            all_hits.into_iter().take(cfg.top_k).collect()
+        } else {
+            all_hits
+        };
+        QueryIndexResult {
+            query: p.query_path.to_string_lossy().to_string(),
+            query_name: p.query_name.clone(),
+            duplicates_collapsed: 0,
+            expected_rank,
+            matches: selected,
+        }
+    };
+
+    let results: Vec<QueryIndexResult> = if prepared.len() >= n_threads {
+        prepared.par_iter().map(|p| eval_one(p, false)).collect()
+    } else {
+        prepared.iter().map(|p| eval_one(p, true)).collect()
+    };
+
+    let query_ms = t_query.elapsed().as_secs_f64() * 1000.0;
+    let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let neural_model_names: Vec<String> = models
+        .iter()
+        .map(|m| m.arch().as_str().to_string())
+        .collect();
+
+    Ok(IndexBatchQueryReport {
+        engine: "rust".to_string(),
+        index: cfg.neural_indices[0].to_string_lossy().to_string(),
+        mode: cfg.mode,
+        mirror: cfg.mirror,
+        multi_aspect: false,
+        dog: cfg.preprocess.dog,
+        dual_binarize: cfg.dual_binarize,
+        soft_binarize: cfg.preprocess.soft_binarize,
+        tri_binarize: cfg.tri_binarize,
+        close_radius: cfg.preprocess.close_radius,
+        drop_border_components: cfg.preprocess.drop_border_components,
+        angles: vec![0.0],
+        no_hog245: true,
+        no_topo: true,
+        no_quad: true,
+        no_dual_pool: true,
+        no_fgw: true,
+        no_chamfer: true,
+        no_elastic_quad: true,
+        no_mass_guard: true,
+        no_consensus: cfg.no_consensus,
+        qe: false,
+        krec: false,
+        partial_ot: false,
+        rerank_pool: search_top,
+        fgw_weight: 0.0,
+        chamfer_weight: 0.0,
+        elastic_quad_weight: 0.0,
+        consensus_weight: if cfg.no_consensus {
+            0.0
+        } else {
+            DEFAULT_NEURAL_CONSENSUS_WEIGHT
+        },
+        krec_weight: 0.0,
+        neural_weight: Some(1.0),
+        neural_only: true,
+        neural_models: neural_model_names,
+        dedup_identical: false,
+        zscore_books: false,
+        min_book_freq: if cfg.min_book_freq > 1 {
+            cfg.min_book_freq
+        } else {
+            0
+        },
+        entries_before_freq_filter: 0,
+        headwords_kept: 0,
+        per_char: cfg.per_char,
+        merge_variants: cfg.merge_variants,
+        indexed_entries: indices[0].len(),
+        active_entries: contexts[0].active_indices.len(),
+        load_ms: (load_ms * 100.0).round() / 100.0,
+        query_ms: (query_ms * 100.0).round() / 100.0,
+        elapsed_ms: (elapsed_ms * 100.0).round() / 100.0,
+        results,
+    })
+}
+
+/// Pure neural single-query helper over one or more `.epin` sidecar indices.
+pub fn query_neural_only(
+    query_path: &Path,
+    char_pool: Option<&HashSet<char>>,
+    expected_char: Option<char>,
+    cfg: &QueryIndexConfig,
+) -> Result<IndexQueryReport> {
+    let mut batch = query_neural_only_batch(
+        &[query_path.to_path_buf()],
+        char_pool,
+        &[expected_char],
+        cfg,
+    )?;
+    let single = batch
+        .results
+        .pop()
+        .ok_or_else(|| anyhow!("internal error: batch neural query returned empty results"))?;
+    Ok(IndexQueryReport {
+        engine: batch.engine,
+        index: batch.index,
+        query: single.query,
+        mode: batch.mode,
+        mirror: batch.mirror,
+        multi_aspect: batch.multi_aspect,
+        dog: batch.dog,
+        dual_binarize: batch.dual_binarize,
+        soft_binarize: batch.soft_binarize,
+        tri_binarize: batch.tri_binarize,
+        close_radius: batch.close_radius,
+        drop_border_components: batch.drop_border_components,
+        angles: batch.angles,
+        no_hog245: batch.no_hog245,
+        no_topo: batch.no_topo,
+        no_quad: batch.no_quad,
+        no_dual_pool: batch.no_dual_pool,
+        no_fgw: batch.no_fgw,
+        no_chamfer: batch.no_chamfer,
+        no_elastic_quad: batch.no_elastic_quad,
+        no_mass_guard: batch.no_mass_guard,
+        no_consensus: batch.no_consensus,
+        qe: batch.qe,
+        krec: batch.krec,
+        partial_ot: batch.partial_ot,
+        rerank_pool: batch.rerank_pool,
+        fgw_weight: batch.fgw_weight,
+        chamfer_weight: batch.chamfer_weight,
+        elastic_quad_weight: batch.elastic_quad_weight,
+        consensus_weight: batch.consensus_weight,
+        krec_weight: batch.krec_weight,
+        neural_weight: batch.neural_weight,
+        neural_only: batch.neural_only,
+        neural_models: batch.neural_models,
+        dedup_identical: batch.dedup_identical,
+        zscore_books: batch.zscore_books,
+        min_book_freq: batch.min_book_freq,
+        entries_before_freq_filter: batch.entries_before_freq_filter,
+        headwords_kept: batch.headwords_kept,
+        per_char: batch.per_char,
+        merge_variants: batch.merge_variants,
+        duplicates_collapsed: single.duplicates_collapsed,
+        indexed_entries: batch.indexed_entries,
+        active_entries: batch.active_entries,
+        load_ms: batch.load_ms,
+        query_ms: batch.query_ms,
+        elapsed_ms: batch.elapsed_ms,
+        expected_rank: single.expected_rank,
+        matches: single.matches,
+    })
+}
+
+/// Query a `.epidx` binary index with one or more glyph images (optionally fused with EpiNet `.epin` sidecars).
+pub fn query_epidx_index_batch(
+    index_path: &Path,
+    query_paths: &[PathBuf],
+    char_pool: Option<&HashSet<char>>,
+    expected_chars: &[Option<char>],
+    cfg: &QueryIndexConfig,
+) -> Result<IndexBatchQueryReport> {
+    if cfg.neural_only {
+        return query_neural_only_batch(query_paths, char_pool, expected_chars, cfg);
+    }
+
+    let t_total = Instant::now();
+    cfg.validate()?;
+    if query_paths.is_empty() {
+        return Err(anyhow!("provide at least one --query glyph image"));
+    }
+
+    let use_neural = !cfg.neural_models.is_empty();
+    let t_load = Instant::now();
     let index = EpidxIndex::load_from_path(index_path)?;
+    let mut neural_models: Vec<EpiNetModel> = Vec::with_capacity(cfg.neural_models.len());
+    let mut neural_indices: Vec<EpiNetIndex> = Vec::with_capacity(cfg.neural_indices.len());
+    if use_neural {
+        for (mp, ip) in cfg.neural_models.iter().zip(cfg.neural_indices.iter()) {
+            neural_models.push(EpiNetModel::load_from_path(mp)?);
+            neural_indices.push(EpiNetIndex::load_from_path(ip)?);
+        }
+    }
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let t_query = Instant::now();
@@ -2858,9 +3423,34 @@ pub fn query_epidx_index_batch(
     // Count distinct books per headword once over active_indices (< 1 ms) for frequency-fair consensus
     let total_books_by_cp = compute_total_books_by_cp(&index, &active_indices, cfg.merge_variants);
 
+    // Optional neural search contexts
+    let neural_idx_refs: Vec<&EpiNetIndex> = neural_indices.iter().collect();
+    let neural_aligned = indices_are_aligned(&neural_idx_refs);
+    let neural_contexts: Vec<NeuralSearchContext<'_>> = if use_neural {
+        if neural_aligned {
+            vec![NeuralSearchContext::build(
+                &neural_indices[0],
+                char_pool,
+                cfg.min_book_freq,
+                cfg.merge_variants,
+            )]
+        } else {
+            neural_indices
+                .iter()
+                .map(|idx| {
+                    NeuralSearchContext::build(idx, char_pool, cfg.min_book_freq, cfg.merge_variants)
+                })
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+
     // Prepare all query variants (binarize modes x angles x optional mirror x optional multi-aspect)
     let total_queries = query_paths.len();
     let mut prepared_queries: Vec<PreparedIndexQuery> = Vec::with_capacity(total_queries);
+    let mut prepared_masks: Vec<Vec<(BinaryMask, &'static str)>> =
+        Vec::with_capacity(if use_neural { total_queries } else { 0 });
     for (q_idx, qp) in query_paths.iter().enumerate() {
         let query_masks = extract_query_masks_for_index(qp, cfg)?;
 
@@ -2927,6 +3517,9 @@ pub fn query_epidx_index_batch(
             ));
         }
 
+        if use_neural {
+            prepared_masks.push(query_masks);
+        }
         prepared_queries.push(PreparedIndexQuery {
             query_path: qp.clone(),
             query_name: qname,
@@ -2935,40 +3528,67 @@ pub fn query_epidx_index_batch(
         });
     }
 
+    // When fusing with EpiNet, gather at least Top-200 distinct headwords from EPIDX004 before z-score fusion
+    let epidx_cfg_for_exec: QueryIndexConfig = if use_neural {
+        let mut c = cfg.clone();
+        c.top_k = if cfg.top_k == 0 {
+            0
+        } else {
+            cfg.top_k.max(200)
+        };
+        c
+    } else {
+        cfg.clone()
+    };
+    let neural_top = if cfg.top_k == 0 {
+        200
+    } else {
+        cfg.top_k.max(200)
+    };
+
+    let run_one = |q_idx: usize, parallel_inner: bool| -> QueryIndexResult {
+        let pq = &prepared_queries[q_idx];
+        let epidx_res = execute_single_prepared_query(
+            pq,
+            &index,
+            &active_indices,
+            &total_books_by_cp,
+            &epidx_cfg_for_exec,
+            parallel_inner,
+        );
+        if !use_neural {
+            return epidx_res;
+        }
+        let nhits = run_neural_ensemble_for_query(
+            &neural_models,
+            &neural_indices,
+            &neural_contexts,
+            neural_aligned,
+            &prepared_masks[q_idx],
+            cfg,
+            neural_top,
+            parallel_inner,
+        );
+        fuse_epidx_and_neural(epidx_res, nhits, &index, pq.expected, cfg)
+    };
+
     // Saturate cores optimally: parallelize across queries when batch >= threads, else parallelize inside each query!
     let n_threads = rayon::current_num_threads().max(1);
     let results: Vec<QueryIndexResult> = if total_queries >= n_threads {
-        prepared_queries
-            .par_iter()
-            .map(|pq| {
-                execute_single_prepared_query(
-                    pq,
-                    &index,
-                    &active_indices,
-                    &total_books_by_cp,
-                    cfg,
-                    false,
-                )
-            })
+        (0..total_queries)
+            .into_par_iter()
+            .map(|i| run_one(i, false))
             .collect()
     } else {
-        prepared_queries
-            .iter()
-            .map(|pq| {
-                execute_single_prepared_query(
-                    pq,
-                    &index,
-                    &active_indices,
-                    &total_books_by_cp,
-                    cfg,
-                    true,
-                )
-            })
-            .collect()
+        (0..total_queries).map(|i| run_one(i, true)).collect()
     };
 
     let query_ms = t_query.elapsed().as_secs_f64() * 1000.0;
     let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let neural_model_names: Vec<String> = neural_models
+        .iter()
+        .map(|m| m.arch().as_str().to_string())
+        .collect();
 
     Ok(IndexBatchQueryReport {
         engine: "rust".to_string(),
@@ -3001,6 +3621,9 @@ pub fn query_epidx_index_batch(
         elastic_quad_weight: cfg.elastic_quad_weight,
         consensus_weight: cfg.consensus_weight,
         krec_weight: cfg.krec_weight,
+        neural_weight: use_neural.then_some(cfg.neural_weight),
+        neural_only: false,
+        neural_models: neural_model_names,
         dedup_identical: cfg.dedup_identical,
         zscore_books: cfg.zscore_books,
         min_book_freq: if cfg.min_book_freq > 1 {
@@ -3080,6 +3703,9 @@ pub fn query_epidx_index(
         elastic_quad_weight: batch.elastic_quad_weight,
         consensus_weight: batch.consensus_weight,
         krec_weight: batch.krec_weight,
+        neural_weight: batch.neural_weight,
+        neural_only: batch.neural_only,
+        neural_models: batch.neural_models,
         dedup_identical: batch.dedup_identical,
         zscore_books: batch.zscore_books,
         min_book_freq: batch.min_book_freq,
@@ -4070,5 +4696,118 @@ mod tests {
         )
         .unwrap();
         assert!(tri_sheet.exists());
+    }
+
+    #[test]
+    fn test_epinet_build_neural_index_hybrid_and_neural_only() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repvgg_model = manifest_dir.join("../models/epinet_repvgg_tiny_int8.safetensors");
+        let convnext_model = manifest_dir.join("../models/epinet_convnextv2_micro_int8.safetensors");
+        if !repvgg_model.exists() || !convnext_model.exists() {
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let zip_a = dir.path().join("TE00001.zip");
+        let zip_b = dir.path().join("TE00002.zip");
+        for (zp, bid) in [(&zip_a, "TE00001"), (&zip_b, "TE00002")] {
+            let f = File::create(zp).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = FileOptions::default();
+            zw.start_file(format!("{bid}/characters/U+4F5C/001.png"), opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("window4")).unwrap();
+            zw.start_file(format!("{bid}/characters/U+5341/001.png"), opts)
+                .unwrap();
+            zw.write_all(&make_glyph_png("cross")).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let epidx_path = dir.path().join("test.epidx");
+        let epin_rep = dir.path().join("test_rep.epin");
+        let epin_cnx = dir.path().join("test_cnx.epin");
+        let zips = vec![zip_a, zip_b];
+
+        build_epidx_index(&zips, &epidx_path, &BuildIndexConfig::default()).unwrap();
+        let rep_build = crate::epinet::build_neural_index(
+            &repvgg_model,
+            &zips,
+            &epin_rep,
+            &crate::epinet::BuildNeuralIndexConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_build.format, "EPIN0001");
+        assert_eq!(rep_build.arch, "repvgg_tiny");
+        assert_eq!(rep_build.valid_entries, 4);
+
+        let cnx_build = crate::epinet::build_neural_index(
+            &convnext_model,
+            &zips,
+            &epin_cnx,
+            &crate::epinet::BuildNeuralIndexConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(cnx_build.arch, "convnextv2_micro");
+        assert_eq!(cnx_build.valid_entries, 4);
+
+        let q_path = dir.path().join("q_cross.png");
+        std::fs::write(&q_path, make_glyph_png("cross")).unwrap();
+
+        // 1. Baseline EPIDX004 without neural flags preserves backwards-compatible JSON
+        let base_rep = query_epidx_index(
+            &epidx_path,
+            &q_path,
+            None,
+            Some('十'),
+            &QueryIndexConfig {
+                angles: vec![0.0],
+                multi_aspect: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let base_json = serde_json::to_string(&base_rep).unwrap();
+        assert!(!base_json.contains("neural_score"));
+        assert!(!base_json.contains("neural_weight"));
+        assert!(!base_json.contains("neural_only"));
+
+        // 2. Pure --neural-only 2-model diversity ensemble
+        let neural_only_rep = query_neural_only(
+            &q_path,
+            None,
+            Some('十'),
+            &QueryIndexConfig {
+                neural_models: vec![repvgg_model.clone(), convnext_model.clone()],
+                neural_indices: vec![epin_rep.clone(), epin_cnx.clone()],
+                neural_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(neural_only_rep.neural_only);
+        assert_eq!(neural_only_rep.neural_models.len(), 2);
+        assert_eq!(neural_only_rep.matches[0].char, "十");
+        assert!(neural_only_rep.matches[0].neural_score.is_some());
+
+        // 3. Hybrid EPIDX004 + 2-model EpiNet z-score fusion
+        let hyb_rep = query_epidx_index(
+            &epidx_path,
+            &q_path,
+            None,
+            Some('十'),
+            &QueryIndexConfig {
+                angles: vec![0.0],
+                multi_aspect: false,
+                neural_models: vec![repvgg_model, convnext_model],
+                neural_indices: vec![epin_rep, epin_cnx],
+                neural_weight: 0.78,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!hyb_rep.neural_only);
+        assert_eq!(hyb_rep.neural_weight, Some(0.78));
+        assert_eq!(hyb_rep.matches[0].char, "十");
+        assert!(hyb_rep.matches[0].neural_score.is_some());
     }
 }
