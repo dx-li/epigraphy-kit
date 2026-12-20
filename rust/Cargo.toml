@@ -3,7 +3,7 @@ name = "epigraphy-rs"
 version = "0.18.0"
 edition = "2021"
 rust-version = "1.78"
-license = "MIT"
+license-file = "../LICENSE"
 description = "High-performance Rust epigraphy engine: parallel CODH ZIP scanning, Zhang-Suen/Guo-Hall skeletonization, 4-orientation Sobel HOG descriptors, native-pixel ink forensics, and woodblock segmentation."
 repository = "https://github.com/dx-li/epigraphy-kit"
 

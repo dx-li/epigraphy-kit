@@ -7,7 +7,7 @@
 [![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Rust 1.78+](https://img.shields.io/badge/rust-1.78+-orange.svg)](https://www.rust-lang.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 ## Showcase (`v0.18.0`)
 
@@ -810,4 +810,6 @@ cd rust && cargo test --release
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[`MITNC-1.0`](LICENSE) (`LicenseRef-MITNC-1.0` — MIT + NO CLAUDE source-available license; see [LICENSE](LICENSE)).
+
+> **Third-party dataset & data notices:** Public-domain/open upstream datasets referenced or used in benchmarks and training retain their original licenses and attributions, including the ROIS-DS Center for Open Data in the Humanities (CODH) *Tensho* Dataset (`CC BY-SA 4.0`) and CJKVI IDS data.
