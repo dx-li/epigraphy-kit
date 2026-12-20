@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import queue
 import threading
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -104,24 +104,21 @@ def augment_batch_np(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Apply vectorized geometric + 3-tier physical degradation to (B, 64, 64) masks & skels.
 
-    mode='clean':   ultra-fast mild integer shift (0.5 ms/batch) for EMA teacher
+    mode='clean':   ultra-fast mild integer shift (0.5 ms/batch) for EMA teacher!
     mode='student': 3-tier mixture (25% mild / 45% medium / 30% heavy physical degradation)
     """
     B = masks.shape[0]
     if mode == "clean":
+        # Fast mild integer shift (+/- 2px) — 100x faster than full affine warp for EMA teacher!
         out_m = np.zeros_like(masks)
         out_s = np.zeros_like(skels)
         dy = rng.integers(-2, 3, size=B)
         dx = rng.integers(-2, 3, size=B)
         for i in range(B):
-            sy0 = max(0, -dy[i])
-            sy1 = min(64, 64 - dy[i])
-            dy0 = max(0, dy[i])
-            dy1 = min(64, 64 + dy[i])
-            sx0 = max(0, -dx[i])
-            sx1 = min(64, 64 - dx[i])
-            dx0 = max(0, dx[i])
-            dx1 = min(64, 64 + dx[i])
+            sy0 = max(0, -dy[i]); sy1 = min(64, 64 - dy[i])
+            dy0 = max(0, dy[i]);  dy1 = min(64, 64 + dy[i])
+            sx0 = max(0, -dx[i]); sx1 = min(64, 64 - dx[i])
+            dx0 = max(0, dx[i]);  dx1 = min(64, 64 + dx[i])
             out_m[i, dy0:dy1, dx0:dx1] = masks[i, sy0:sy1, sx0:sx1]
             out_s[i, dy0:dy1, dx0:dx1] = skels[i, sy0:sy1, sx0:sx1]
         return out_m, out_s
@@ -151,8 +148,8 @@ def augment_batch_np(
     inv_sx = (1.0 / sx)[:, None, None]
     inv_sy = (1.0 / sy)[:, None, None]
 
-    x_s = _GX64[None, :, :] - tx[:, None, None]
-    y_s = _GY64[None, :, :] - ty[:, None, None]
+    x_s = (_GX64[None, :, :] - tx[:, None, None])
+    y_s = (_GY64[None, :, :] - ty[:, None, None])
     gx = (ca * x_s + sa * y_s) * inv_sx
     gy = (-sa * x_s + ca * y_s) * inv_sy
 
@@ -161,6 +158,17 @@ def augment_batch_np(
         amp = elastic_amp[:, None, None]
         gx = gx + amp * np.sin(np.pi * _GY64[None] + ph1[:, 0:1, None])
         gy = gy + amp * np.sin(np.pi * _GX64[None] + ph1[:, 1:2, None])
+
+    # Curved-vase perspective / barrel warp on tier >= 1 (simulates ovoid porcelain & bronze vessels!)
+    barrel_mask = (tiers >= 1) & (rng.random(B) < 0.35)
+    if np.any(barrel_mask):
+        b_idx = np.where(barrel_mask)[0]
+        k_rad = rng.uniform(-0.14, 0.14, size=b_idx.size).astype(np.float32)[:, None, None]
+        px_tilt = rng.uniform(-0.12, 0.12, size=b_idx.size).astype(np.float32)[:, None, None]
+        r2 = gx[b_idx] * gx[b_idx] + gy[b_idx] * gy[b_idx]
+        denom = 1.0 + px_tilt * gx[b_idx]
+        gx[b_idx] = (gx[b_idx] * (1.0 + k_rad * r2)) / np.clip(denom, 0.75, 1.35)
+        gy[b_idx] = (gy[b_idx] * (1.0 + k_rad * r2)) / np.clip(denom, 0.75, 1.35)
 
     warped = _nearest_sample_batch(imgs, gx, gy)
     m = warped[:, 0]
@@ -218,11 +226,12 @@ def augment_batch_np(
         else:
             m[i, 2:-2, 64 - off - w_line : 64 - off] = 1.0
 
-    # 4. Random ink-pooling blob or CutOut patch on heavy tier (simulates smear / surface chip)
+    # 4. Random ink-pooling blob or CutOut patch on heavy tier (simulates kiln smear / glaze chip)
     idx_heavy = np.where(tiers == 2)[0]
     for i in idx_heavy:
         r = rng.random()
         if r < 0.40:
+            # CutOut chip (8x8 to 14x14)
             ph = int(rng.integers(6, 14))
             pw = int(rng.integers(6, 14))
             y0 = int(rng.integers(4, 60 - ph))
@@ -233,6 +242,7 @@ def augment_batch_np(
                 m[i] = m_tmp
                 s[i, y0 : y0 + ph, x0 : x0 + pw] = 0.0
         elif r < 0.70:
+            # Small ink blot / speckle near existing ink
             bh = int(rng.integers(3, 8))
             bw = int(rng.integers(3, 8))
             y0 = int(rng.integers(6, 58 - bh))
@@ -240,11 +250,24 @@ def augment_batch_np(
             if m[i, max(0, y0 - 2) : y0 + bh + 2, max(0, x0 - 2) : x0 + bw + 2].sum() > 2:
                 m[i, y0 : y0 + bh, x0 : x0 + bw] = 1.0
 
-    # 5. Mild background dust speckles (simulates dirty scan / foxing on woodblock paper)
+    # 5. Mild background dust speckles + kiln glaze skip-band dropout (simulates porcelain/rubbing skips!)
     idx_dust = np.where((tiers == 2) & (rng.random(B) < 0.30))[0]
     if idx_dust.size > 0:
         dust = (rng.random((idx_dust.size, 64, 64)) < 0.008).astype(np.float32)
         m[idx_dust] = np.maximum(m[idx_dust], dust)
+
+    # Glaze/stamp skip bands (faded horizontal or vertical stripe across glyph)
+    idx_skip = np.where((tiers == 2) & (rng.random(B) < 0.25))[0]
+    for i in idx_skip:
+        bw = int(rng.integers(3, 7))
+        pos = int(rng.integers(8, 56 - bw))
+        m_tmp = m[i].copy()
+        if rng.random() < 0.5:
+            m_tmp[pos : pos + bw, :] *= (rng.random((bw, 64)) < 0.25).astype(np.float32)
+        else:
+            m_tmp[:, pos : pos + bw] *= (rng.random((64, bw)) < 0.25).astype(np.float32)
+        if m_tmp.sum() >= 20.0:
+            m[i] = m_tmp
 
     return m, s
 
@@ -254,17 +277,20 @@ class EpiBenchDataset:
 
     def __init__(self, npz_path: str, use_all_train: bool = False):
         d = np.load(npz_path, allow_pickle=False)
-        self.mask64_bits = d["mask64_bits"]  # (N, 512) uint8
-        self.skel64_bits = d["skel64_bits"]  # (N, 512) uint8
+        self.mask64_bits = d["mask64_bits"]      # (N, 512) uint8
+        self.skel64_bits = d["skel64_bits"]      # (N, 512) uint8
         self.label_id = d["label_id"].astype(np.int32)
         self.book_id = d["book_id"].astype(np.int32)
         self.family_id = d["family_id"].astype(np.int32)
         self.image_group_id = d["image_group_id"].astype(np.int32)
         self.val_mask = d["val_mask"].astype(bool)
         self.headword_cp = d["headword_cp"].astype(np.uint32)
+        self.raw_cp = d["raw_cp"].astype(np.uint32) if "raw_cp" in d.files else self.headword_cp[self.label_id]
+        self.n_base_codh = int(d["n_base_codh"][0]) if "n_base_codh" in d.files else len(self.label_id)
+        self.domain_id = d["domain_id"].astype(np.uint8) if "domain_id" in d.files else np.zeros(len(self.label_id), dtype=np.uint8)
         self.num_classes = len(self.headword_cp)
 
-        # Unpack IDS bit matrix once into (num_classes, num_comp) float32 (~10 MB)
+        # Unpack IDS bit matrix once into (num_classes, num_comp) uint8 (~10 MB)
         self.ids_num_comp = int(d["ids_num_comp"][0])
         self.ids_mat = np.unpackbits(d["ids_bits"], axis=1)[:, : self.ids_num_comp].astype(np.float32)
         self.idc_op = d["idc_op"].astype(np.int32)
@@ -292,7 +318,7 @@ class EpiBenchDataset:
         self.active_classes = np.array(sorted(self.class_by_book.keys()), dtype=np.int32)
         cnts = self.class_counts[self.active_classes].astype(np.float64)
         # Hybrid frequency-smoothed sampling: 75% n^0.45 + 25% uniform tail coverage!
-        p_smooth = cnts**0.45
+        p_smooth = cnts ** 0.45
         p_smooth /= p_smooth.sum()
         p_unif = np.full_like(p_smooth, 1.0 / len(p_smooth))
         self.class_probs = 0.75 * p_smooth + 0.25 * p_unif
@@ -319,6 +345,7 @@ class EpiBenchDataset:
                     out[pos] = arr[int(rng.integers(0, len(arr)))]
                     pos += 1
             else:
+                # Take 1 from each distinct book first, then fill remainder across books
                 rng.shuffle(books)
                 for b in books:
                     arr = bdict[b]
@@ -380,19 +407,7 @@ class PrefetchPKLoader:
                     m_cln, s_cln = augment_batch_np(m_raw, s_raw, rng, mode="clean")
                 else:
                     m_cln, s_cln = None, None
-                q.put(
-                    (
-                        m_stu[:, None],
-                        s_stu[:, None],
-                        m_cln[:, None] if m_cln is not None else None,
-                        s_cln[:, None] if s_cln is not None else None,
-                        lbl,
-                        bk,
-                        grp,
-                        ids_t,
-                        idc_t,
-                    )
-                )
+                q.put((m_stu[:, None], s_stu[:, None], m_cln[:, None] if m_cln is not None else None, s_cln[:, None] if s_cln is not None else None, lbl, bk, grp, ids_t, idc_t))
             q.put(None)
 
         th = threading.Thread(target=worker, daemon=True)

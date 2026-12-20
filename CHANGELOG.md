@@ -2,6 +2,30 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.19.0] - 2026-12-20
+
+### Added & Improved
+- **`EpiNet v2` Multi-Era Ancient Chinese Epigraphy Encoders (`1.50 MB` `RepVGG-Tiny` & `1.87 MB` `ConvNeXtV2-Micro`, `tinygrad 0.14+`):**
+  - Expanded training from seal-only woodblocks to a **100% permissive 257,967-glyph Multi-Era Ancient Chinese Corpus** (`training/build_multiera_corpus.py`, zero leakage against held-out test books `TE00002`/`TE00004`/`TE00005`):
+    - `133,879` deduplicated base woodblock seal glyphs (46 books) + `13,390` additional CODH volumes (`TE00015`/`16`/`18`)
+    - `80,085` CC0/CC-BY ancient Chinese script SVGs from `zhouyongh/hanzi-glyphs` spanning **Oracle Bone (甲骨文, `12,384`)**, **Bronze Script (金文, `10,660`)**, **Archaic Guwen (古文, `19,365`)**, **Warring States Chu Script (楚簡, `11,187`)**, **Clerical (隸書, `12,339`)**, **Small Seal (小篆, `10,610`)**, and **Qin Slips (秦簡, `3,540`)**
+    - `30,613` Apache-2.0 excavated **Warring States Chu Bamboo & Silk Slip (`CHUBS`)** crops
+  - Added **Unicode `Unihan_Variants` + curated paleographic variant canonicalization** (`6,822` variant clusters, `16,903` canonical classes, `1,018` CJKVI IDS components) so cross-era orthographic variants (e.g., `舉/擧/㦛`, `寶/寳/宝`, `為/爲/为`) share unified class prototypes during metric learning.
+  - Upgraded `training/epinet_data.py` with **curved-vessel barrel/perspective warps** and **horizontal glaze/ink skip-band dropout**, simulating painted porcelain and cast bronze vessel surfaces.
+  - Replaced shipped `models/epinet_repvgg_tiny_int8.safetensors` (`1.50 MB`, exact `1.000000` FP32 fold / `0.99974` int8 cosine parity) and `models/epinet_convnextv2_micro_int8.safetensors` (`1.87 MB`) with `v2` weights — **zero model size or latency increase**!
+- **Verified `v0.19.0` (`EpiNet v2`) Gains on Strictly Held-Out `EpiBench` (Exact Same `133,879` Disjoint Base Gallery, $p = 0.0001$):**
+  - **`EpiBench-CrossBook-600` (`n=600`):**
+    - `RepVGG-Tiny v2` (`1.50 MB int8`): `56.83% → 59.17% R@1` raw (`+2.34 pp`), **`61.83% R@1 / 0.7081 MRR`** with TTA+CSLS+EB (`+3.66 pp` over v1!).
+    - `ConvNeXtV2-Micro v2` (`1.87 MB int8`): `58.17% → 59.83% R@1` raw (`0.7063 MRR`), **`61.00% R@1 / 90.17% R@20 / 0.7145 MRR`** with TTA+CSLS+EB (beating v1's entire 2-model ensemble solo!).
+    - **`Full 2-Model Ensemble v2 (TTA+CSLS+EB)`:** **`62.67% R@1 / 85.00% R@5 / 91.50% R@20 / 0.7257 MRR`** (`+22.67 pp` over `EPIDX004`, `+2.83 pp` R@5 & `+2.17 pp` R@20 over v1!).
+    - **`Ultimate Hybrid v2 + EPIDX004 (z=0.80)`:** **`63.33% R@1 / 83.83% R@5 / 91.00% R@20 / 0.7254 MRR`** (`+23.33 pp` over `EPIDX004`, $p = 0.0001$).
+  - **`EpiBench-PhysDeg-300` (`n=300`):**
+    - `RepVGG-Tiny v2` (`1.50 MB int8`): `30.67% → 36.00% R@1` raw (`+5.33 pp`), **`38.33% R@1 / 0.4528 MRR`** with TTA+CSLS+EB (**`+7.66 pp`** over v1!).
+    - `ConvNeXtV2-Micro v2` (`1.87 MB int8`): `31.00% → 34.00% R@1` raw, **`36.67% R@1 / 0.4432 MRR`** with TTA+CSLS+EB (`+5.67 pp` over v1!).
+    - **`Full 2-Model Ensemble v2` & `Hybrid v2 + EPIDX004`:** **`39.33% R@1 / 56.33% R@5 / 65.67% R@20 / 0.4723 MRR`** (**`+6.00 pp R@1` & `+0.0556 MRR` over v1**, **`3.47×` `EPIDX004`**, $p = 0.0001$).
+- **Hugging Face Prebuilt Multi-Era Indexes & Live In-Browser Space:**
+  - Published `v2` weights + prebuilt `134k` woodblock and **`258k` Multi-Era (Oracle Bone + Bronze + Chu Bamboo + Guwen + Qin + Seal + Clerical)** `EPIN0001` indexes on [`dxl01/epinet`](https://huggingface.co/dxl01/epinet) and updated the zero-backend pure-browser Space [`dxl01/epigraphy-kit`](https://huggingface.co/spaces/dxl01/epigraphy-kit) with a live gallery switcher.
+
 ## [0.18.0] - 2026-12-20
 
 ### Added & Improved

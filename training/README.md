@@ -1,6 +1,8 @@
 # EpiNet Tiny Neural Encoder Training Pipeline (`tinygrad 0.14+`)
 
-This directory contains the complete, reproducible, zero-PyTorch / zero-ONNX training, export, and evaluation pipeline for **EpiNet** (`v0.18.0`) — ultra-compact (`< 1.9 MB int8`) epigraphy encoders trained on public [ROIS-DS CODH *Tensho*](https://codh.rois.ac.jp/tensho/) glyphs and deployed directly inside the pure-Rust `epigraphy-rs` binary.
+This directory contains the complete, reproducible, zero-PyTorch / zero-ONNX training, export, and evaluation pipeline for **EpiNet v2 (`v0.19.0`)** — ultra-compact (`< 1.9 MB int8`) multi-era ancient Chinese epigraphy encoders trained on **257,967 permissive multi-era glyphs** (Oracle Bone 甲骨文, Bronze 金文, Warring States Chu Bamboo 楚簡, Archaic Guwen 古文, Qin Slips 秦簡, Small Seal 小篆, Clerical 隸書, and 49 historical seal-script compendia from the [ROIS-DS CODH *Tensho* Dataset](https://codh.rois.ac.jp/tensho/)) and deployed directly inside the pure-Rust `epigraphy-rs` binary and browser JS (`dxl01/epigraphy-kit`).
+
+Use `training/pack_codh_dataset.py` to build the `133,879`-glyph seal-script base corpus, and `training/build_multiera_corpus.py` to assemble the full `257,967`-glyph multi-era corpus (`zhouyongh/hanzi-glyphs` CC0/CC-BY + `chen-yingfa/CHUBS` Apache-2.0 + extra CODH volumes + `Unihan_Variants` canonicalization, verified 0 mask-hash leakage against held-out `TE00002`/`TE00004`/`TE00005`).
 
 ## Architecture Overview
 

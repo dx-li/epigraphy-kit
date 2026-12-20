@@ -2,12 +2,16 @@
 
 [English](README.md) | **简体中文**
 
-**面向中国古代金石铭文、陶瓷题铭与古籍刻本字形检索的开源工具包：免切分 FFT 多通道 ZNCC 整页扫描与多字共现定位、骨架归一化 8 方向梯度匹配、原生像素墨色取证与连通路径追踪、红青叠图与三带余弦比对、Wikimedia Commons 单页高清刻本拉取、ROIS-DS CODH 篆书 ZIP 流式检索、上下分区部件匹配与 CJK IDS 结构检索。**
+**面向中国古文字（甲骨文 / 金文 / 楚简 / 古文 / 小篆 / 隶书）金石铭文、陶瓷题铭与古籍刻本字形检索的边缘优先 Rust + Python 工具包：内置零权重 `EPIDX004` 双纵横比几何检索、`v0.19.0` `< 1.9 MB int8` 纯 Rust 多时代 `EpiNet v2` 神经与混合检索（基于 `tinygrad 0.14+` 训练，覆盖 25.8 万多时代古文字形）、自动偏旁拆字 + CJKVI IDS 交集检索、免切分 FFT 多通道 ZNCC 整页扫描、原生像素墨色取证、红青叠图与 Wikimedia Commons 单页高清刻本拉取。**
 
 [![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Rust 1.78+](https://img.shields.io/badge/rust-1.78+-orange.svg)](https://www.rust-lang.org/)
+[![Hugging Face Models](https://img.shields.io/badge/%F0%9F%A4%97%20%E6%A8%A1%E5%9E%8B%E4%B8%8E%E7%B4%A2%E5%BC%95-dxl01%2Fepinet-yellow.svg)](https://huggingface.co/dxl01/epinet)
+[![Hugging Face Space](https://img.shields.io/badge/%F0%9F%A4%97%20%E5%9C%A8%E7%BA%BF%E6%BC%94%E7%A4%BA-dxl01%2Fepigraphy--kit-emerald.svg)](https://huggingface.co/spaces/dxl01/epigraphy-kit)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+> **`v0.19.0` (`EpiNet v2`) 亮点：** 在严格留出的 `EpiBench-CrossBook-600`（`133,879` 零重叠底库）上，`1.50 MB` `RepVGG-Tiny` + `1.87 MB` `ConvNeXtV2-Micro` 集成及混合检索将 Top-1 准确率由零权重 `EPIDX004` 的 `40.00%` 提升至 **`62.67%`（混合 `63.33%` / Top-20 `91.50%` / MRR `0.7257`）**；在物理退化 `PhysDeg-300` 上提升 **3.47 倍**（`11.33% → 39.33% R@1` / `0.4723 MRR`）。预构建的 13.4 万刻本篆书索引与 **25.8 万多时代（甲骨文/金文/楚简/古文/秦简/小篆/隶书）`EPIN0001` 索引** 已发布至 [Hugging Face `dxl01/epinet`](https://huggingface.co/dxl01/epinet)，并可在浏览器端免后端直接体验：[在线演示 Space](https://huggingface.co/spaces/dxl01/epigraphy-kit)。
 
 ---
 

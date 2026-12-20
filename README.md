@@ -11,20 +11,20 @@
 [![Hugging Face Space](https://img.shields.io/badge/%F0%9F%A4%97%20Live%20Demo-dxl01%2Fepigraphy--kit-emerald.svg)](https://huggingface.co/spaces/dxl01/epigraphy-kit)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-## Showcase (`v0.18.0`)
+## Showcase (`v0.19.0`)
 
 <p align="center">
-  <img src="docs/assets/epinet_crossbook_demo.gif" alt="EpiNet v0.18.0 pure-Rust neural and hybrid cross-book retrieval demo" width="880" />
+  <img src="docs/assets/epinet_crossbook_demo.gif" alt="EpiNet v2 pure-Rust neural and hybrid cross-book retrieval demo" width="880" />
 </p>
 <p align="center">
-  <em><b>v0.18.0 Pure-Rust <code>EpiNet</code> &amp; Hybrid <code>EPIDX004 + EpiNet</code> Cross-Book Retrieval:</b> <code>1.50 MB</code> folded <code>RepVGG-Tiny</code> / <code>1.87 MB</code> <code>ConvNeXtV2-Micro</code> (<code>int8</code>, zero GPU / zero Python / zero ONNX) boosts held-out <code>EpiBench-CrossBook-600</code> from <b>40.0% &rarr; 61.8% R@1</b> (<b>89.3% R@20</b>, <code>p = 0.0001</code>) across 133,845 disjoint historical glyphs.</em>
+  <em><b>v0.19.0 Multi-Era Pure-Rust <code>EpiNet v2</code> &amp; Hybrid <code>EPIDX004 + EpiNet</code> Retrieval:</b> <code>1.50 MB</code> folded <code>RepVGG-Tiny</code> / <code>1.87 MB</code> <code>ConvNeXtV2-Micro</code> (<code>int8</code>, trained in <code>tinygrad 0.14+</code> on <b>257,967 multi-era ancient Chinese glyphs</b> — Oracle Bone 甲骨文, Bronze 金文, Warring States Chu Bamboo 楚簡, Archaic Guwen 古文, Qin Slips 秦簡, Small Seal 小篆 &amp; Clerical 隸書) lifts strictly held-out <code>EpiBench-CrossBook-600</code> from <b>40.0% &rarr; 62.7% R@1</b> (<b>63.3%</b> Hybrid, <b>91.5% R@20</b>, <code>0.7257 MRR</code>, <code>p = 0.0001</code>).</em>
 </p>
 
 <p align="center">
   <img src="docs/assets/epinet_physdeg_pipeline.gif" alt="EpiNet 4-channel geometric input and 3-tier physical degradation pipeline demo" width="880" />
 </p>
 <p align="center">
-  <em><b>4-Channel Geometric Input &amp; 3-Tier Physical Degradation Pipeline:</b> GPU/Rust-identical <code>[Mask, SoftSkel, L&infin;-SDF, BoundaryDecay]</code> + synthetic ink bleed, dry-stamp dropout, and erosion training lifts held-out <code>EpiBench-PhysDeg-300</code> by nearly <b>3&times;</b> (<b>11.3% &rarr; 33.3% R@1</b>, <b>64.3% R@20</b>, <code>0.4196 MRR</code> hybrid).</em>
+  <em><b>4-Channel Geometric Input &amp; Multi-Era Physical Degradation Pipeline:</b> GPU/Rust-identical <code>[Mask, SoftSkel, L&infin;-SDF, BoundaryDecay]</code> + curved-vessel barrel warp, glaze skip-band, dry-stamp dropout, and ink-bleed training lifts held-out <code>EpiBench-PhysDeg-300</code> by <b>3.47&times;</b> (<b>11.3% &rarr; 39.3% R@1</b>, <b>65.7% R@20</b>, <code>0.4723 MRR</code>, <code>p = 0.0001</code>).</em>
 </p>
 
 <p align="center">
@@ -119,26 +119,26 @@ Full end-to-end per-glyph pipeline: local illumination background subtraction + 
 
 > At ~20,461 glyphs/sec, scoring all **123,000 CODH *Tensho* glyphs** requires ~6 seconds of compute time (vs. several minutes in Python).
 
-#### `EPIDX004` Model-Free Index + `v0.18.0` Pure-Rust `EpiNet` Tiny Neural & Hybrid Retrieval (`build-index` / `build-neural-index` / `query-index` / `decompose-query`)
+#### `EPIDX004` Model-Free Index + `v0.19.0` Multi-Era Pure-Rust `EpiNet v2` & Hybrid Retrieval (`build-index` / `build-neural-index` / `query-index` / `decompose-query`)
 
-`epigraphy-rs` now offers **both** a 100% zero-weight geometric/topological index (**`EPIDX004`**) and an optional **`< 1.9 MB int8` pure-Rust neural & hybrid tier (`EpiNet`, `v0.18.0`)** trained in `tinygrad 0.14+` ([`training/README.md`](training/README.md)) with zero Python, zero ONNX, and zero GPU required at inference:
+`epigraphy-rs` offers **both** a 100% zero-weight geometric/topological index (**`EPIDX004`**) and an optional **`< 1.9 MB int8` pure-Rust multi-era neural & hybrid tier (`EpiNet v2`, `v0.19.0`)** trained in `tinygrad 0.14+` ([`training/README.md`](training/README.md)) on **257,967 permissive ancient Chinese glyphs** (Oracle Bone 甲骨文, Bronze 金文, Warring States Chu Bamboo 楚簡, Archaic Guwen 古文, Qin Slips 秦簡, Small Seal 小篆, Clerical 隸書, and 49 historical seal-script compendia) with zero Python, zero ONNX, and zero GPU required at inference:
 
 - **Model-Free `EPIDX004` (`0 MB` weights, `94.44 MiB` offline index for `148,842` glyphs):** Combines sublinear scale-adaptive `--dog`, chromatic-distance $\sqrt{d}$ `--soft-binarize` & 3-regime `--tri-binarize` (`raw + dog + soft`), Dual-Aspect Stage 1 (`5-shift HOG245` + `TopoPyramid` + `TopoInvariants` + `5×3×3 Quad/Strip`), Dual-Pool Stage-1 Union, zero-extra-byte Stage 2 (`Oriented Chamfer` + `TightQuadChamfer` + `popcnt`-guarded dual-aspect **`U-SG-FGW`** optimal transport), Frequency-Fair Empirical-Bayes Multi-Book Consensus (`--consensus-k-ref 8.0`), tri-view `--mode ensemble`, and pure-Rust `decompose-query` radical bipartition + CJKVI IDS intersection.
-- **Tiny Pure-Rust `EpiNet` (`1.50 MB` folded `RepVGG-Tiny` / `1.87 MB` `ConvNeXtV2-Micro` `int8`, `17.1 MB` `128-d int8` gallery):** Consumes the exact 4-channel `64×64` geometric tensor (`[Mask, SoftSkel, L_inf-SDF, BoundaryDecay]`) and runs natively inside `epigraphy-rs` either standalone or fused with `EPIDX004` (**Hybrid `EPIDX004 + EpiNet`**).
+- **Tiny Pure-Rust `EpiNet v2` (`1.50 MB` folded `RepVGG-Tiny` / `1.87 MB` `ConvNeXtV2-Micro` `int8`, `18.5 MB` 46-book / `35.6 MB` 258k multi-era `EPIN0001` gallery):** Consumes the exact 4-channel `64×64` geometric tensor (`[Mask, SoftSkel, L_inf-SDF, BoundaryDecay]`) and runs natively inside `epigraphy-rs` (or directly in your browser on our [Live Hugging Face Space](https://huggingface.co/spaces/dxl01/epigraphy-kit)), standalone or fused with `EPIDX004` (**Hybrid `EPIDX004 + EpiNet`**). Prebuilt `134k` and `258k` multi-era `.epin` indexes are published on **[`dxl01/epinet`](https://huggingface.co/dxl01/epinet)**.
 
-##### Headline `v0.18.0` `EpiBench` Summary (Strictly Held-Out Books `TE00002`, `TE00004`, `TE00005` × `133,845` Deduplicated Gallery)
+##### Headline `v0.19.0` (`EpiNet v2`) `EpiBench` Summary (Strictly Held-Out Books `TE00002`, `TE00004`, `TE00005` × `133,879` Disjoint Base Gallery)
 
 | Mode | Weights / Gallery (`int8`) | `CrossBook-600` R@1 / R@5 / R@20 / MRR | `PhysDeg-300` R@1 / R@5 / R@20 / MRR | Significance vs. `EPIDX004` |
 | --- | --- | ---: | ---: | --- |
 | `EPIDX004 v0.17.1` (model-free) | `0 MB` / `94.4 MiB` | `40.00% / 60.67% / 71.67% / 0.4930` | `11.33% / 24.33% / 34.67% / 0.1761` | Baseline (zero-weight; `18.3%` PD300 w/ `--tri-binarize`) |
-| **`RepVGG-Tiny` (`int8`, All-9)** | **`1.50 MB` / `17.1 MB`** | **`56.83% / 79.67% / 87.17% / 0.6722`** | **`30.67% / 46.67% / 57.00% / 0.3784`** | **`+16.8 pp` CB600 / `+19.3 pp` PD300** ($p = 0.0001$) |
-| **`ConvNeXtV2-Micro` (`int8`, All-9)** | **`1.87 MB` / `17.1 MB`** | **`58.17% / 80.83% / 88.17% / 0.6831`** | **`31.00% / 45.33% / 55.67% / 0.3845`** | **`+18.2 pp` CB600 / `+19.7 pp` PD300** ($p = 0.0001$) |
-| `Hybrid ConvNeXtV2 + EPIDX004` | `1.87 MB` + `EPIDX` | `60.00% / 81.67% / 89.17% / 0.6983` | `32.00% / 47.33% / 59.33% / 0.3958` | `+20.0 pp` CB600 (`135W/15L`) / `+20.7 pp` PD300 ($p = 0.0001$) |
-| `2-Model MRL 64+64=128d` | `3.37 MB` / `17.1 MB` | `60.67% / 82.17% / 89.00% / 0.7044` | `30.00% / 49.33% / 60.33% / 0.3944` | Single-model `17.1 MB` gallery footprint ($p = 0.0001$) |
-| **`Full 2-Model Ens Clean`** | `3.37 MB` / `34.3 MB` | **`61.83% / 82.17% / 89.33% / 0.7083`** | **`33.33% / 52.00% / 64.33% / 0.4167`** | **`+21.8 pp` CB600 / `+22.0 pp` PD300** ($p = 0.0001$) |
-| **`Ultimate Hybrid Ens + EPIDX004`** | `3.37 MB` + `EPIDX` | **`61.50% / 81.83% / 89.17% / 0.7090`** | **`33.00% / 51.33% / 63.33% / 0.4196`** | **Best MRR & lowest regressions** (`72W/7L` PD300, $p = 0.0001$) |
+| `EpiNet v1` 2-Model Clean (`v0.18.0`) | `3.37 MB` / `34.3 MB` | `61.83% / 82.17% / 89.33% / 0.7083` | `33.33% / 52.00% / 64.33% / 0.4167` | Prior seal-only release ($p = 0.0001$) |
+| **`RepVGG-Tiny v2` (`int8`, Multi-Era)** | **`1.50 MB` / `18.5 MB`** | **`59.17% / 80.83% / 88.83% / 0.6920`** (`61.8%` TTA) | **`36.00% / 51.00% / 62.00% / 0.4332`** (`38.3%` TTA) | **`+19.2–21.8 pp` CB600 / `+24.7–27.0 pp` PD300** ($p = 0.0001$) |
+| **`ConvNeXtV2-Micro v2` (`int8`, Multi-Era)** | **`1.87 MB` / `18.5 MB`** | **`59.83% / 82.83% / 89.67% / 0.7063`** (`61.0%` TTA) | **`34.00% / 52.00% / 62.33% / 0.4233`** (`36.7%` TTA) | **`+19.8–21.0 pp` CB600 / `+22.7–25.3 pp` PD300** ($p = 0.0001$) |
+| `2-Model MRL v2` (`64+64=128d`) | `3.37 MB` / `18.5 MB` | `61.67% / 83.83% / 90.83% / 0.7195` | `37.67% / 55.33% / 65.00% / 0.4572` | Single-model gallery cost ($p = 0.0001$) |
+| **`Full 2-Model Ens v2` (`TTA+CSLS+EB`)** | `3.37 MB` / `37.0 MB` | **`62.67% / 85.00% / 91.50% / 0.7257`** | **`39.33% / 55.00% / 64.33% / 0.4658`** (`0.4723` Clean) | **`+22.7 pp` CB600 / `+28.0 pp` PD300** ($p = 0.0001$) |
+| **`Ultimate Hybrid v2 + EPIDX004`** | `3.37 MB` + `EPIDX` | **`63.33% / 83.83% / 91.00% / 0.7254`** | **`39.33% / 56.33% / 65.67% / 0.4705`** | **`+23.3 pp` CB600 / `3.47×` PD300 R@1** ($p = 0.0001$) |
 
-> See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full per-book breakdowns (`TE00002`, `TE00004`, `TE00005` Song *Hanjian*), 7-family `Val-A` splits, 95% paired bootstrap CIs, `DINOv2-S/14` comparisons, and engineering trade-off guidance, and **[training/README.md](training/README.md)** to train & export your own `EpiNet` models in `tinygrad 0.14+`.
+> See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full `v1 → v2` comparisons, per-book breakdowns (`TE00002`, `TE00004`, `TE00005` Song *Hanjian*), 95% paired bootstrap CIs, `DINOv2-S/14` comparisons, and engineering trade-off guidance, and **[training/README.md](training/README.md)** to reproduce the 258k multi-era corpus and `tinygrad 0.14+` training.
 
 ```bash
 # 1. Build the compact offline EPIDX004 index once (~94.4 MiB for 148k CODH glyphs)
