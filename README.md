@@ -7,6 +7,8 @@
 [![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Rust 1.78+](https://img.shields.io/badge/rust-1.78+-orange.svg)](https://www.rust-lang.org/)
+[![Hugging Face Models](https://img.shields.io/badge/%F0%9F%A4%97%20Models%20%26%20Indexes-dxl01%2Fepinet-yellow.svg)](https://huggingface.co/dxl01/epinet)
+[![Hugging Face Space](https://img.shields.io/badge/%F0%9F%A4%97%20Live%20Demo-dxl01%2Fepigraphy--kit-emerald.svg)](https://huggingface.co/spaces/dxl01/epigraphy-kit)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 ## Showcase (`v0.18.0`)
