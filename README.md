@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Edge-first Rust + Python toolkit for historical Chinese epigraphy: training-free `EPIDX004` dual-aspect geometric retrieval, `< 1.9 MB int8` pure-Rust `EpiNet` neural & hybrid retrieval (trained in `tinygrad 0.14+`), automatic radical decomposition + CJKVI IDS search, FFT ZNCC woodblock & rubbing scanning with multi-glyph co-occurrence, native-pixel ink forensics, red-on-cyan stroke overlays, Wikimedia Commons HD plate fetching, and ROIS-DS CODH *Tensho* ZIP streaming.**
+**Edge-first Rust + Python toolkit for historical Chinese epigraphy (古文字 / 金文 / 篆書): training-free `EPIDX004` dual-aspect geometric retrieval, `< 1.9 MB int8` pure-Rust `EpiNet` neural & hybrid retrieval (trained in `tinygrad 0.14+`), automatic radical decomposition + CJKVI IDS search, FFT ZNCC woodblock & rubbing scanning with multi-glyph co-occurrence, native-pixel ink forensics, red-on-cyan stroke overlays, Wikimedia Commons HD plate fetching, and historical seal-script dictionary ZIP streaming.**
 
 [![CI](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/dx-li/epigraphy-kit/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
