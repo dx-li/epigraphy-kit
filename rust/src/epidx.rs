@@ -1486,7 +1486,12 @@ fn score_coarse_entry(
     (global_score, part_score)
 }
 
-/// Calibrate per-book score distributions via z-score (`>= 30` entries/book), returning
+/// Empirical-Bayes shrinkage pseudo-count for per-book z-score calibration.
+/// Small books (`n << 50`) smoothly shrink toward the global `(mean, var)` instead of
+/// hitting a hard cutoff at `n = 30` with unstable estimates.
+const BOOK_ZSCORE_SHRINK_PRIOR: f64 = 50.0;
+
+/// Calibrate per-book score distributions via empirical-Bayes shrunk z-score, returning
 /// `(calibrated_scores, z_scores)`.
 fn zscore_by_book(
     active_indices: &[usize],
@@ -1511,22 +1516,23 @@ fn zscore_by_book(
         b_sq[b] += sf * sf;
     }
     let g_mean = g_sum / n_active.max(1) as f64;
-    let g_std = ((g_sq / n_active.max(1) as f64) - g_mean * g_mean)
-        .max(0.0)
-        .sqrt()
-        .max(1e-6);
+    let g_var = ((g_sq / n_active.max(1) as f64) - g_mean * g_mean).max(0.0);
+    let g_std = g_var.sqrt().max(1e-6);
 
     let mut b_params: Vec<(f64, f64)> = Vec::with_capacity(n_books);
     for b in 0..n_books {
-        if b_cnt[b] >= 30 {
-            let m = b_sum[b] / b_cnt[b] as f64;
-            let sd = ((b_sq[b] / b_cnt[b] as f64) - m * m).max(0.0).sqrt();
-            if sd > 1e-6 {
-                b_params.push((m, sd));
-                continue;
-            }
+        let cnt = b_cnt[b] as f64;
+        if cnt > 0.0 {
+            let b_mean = b_sum[b] / cnt;
+            let b_var = ((b_sq[b] / cnt) - b_mean * b_mean).max(0.0);
+            let w = cnt / (cnt + BOOK_ZSCORE_SHRINK_PRIOR);
+            let shrunk_mean = w * b_mean + (1.0 - w) * g_mean;
+            let shrunk_var = w * b_var + (1.0 - w) * g_var;
+            let shrunk_std = shrunk_var.sqrt().max(1e-6);
+            b_params.push((shrunk_mean, shrunk_std));
+        } else {
+            b_params.push((g_mean, g_std));
         }
-        b_params.push((g_mean, g_std));
     }
 
     let mut zs = Vec::with_capacity(n_active);
@@ -2929,36 +2935,60 @@ fn run_neural_ensemble_for_query(
     }
 }
 
-fn find_epidx_exemplar(
-    index: &EpidxIndex,
-    codepoint: u32,
-    book_id: &str,
-) -> Option<(String, String, f32)> {
-    let mut fallback: Option<(String, String, f32)> = None;
-    for i in 0..index.len() {
-        if index.codepoint[i] == codepoint {
-            let (ref bid, _) = index.books[index.book_idx[i] as usize];
-            let zp = index.zips[index.zip_idx[i] as usize].clone();
-            let mem = index.member_str(i).to_string();
-            let asp = (index.aspect(i) * 1000.0).round() / 1000.0;
-            if bid == book_id {
-                return Some((zp, mem, asp));
-            }
-            if fallback.is_none() {
-                fallback = Some((zp, mem, asp));
+/// O(1) exemplar lookup table built once per fusion call, replacing the O(N) linear scan
+/// in `find_epidx_exemplar`. Preserves exact first-match priority: `(codepoint, book_id)` first,
+/// falling back to the first exemplar with matching `codepoint`.
+struct EpidxExemplarLookup<'a> {
+    index: &'a EpidxIndex,
+    book_id_to_idx: HashMap<&'a str, u16>,
+    by_cp_book: HashMap<(u32, u16), usize>,
+    by_cp: HashMap<u32, usize>,
+}
+
+impl<'a> EpidxExemplarLookup<'a> {
+    fn build(index: &'a EpidxIndex) -> Self {
+        let mut book_id_to_idx: HashMap<&'a str, u16> = HashMap::with_capacity(index.books.len());
+        for (bi, (bid, _)) in index.books.iter().enumerate() {
+            if let Ok(bi_u16) = u16::try_from(bi) {
+                book_id_to_idx.entry(bid.as_str()).or_insert(bi_u16);
             }
         }
+        let mut by_cp_book: HashMap<(u32, u16), usize> = HashMap::with_capacity(index.len() / 2 + 1);
+        let mut by_cp: HashMap<u32, usize> = HashMap::with_capacity(index.len() / 8 + 1);
+        for i in 0..index.len() {
+            let cp = index.codepoint[i];
+            let bidx = index.book_idx[i];
+            by_cp_book.entry((cp, bidx)).or_insert(i);
+            by_cp.entry(cp).or_insert(i);
+        }
+        Self {
+            index,
+            book_id_to_idx,
+            by_cp_book,
+            by_cp,
+        }
     }
-    fallback
+
+    fn get(&self, codepoint: u32, book_id: &str) -> Option<(String, String, f32)> {
+        let eidx = self
+            .book_id_to_idx
+            .get(book_id)
+            .and_then(|&bidx| self.by_cp_book.get(&(codepoint, bidx)).copied())
+            .or_else(|| self.by_cp.get(&codepoint).copied())?;
+        let zp = self.index.zips[self.index.zip_idx[eidx] as usize].clone();
+        let mem = self.index.member_str(eidx).to_string();
+        let asp = (self.index.aspect(eidx) * 1000.0).round() / 1000.0;
+        Some((zp, mem, asp))
+    }
 }
 
 fn neural_hit_to_index_hit(
     nh: &NeuralHeadwordHit,
     score_override: Option<f32>,
-    epidx: Option<&EpidxIndex>,
+    exemplar_lookup: Option<&EpidxExemplarLookup<'_>>,
 ) -> IndexHit {
-    let (zip_path, member, aspect) = epidx
-        .and_then(|idx| find_epidx_exemplar(idx, nh.codepoint, &nh.book_id))
+    let (zip_path, member, aspect) = exemplar_lookup
+        .and_then(|lut| lut.get(nh.codepoint, &nh.book_id))
         .unwrap_or_else(|| (String::new(), String::new(), 1.0));
     let sc = score_override.unwrap_or(nh.score);
     IndexHit {
@@ -3010,6 +3040,37 @@ fn mean_std_floor(vals: &[f32]) -> (f32, f32, f32) {
     (mu, sd, floor)
 }
 
+/// Robust trimmed mean/std helper for hybrid fusion (trims `trim_frac` from each tail when
+/// estimating location/scale so heavy rank 1–5 outliers do not distort per-query z-scores).
+/// Keeps `floor = global_min - 0.5 * sd`. Falls back to `mean_std_floor` when `vals` is short.
+#[allow(dead_code)]
+fn trimmed_mean_std_floor(vals: &[f32], trim_frac: f32) -> (f32, f32, f32) {
+    let n = vals.len();
+    if n < 6 {
+        return mean_std_floor(vals);
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let min_v = sorted[0];
+    let trim = ((n as f32) * trim_frac.clamp(0.0, 0.25)).floor() as usize;
+    if trim == 0 || n <= 2 * trim + 1 {
+        return mean_std_floor(vals);
+    }
+    let core = &sorted[trim..n - trim];
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for &v in core {
+        let vf = v as f64;
+        sum += vf;
+        sum_sq += vf * vf;
+    }
+    let m = core.len() as f64;
+    let mu = (sum / m) as f32;
+    let sd = ((sum_sq / m - (mu as f64) * (mu as f64)).max(0.0).sqrt() as f32).max(1e-6);
+    let floor = min_v - 0.5 * sd;
+    (mu, sd, floor)
+}
+
 fn fuse_epidx_and_neural(
     epidx_res: QueryIndexResult,
     neural_hits: Vec<NeuralHeadwordHit>,
@@ -3053,6 +3114,10 @@ fn fuse_epidx_and_neural(
     all_keys.extend(e_groups.keys().copied());
     all_keys.extend(n_map.keys().copied());
 
+    // Build O(1) exemplar lookup once per fusion call only if there is a neural-only hit.
+    let has_neural_only = n_map.keys().any(|k| !e_groups.contains_key(k));
+    let exemplar_lookup = has_neural_only.then(|| EpidxExemplarLookup::build(index));
+
     let mut fused_hits: Vec<IndexHit> = Vec::with_capacity(all_keys.len() * 2);
     for key in all_keys {
         let e_score_opt = e_groups.get(&key).map(|(s, _)| *s);
@@ -3072,7 +3137,11 @@ fn fuse_epidx_and_neural(
                 fused_hits.push(h);
             }
         } else if let Some(nh) = n_hit_opt {
-            fused_hits.push(neural_hit_to_index_hit(nh, Some(fused_z), Some(index)));
+            fused_hits.push(neural_hit_to_index_hit(
+                nh,
+                Some(fused_z),
+                exemplar_lookup.as_ref(),
+            ));
         }
     }
 
@@ -3089,9 +3158,8 @@ fn fuse_epidx_and_neural(
             .then_with(|| a.member.cmp(&b.member))
     });
 
-    let expected_rank =
-        compute_expected_rank_from_hits(&fused_hits, expected, cfg.merge_variants)
-            .or(epidx_res.expected_rank);
+    // Do not fall back to the un-fused `epidx_res.expected_rank`; report only the rank in `fused_hits`.
+    let expected_rank = compute_expected_rank_from_hits(&fused_hits, expected, cfg.merge_variants);
     let selected = select_final_index_hits(fused_hits, cfg);
 
     QueryIndexResult {
@@ -4809,5 +4877,222 @@ mod tests {
         assert_eq!(hyb_rep.neural_weight, Some(0.78));
         assert_eq!(hyb_rep.matches[0].char, "十");
         assert!(hyb_rep.matches[0].neural_score.is_some());
+    }
+
+    fn make_synthetic_epidx_for_lookup(
+        entries: &[(u32, u16, &str, f32)],
+        books: &[(&str, &str)],
+        zips: &[&str],
+    ) -> EpidxIndex {
+        let mut codepoint = Vec::with_capacity(entries.len());
+        let mut book_idx = Vec::with_capacity(entries.len());
+        let mut zip_idx = Vec::with_capacity(entries.len());
+        let mut member_offset = Vec::with_capacity(entries.len());
+        let mut member_len = Vec::with_capacity(entries.len());
+        let mut member_pool = Vec::new();
+        let mut aspect_q = Vec::with_capacity(entries.len());
+
+        for &(cp, bi, mem, asp) in entries {
+            codepoint.push(cp);
+            book_idx.push(bi);
+            zip_idx.push(0);
+            member_offset.push(member_pool.len() as u32);
+            member_len.push(mem.len() as u16);
+            member_pool.extend_from_slice(mem.as_bytes());
+            aspect_q.push((asp * 1000.0).round() as u16);
+        }
+
+        EpidxIndex {
+            books: books
+                .iter()
+                .map(|&(id, name)| (id.to_string(), name.to_string()))
+                .collect(),
+            zips: zips.iter().map(|&z| z.to_string()).collect(),
+            member_pool,
+            book_idx,
+            zip_idx,
+            codepoint,
+            member_offset,
+            member_len,
+            aspect_q,
+            mask_hash: vec![0; entries.len()],
+            pyramid_q: Vec::new(),
+            pyramid_scale: Vec::new(),
+            hog245_u4: Vec::new(),
+            hog245_scale: Vec::new(),
+            topo_q: Vec::new(),
+            topo_scale: Vec::new(),
+            quad_q: Vec::new(),
+            quad_scales: Vec::new(),
+            quad_mask: Vec::new(),
+            strip_q: Vec::new(),
+            strip_scales: Vec::new(),
+            strip_mask: Vec::new(),
+            skel32_bits: Vec::new(),
+            graphs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_epidx_exemplar_lookup_matches_linear_scan() {
+        let entries = vec![
+            (0x4E00, 0, "b0_one_0.png", 1.0),
+            (0x6539, 0, "b0_kai_0.png", 0.9),
+            (0x6539, 1, "b1_kai_0.png", 0.8),
+            (0x6539, 1, "b1_kai_1.png", 0.7), // duplicate (cp, book) -> must keep first
+            (0x5341, 2, "b2_ten_0.png", 1.2),
+        ];
+        let books = [("B0", "Book 0"), ("B1", "Book 1"), ("B2", "Book 2")];
+        let zips = ["sample.zip"];
+        let idx = make_synthetic_epidx_for_lookup(&entries, &books, &zips);
+        let lut = EpidxExemplarLookup::build(&idx);
+
+        // Exact (cp, book_id) match returns the first entry for that pair
+        assert_eq!(
+            lut.get(0x6539, "B1"),
+            Some(("sample.zip".to_string(), "b1_kai_0.png".to_string(), 0.8))
+        );
+        // Existing cp with absent book_id falls back to first exemplar of that cp
+        assert_eq!(
+            lut.get(0x6539, "B2"),
+            Some(("sample.zip".to_string(), "b0_kai_0.png".to_string(), 0.9))
+        );
+        // Unknown book_id falls back to first exemplar of that cp
+        assert_eq!(
+            lut.get(0x5341, "UNKNOWN"),
+            Some(("sample.zip".to_string(), "b2_ten_0.png".to_string(), 1.2))
+        );
+        // Absent codepoint returns None
+        assert_eq!(lut.get(0x9999, "B0"), None);
+    }
+
+    #[test]
+    fn test_zscore_by_book_shrinks_small_books_toward_global() {
+        // Book 0 (large, 400 entries): mean=0.5, spread +-0.1
+        // Book 1 (small, 5 entries): extreme shifted mean=0.9, tiny spread -> must shrink strongly toward global
+        let mut entries = Vec::new();
+        let mut raw_vals = Vec::new();
+        for i in 0..400 {
+            let v = if i % 2 == 0 { 0.4f32 } else { 0.6f32 };
+            entries.push((0x4E00 + i as u32, 0u16, "m.png", 1.0f32));
+            raw_vals.push(v);
+        }
+        for i in 0..5 {
+            entries.push((0x5000 + i as u32, 1u16, "m.png", 1.0f32));
+            raw_vals.push(0.90f32 + (i as f32) * 0.001);
+        }
+        let idx = make_synthetic_epidx_for_lookup(
+            &entries,
+            &[("B0", "Large"), ("B1", "Small")],
+            &["z.zip"],
+        );
+        let active: Vec<usize> = (0..entries.len()).collect();
+        let (_cals, zs) = zscore_by_book(&active, &raw_vals, &idx);
+
+        // Without shrinkage, book 1's value 0.904 would get z ~ +1.4 on a tiny std=0.0014.
+        // With shrinkage toward global (mean~0.505, std~0.11), 0.904 stays strongly positive
+        // (and not flattened to 0 by book-only mean subtraction!).
+        let small_last_z = zs[404];
+        assert!(
+            small_last_z > 2.5,
+            "shrunk small-book high score should stay strongly positive vs global, got z={small_last_z}"
+        );
+        // Large book entries (0.4 and 0.6) should remain symmetric around ~0
+        assert!(zs[0] < -0.7 && zs[1] > 0.7);
+    }
+
+    #[test]
+    fn test_trimmed_mean_std_floor_resists_outliers() {
+        let mut vals = vec![1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9];
+        let (mu_clean, sd_clean, _) = mean_std_floor(&vals);
+        // Inject an extreme rank-1 outlier
+        vals.push(25.0);
+        let (mu_raw, sd_raw, _) = mean_std_floor(&vals);
+        let (mu_trim, sd_trim, floor_trim) = trimmed_mean_std_floor(&vals, 0.15);
+
+        assert!(sd_raw > sd_clean * 15.0);
+        assert!(
+            (mu_trim - mu_clean).abs() < (mu_raw - mu_clean).abs() * 0.2,
+            "trimmed mean {mu_trim} should be far closer to clean {mu_clean} than raw {mu_raw}"
+        );
+        assert!(
+            sd_trim < sd_clean * 1.5,
+            "trimmed std {sd_trim} should resist outlier (clean={sd_clean}, raw={sd_raw})"
+        );
+        assert!(floor_trim < 1.0);
+    }
+
+    #[test]
+    fn test_fuse_epidx_and_neural_does_not_fallback_to_unfused_rank() {
+        let idx = make_synthetic_epidx_for_lookup(
+            &[(0x4E00, 0, "a.png", 1.0), (0x4E01, 0, "b.png", 1.0)],
+            &[("B0", "Book 0")],
+            &["z.zip"],
+        );
+        let epidx_res = QueryIndexResult {
+            query: "q.png".to_string(),
+            query_name: "q.png".to_string(),
+            duplicates_collapsed: 0,
+            // Pretend Stage-1/2 reported rank 12 for expected='十' even though it's absent from matches
+            expected_rank: Some(crate::codh::ExpectedRankInfo {
+                char: "十".to_string(),
+                codepoint: "U+5341".to_string(),
+                rank: 12,
+                raw_rank: 12,
+                distinct_char_rank: 12,
+                score: 0.5,
+                z_score: None,
+                book_id: "B0".to_string(),
+                book_name: "Book 0".to_string(),
+                mirrored: false,
+                angle: 0.0,
+            }),
+            matches: vec![IndexHit {
+                char: "一".to_string(),
+                codepoint: "U+4E00".to_string(),
+                book_id: "B0".to_string(),
+                book_name: "Book 0".to_string(),
+                zip_path: "z.zip".to_string(),
+                member: "a.png".to_string(),
+                score: 0.8,
+                z_score: None,
+                coarse_score: 0.8,
+                hog245_score: None,
+                fgw_score: None,
+                chamfer_score: None,
+                elastic_quad_score: None,
+                consensus_boost: None,
+                krec_score: None,
+                neural_score: None,
+                binarize_mode: None,
+                aspect: 1.0,
+                mirrored: false,
+                angle: 0.0,
+                aliases: Vec::new(),
+                mask_hash: 0,
+            }],
+        };
+        let neural_hits = vec![NeuralHeadwordHit {
+            group_cp: 0x4E01,
+            codepoint: 0x4E01,
+            char: "丁".to_string(),
+            book_id: "B0".to_string(),
+            book_name: "Book 0".to_string(),
+            score: 0.9,
+            csls_score: 0.9,
+            cosine_score: 0.9,
+            consensus_boost: 0.0,
+            supporting_books: 1,
+            mirrored: false,
+        }];
+        let fused = fuse_epidx_and_neural(
+            epidx_res,
+            neural_hits,
+            &idx,
+            Some('十'),
+            &QueryIndexConfig::default(),
+        );
+        // Must NOT leak the un-fused expected_rank=Some(12)
+        assert!(fused.expected_rank.is_none());
     }
 }

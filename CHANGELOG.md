@@ -2,6 +2,22 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.20.0] - 2026-12-21
+
+### Added & Improved
+- **`EpiFourierIDSLoop` (`1.37M` params, `n_loops=3`, `int8` ~`1.4 MB`) & Diverse 3-Model Ensemble (`CB600 geo_tta: 65.00% R@1 / 0.7369 MRR`, `+2.50 pp`, `p = 0.0048`):**
+  - Exported the new non-CNN architectural family **`EpiFourierIDSLoop`** (`models/epinet_fourier_ids_loop_int8.safetensors`, trained on CODH-only `132K` with `in_ch=6` and `n_loops=3` test-time looping) alongside `RepVGG-Tiny` and `ConvNeXtV2-Micro`.
+  - **Controlled 5-epoch tournament (`in_ch=6`, `Val-A` held out):** **`EpiFourierIDS` (`1.38M`)** jumped ~3× over its parents (`Val-A R@1 = 21.90% / MRR = 0.3047`, `CB600 CSLS+EB = 22.67%` vs. `8.50%` `fourier` and `7.17%` `ids_comp`).
+  - **Test-time looping gain (`EpiFourierIDSLoop`):** `T=1 → T=3` lifts `PD300` by **`+3.00 pp R@1` (`18.33% → 21.33%`, `+0.0357 MRR`)** and `CB600` by **`+0.66 pp R@1` (`51.67% → 52.33%`, `+0.0240 MRR`)**.
+  - **Strictly zero-leakage 3-model ensemble (`12,895` common headwords, `LOBO CV` across `TE00002/04/05`, `10,000`-resample bootstrap CI & permutation `p`-value):**
+    - **`CB600 geo_tta` (`v6_ep25_T3`, `w6=0.35` unanimous on all 3 LOBO folds):** **`65.00% R@1`** (`+2.50 pp` vs. `v2` 2-model `62.50%`, 95% CI `[+1.00, +4.17]`, **`p = 0.0048`**) | **`0.7369 MRR`** (`+0.0128`, 95% CI `[+0.0038, +0.0220]`, **`p = 0.0053`**).
+    - **`CB600 raw` (no TTA):** **`63.50% R@1 / 0.7296 MRR`** (`+1.00 pp` vs. `v2` 2-model `62.50% / 0.7246`).
+    - **`PD300` (honest caveat):** `v6_ep25_T3` was trained on CODH-only `132K` (not yet multi-era), so `PD300` stays flat/slightly below `v2` 2-model (`36.67%` vs `38.00%` raw, `p = 0.2142` n.s.; `37.33%` vs `37.33%` `geo_tta` with `v6_ep10_T4`, `p = 0.8857`).
+- **Retrieval, Reranking, Quantization & Pure-Rust `v3` Upgrades (`training/epinet_eval.py`, `eval_hybrid_fusion.py`, `rerank_pairwise.py`, `rust/src/epinet.rs`, `rust/src/epidx.rs`):**
+  - Unified Python Empirical-Bayes multi-book consensus (`apply_multibook_consensus_fair`) with Rust `rust/src/rerank.rs`, added `max` / `logsumexp` / `prototype_blend` pooling, similarity-ratio gated α-QE, mutual-kNN PPR diffusion, robust/trimmed z-score & margin-gated hybrid fusion with LOBO CV, and Hadamard int8 / affine uint8 quantization.
+  - Upgraded pure-Rust `NeuralSearchContext` with cached `4096`-anchor random CSLS hubness, zero-bias `i8` norm compensation, opt-in geometric TTA, `O(1)` exemplar lookup, and small-book shrinkage in `zscore_by_book`.
+  - **Zero-retraining `v2` retrieval ablations (`133,879` glyphs / 50 books):** `CB600` weighted ensemble LOBO (`w_cnx=0.60`, CSLS+FairEB) reached **`63.83% R@1 / 0.7334 MRR`**; `PD300` `Ens_dilate1 + CSLS(4096) + FairEB + PPR` reached **`39.33% R@1 / 0.4645 MRR`** (with failure-mode breakdown identifying the thin/low-ink stroke cliff: `+17.1 pp` CB600 / `+36.6 pp` PD300).
+
 ## [0.19.0] - 2026-12-20
 
 ### Added & Improved

@@ -15,7 +15,7 @@ import argparse
 import json
 import struct
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 import numpy as np
 
@@ -71,33 +71,70 @@ def save_safetensors(sd: Dict[str, np.ndarray], path: str | Path) -> None:
             f.write(c)
 
 
+def load_safetensors_metadata(path: str | Path) -> Dict[str, str]:
+    """Read optional `__metadata__` string dict from a `.safetensors` header."""
+    with open(path, "rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len).decode("utf-8"))
+    meta = header.get("__metadata__")
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
 def is_repvgg_state_dict(sd: Dict[str, np.ndarray]) -> bool:
     """Return True if the state dict contains unfused RepVGG multi-branch weights."""
     return any(k.endswith(".rbr_3x3.weight") for k in sd)
 
 
-def fold_repvgg_state_dict(sd: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
-    """Fold every RepVGGGNBlock's (rbr_3x3 + rbr_1x1 + optional identity) into a single Conv3x3."""
+def fold_repvgg_state_dict(
+    sd: Dict[str, np.ndarray],
+    has_id_map: Optional[Dict[str, bool]] = None,
+) -> Dict[str, np.ndarray]:
+    """Fold every RepVGGGNBlock's (rbr_3x3 + rbr_1x1 + optional identity) into a single Conv3x3.
+
+    Identity branch resolution order per block prefix `pfx`:
+      1. Explicit `has_id_map[pfx]` if provided (validates `c_out == c_in` when True).
+      2. Explicit 1-element tensor `sd[f"{pfx}.has_id"]` if present in the state dict.
+      3. Exact v2 RepVGGTinyBackbone rule: `c_out == c_in` and block is not `blocks.0`
+         (the only stride-2 block with equal input/output channels in RepVGGTinyBackbone).
+    """
     out: Dict[str, np.ndarray] = {}
     handled = set()
 
     prefixes = [k[: -len(".rbr_3x3.weight")] for k in sd.keys() if k.endswith(".rbr_3x3.weight")]
     for pfx in sorted(prefixes):
-        w3 = sd[f"{pfx}.rbr_3x3.weight"].astype(np.float64)  # (C_out, C_in, 3, 3)
-        b3 = sd[f"{pfx}.rbr_3x3.bias"].astype(np.float64)  # (C_out,)
-        w1 = sd[f"{pfx}.rbr_1x1.weight"].astype(np.float64)  # (C_out, C_in, 1, 1)
-        handled.update([f"{pfx}.rbr_3x3.weight", f"{pfx}.rbr_3x3.bias", f"{pfx}.rbr_1x1.weight"])
+        k_w3 = f"{pfx}.rbr_3x3.weight"
+        k_b3 = f"{pfx}.rbr_3x3.bias"
+        k_w1 = f"{pfx}.rbr_1x1.weight"
+        w3 = sd[k_w3].astype(np.float64)  # (C_out, C_in, 3, 3)
+        b3 = sd[k_b3].astype(np.float64)  # (C_out,)
+        w1 = sd[k_w1].astype(np.float64)  # (C_out, C_in, 1, 1)
+        if w3.ndim != 4 or w3.shape[2:] != (3, 3):
+            raise ValueError(f"Expected 3x3 conv weight for {k_w3}, got shape {w3.shape}")
+        c_out, c_in = w3.shape[0], w3.shape[1]
+        if w1.shape != (c_out, c_in, 1, 1):
+            raise ValueError(f"Expected 1x1 conv weight shape {(c_out, c_in, 1, 1)} for {k_w1}, got {w1.shape}")
+        if b3.shape != (c_out,):
+            raise ValueError(f"Expected bias shape {(c_out,)} for {k_b3}, got {b3.shape}")
+        handled.update([k_w3, k_b3, k_w1])
 
         w_fused = w3.copy()
         w_fused[:, :, 1:2, 1:2] += w1
 
-        # Identity branch exists iff C_out == C_in and block stride == 1.
-        # In RepVGGTinyBackbone: stem has in_c=4 != 32; stride-2 blocks are blocks.0 (32->32),
-        # blocks.2 (32->64), blocks.5 (64->112), blocks.9 (112->224).
-        # Only blocks.0 has C_in == C_out AND stride == 2 (no identity branch).
-        c_out, c_in = w3.shape[0], w3.shape[1]
-        is_block0 = pfx.endswith("blocks.0")
-        if c_out == c_in and not is_block0:
+        meta_key = f"{pfx}.has_id"
+        if has_id_map is not None and pfx in has_id_map:
+            add_id = bool(has_id_map[pfx])
+            if add_id and c_out != c_in:
+                raise ValueError(f"has_id=True for {pfx} requires c_out==c_in, got {c_out} vs {c_in}")
+        elif meta_key in sd:
+            add_id = bool(np.asarray(sd[meta_key]).reshape(-1)[0])
+            handled.add(meta_key)
+            if add_id and c_out != c_in:
+                raise ValueError(f"{meta_key}=True requires c_out==c_in, got {c_out} vs {c_in}")
+        else:
+            is_block0 = pfx == "blocks.0" or pfx.endswith(".blocks.0")
+            add_id = (c_out == c_in) and not is_block0
+
+        if add_id:
             for c in range(c_out):
                 w_fused[c, c, 1, 1] += 1.0
 
@@ -145,11 +182,17 @@ def export_checkpoint(
     output_prefix: str | Path,
     arch: str = "auto",
     formats: tuple[str, ...] = ("int8", "fp16", "fp32"),
+    has_id_map: Optional[Dict[str, bool]] = None,
 ) -> Dict[str, Path]:
     """Fold (if RepVGG) and export checkpoint in the requested precision formats."""
     sd = load_safetensors(input_path)
+    if has_id_map is None:
+        meta = load_safetensors_metadata(input_path)
+        raw_map = meta.get("repvgg_has_id")
+        if raw_map:
+            has_id_map = {str(k): bool(v) for k, v in json.loads(raw_map).items()}
     do_fold = (arch == "repvgg") or (arch == "auto" and is_repvgg_state_dict(sd))
-    prepared = fold_repvgg_state_dict(sd) if do_fold else {
+    prepared = fold_repvgg_state_dict(sd, has_id_map=has_id_map) if do_fold else {
         k: (v.astype(np.float32) if v.dtype == np.float64 else v) for k, v in sd.items()
     }
     tag = "_folded" if do_fold else ""

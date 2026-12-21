@@ -96,6 +96,82 @@ def _nearest_sample_batch(imgs: np.ndarray, gx: np.ndarray, gy: np.ndarray) -> n
     return out
 
 
+def _add_neighbor_border_bleed(
+    m: np.ndarray,
+    idx_targets: np.ndarray,
+    rng: np.random.Generator,
+) -> None:
+    """Paste shallow stroke strips from random neighbor glyphs into padding borders.
+
+    Simulates adjacent bamboo-slip characters or seal strokes encroaching into the 4px margin.
+    """
+    B = m.shape[0]
+    for i in idx_targets:
+        side = int(rng.integers(0, 4))  # 0=top, 1=bottom, 2=left, 3=right
+        depth = int(rng.integers(2, 6))
+        j = int(rng.integers(0, B))
+        if B > 1 and j == i:
+            j = (j + 1) % B
+        src = m[j]
+        ys, xs = np.nonzero(src > 0.5)
+        if ys.size >= 16:
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            # Sample a shallow edge slice from the opposite side of the neighbor bbox
+            if side == 0 and y1 - y0 >= depth:
+                strip = src[y1 - depth : y1, :]
+                m[i, :depth, :] = np.maximum(m[i, :depth, :], strip)
+            elif side == 1 and y1 - y0 >= depth:
+                strip = src[y0 : y0 + depth, :]
+                m[i, 64 - depth :, :] = np.maximum(m[i, 64 - depth :, :], strip)
+            elif side == 2 and x1 - x0 >= depth:
+                strip = src[:, x1 - depth : x1]
+                m[i, :, :depth] = np.maximum(m[i, :, :depth], strip)
+            elif side == 3 and x1 - x0 >= depth:
+                strip = src[:, x0 : x0 + depth]
+                m[i, :, 64 - depth :] = np.maximum(m[i, :, 64 - depth :], strip)
+            else:
+                continue
+        else:
+            # Fallback: 1-2 short synthetic ink stubs entering the chosen edge
+            for _ in range(int(rng.integers(1, 3))):
+                pos = int(rng.integers(8, 54))
+                thick = int(rng.integers(1, 3))
+                if side == 0:
+                    m[i, :depth, pos : pos + thick] = 1.0
+                elif side == 1:
+                    m[i, 64 - depth :, pos : pos + thick] = 1.0
+                elif side == 2:
+                    m[i, pos : pos + thick, :depth] = 1.0
+                else:
+                    m[i, pos : pos + thick, 64 - depth :] = 1.0
+
+
+def _apply_skip_bands(
+    m: np.ndarray,
+    s: np.ndarray,
+    idx_skip: np.ndarray,
+    rng: np.random.Generator,
+) -> None:
+    """Apply glaze/stamp skip bands identically to both mask and skeleton."""
+    for i in idx_skip:
+        bw = int(rng.integers(3, 7))
+        pos = int(rng.integers(8, 56 - bw))
+        m_tmp = m[i].copy()
+        if rng.random() < 0.5:
+            band = (rng.random((bw, 64)) < 0.25).astype(np.float32)
+            m_tmp[pos : pos + bw, :] *= band
+            if m_tmp.sum() >= 20.0:
+                m[i] = m_tmp
+                s[i, pos : pos + bw, :] *= band
+        else:
+            band = (rng.random((64, bw)) < 0.25).astype(np.float32)
+            m_tmp[:, pos : pos + bw] *= band
+            if m_tmp.sum() >= 20.0:
+                m[i] = m_tmp
+                s[i, :, pos : pos + bw] *= band
+
+
 def augment_batch_np(
     masks: np.ndarray,
     skels: np.ndarray,
@@ -170,30 +246,48 @@ def augment_batch_np(
         gx[b_idx] = (gx[b_idx] * (1.0 + k_rad * r2)) / np.clip(denom, 0.75, 1.35)
         gy[b_idx] = (gy[b_idx] * (1.0 + k_rad * r2)) / np.clip(denom, 0.75, 1.35)
 
-    warped = _nearest_sample_batch(imgs, gx, gy)
-    m = warped[:, 0]
-    s = warped[:, 1]
+    # Bilinear warp + re-threshold preserves 1px skeleton connectivity (no dot fracturing)
+    warped = _bilinear_sample_batch(imgs, gx, gy)
+    m_cont = warped[:, 0]
+    s_cont = warped[:, 1]
+
+    # Threshold-sensitivity jitter on tier >= 1 (simulates binarization threshold drift)
+    m_thr = np.where(tiers == 0, 0.50, rng.uniform(0.32, 0.68, size=B)).astype(np.float32)[:, None, None]
+    m = (m_cont >= m_thr).astype(np.float32)
+    # Guard against wiping sparse masks at high threshold
+    low_sum = m.sum(axis=(1, 2)) < 16.0
+    if np.any(low_sum):
+        m[low_sum] = (m_cont[low_sum] >= 0.25).astype(np.float32)
+
+    # Lower re-threshold for 1px skeletons keeps rotated/elastic strokes connected
+    s = (s_cont >= 0.30).astype(np.float32)
 
     # 1. Anisotropic morphological ink bleed (dilate) / dry carving (erode) on mask ONLY
-    #    (keeping skeleton intact teaches thickness-invariant medial representation!)
+    #    (per-image randomized axis; keeping skeleton intact teaches thickness-invariant medial representation!)
     idx_med_heavy = np.where(tiers >= 1)[0]
     if idx_med_heavy.size > 0:
         r_morph = rng.random(idx_med_heavy.size)
         dil_idx = idx_med_heavy[r_morph < 0.38]
         ero_idx = idx_med_heavy[(r_morph >= 0.38) & (r_morph < 0.62)]
         if dil_idx.size > 0:
-            axis = int(rng.integers(0, 3))
-            m[dil_idx] = _morph_op_batch(m[dil_idx], 1, axis)
+            dil_axes = rng.integers(0, 3, size=dil_idx.size)
+            for ax in (0, 1, 2):
+                sub = dil_idx[dil_axes == ax]
+                if sub.size > 0:
+                    m[sub] = _morph_op_batch(m[sub], 1, ax)
             # Heavy pooling double-dilate on tier 2
             heavy_dil = dil_idx[tiers[dil_idx] == 2]
             if heavy_dil.size > 0 and rng.random() < 0.55:
                 m[heavy_dil] = _morph_op_batch(m[heavy_dil], 1, 0)
         if ero_idx.size > 0:
-            axis = int(rng.integers(0, 3))
-            eroded = _morph_op_batch(m[ero_idx], -1, axis)
-            # Guard against wiping thin glyphs completely
-            keep = eroded.sum(axis=(1, 2)) >= 16.0
-            m[ero_idx[keep]] = eroded[keep]
+            ero_axes = rng.integers(0, 3, size=ero_idx.size)
+            for ax in (0, 1, 2):
+                sub = ero_idx[ero_axes == ax]
+                if sub.size > 0:
+                    eroded = _morph_op_batch(m[sub], -1, ax)
+                    # Guard against wiping thin glyphs completely
+                    keep = eroded.sum(axis=(1, 2)) >= 16.0
+                    m[sub[keep]] = eroded[keep]
 
     # 2. Multi-octave dry-stamp / faded ink dropout (blocky 4x4 + fine 1x1 speckle)
     idx_drop = np.where((tiers == 2) | ((tiers == 1) & (rng.random(B) < 0.45)))[0]
@@ -226,6 +320,11 @@ def augment_batch_np(
         else:
             m[i, 2:-2, 64 - off - w_line : 64 - off] = 1.0
 
+    # 3b. Neighbor-glyph border bleed (adjacent strokes entering padding edge, p=0.20 on tier>=1)
+    idx_nbr = np.where((tiers >= 1) & (rng.random(B) < 0.20))[0]
+    if idx_nbr.size > 0:
+        _add_neighbor_border_bleed(m, idx_nbr, rng)
+
     # 4. Random ink-pooling blob or CutOut patch on heavy tier (simulates kiln smear / glaze chip)
     idx_heavy = np.where(tiers == 2)[0]
     for i in idx_heavy:
@@ -256,26 +355,47 @@ def augment_batch_np(
         dust = (rng.random((idx_dust.size, 64, 64)) < 0.008).astype(np.float32)
         m[idx_dust] = np.maximum(m[idx_dust], dust)
 
-    # Glaze/stamp skip bands (faded horizontal or vertical stripe across glyph)
+    # Glaze/stamp skip bands (faded horizontal or vertical stripe across glyph, aligned on mask & skel)
     idx_skip = np.where((tiers == 2) & (rng.random(B) < 0.25))[0]
-    for i in idx_skip:
-        bw = int(rng.integers(3, 7))
-        pos = int(rng.integers(8, 56 - bw))
-        m_tmp = m[i].copy()
-        if rng.random() < 0.5:
-            m_tmp[pos : pos + bw, :] *= (rng.random((bw, 64)) < 0.25).astype(np.float32)
-        else:
-            m_tmp[:, pos : pos + bw] *= (rng.random((64, bw)) < 0.25).astype(np.float32)
-        if m_tmp.sum() >= 20.0:
-            m[i] = m_tmp
+    if idx_skip.size > 0:
+        _apply_skip_bands(m, s, idx_skip, rng)
 
     return m, s
+
+
+def build_radical_clusters(
+    ids_mat: np.ndarray,
+    active_classes: np.ndarray,
+    min_cluster_size: int = 2,
+    max_class_frac: float = 0.5,
+) -> Dict[int, np.ndarray]:
+    """Group active classes that share an informative IDS/radical component.
+
+    Returns mapping ``comp_id -> sorted array of active class IDs`` suitable for
+    hard-negative batch sampling.
+    """
+    if ids_mat.size == 0 or active_classes.size == 0:
+        return {}
+    sub = ids_mat[active_classes] > 0.5
+    n_active, n_comp = sub.shape
+    max_size = max(min_cluster_size, int(n_active * max_class_frac))
+    clusters: Dict[int, np.ndarray] = {}
+    for comp_id in range(n_comp):
+        members = active_classes[sub[:, comp_id]]
+        if min_cluster_size <= members.size <= max_size:
+            clusters[comp_id] = np.sort(members.astype(np.int32))
+    return clusters
 
 
 class EpiBenchDataset:
     """In-memory bit-packed EpiBench dataset (~137 MB RAM) with Cross-Book PK sampler."""
 
-    def __init__(self, npz_path: str, use_all_train: bool = False):
+    def __init__(
+        self,
+        npz_path: str,
+        use_all_train: bool = False,
+        hard_neg_prob: float = 0.0,
+    ):
         d = np.load(npz_path, allow_pickle=False)
         self.mask64_bits = d["mask64_bits"]      # (N, 512) uint8
         self.skel64_bits = d["skel64_bits"]      # (N, 512) uint8
@@ -289,6 +409,7 @@ class EpiBenchDataset:
         self.n_base_codh = int(d["n_base_codh"][0]) if "n_base_codh" in d.files else len(self.label_id)
         self.domain_id = d["domain_id"].astype(np.uint8) if "domain_id" in d.files else np.zeros(len(self.label_id), dtype=np.uint8)
         self.num_classes = len(self.headword_cp)
+        self.hard_neg_prob = float(hard_neg_prob)
 
         # Unpack IDS bit matrix once into (num_classes, num_comp) uint8 (~10 MB)
         self.ids_num_comp = int(d["ids_num_comp"][0])
@@ -301,27 +422,45 @@ class EpiBenchDataset:
             self.train_idx = np.where(~self.val_mask)[0].astype(np.int32)
         self.val_idx = np.where(self.val_mask)[0].astype(np.int32)
 
-        # Build class -> {book -> [sample_indices]} index for Cross-Book PK sampling!
+        # Build class -> {domain -> {book -> [sample_indices]}} AND class -> {book -> [sample_indices]}
+        # Deduplicate class_counts by image_group_id so duplicate crops don't inflate counts/margins.
         self.class_by_book: Dict[int, Dict[int, np.ndarray]] = {}
+        self.class_by_domain_book: Dict[int, Dict[int, Dict[int, np.ndarray]]] = {}
         self.class_counts = np.zeros(self.num_classes, dtype=np.int32)
-        tmp: Dict[int, Dict[int, List[int]]] = {}
+        tmp_book: Dict[int, Dict[int, List[int]]] = {}
+        tmp_dom: Dict[int, Dict[int, Dict[int, List[int]]]] = {}
+        seen_gids: Dict[int, set] = {}
         for idx in self.train_idx:
             c = int(self.label_id[idx])
+            dm = int(self.domain_id[idx])
             b = int(self.book_id[idx])
-            self.class_counts[c] += 1
-            if c not in tmp:
-                tmp[c] = {}
-            tmp[c].setdefault(b, []).append(int(idx))
-        for c, bdict in tmp.items():
+            g = int(self.image_group_id[idx])
+            gset = seen_gids.setdefault(c, set())
+            if g not in gset:
+                gset.add(g)
+                self.class_counts[c] += 1
+            tmp_book.setdefault(c, {}).setdefault(b, []).append(int(idx))
+            tmp_dom.setdefault(c, {}).setdefault(dm, {}).setdefault(b, []).append(int(idx))
+        for c, bdict in tmp_book.items():
             self.class_by_book[c] = {b: np.array(v, dtype=np.int32) for b, v in bdict.items()}
+        for c, ddict in tmp_dom.items():
+            self.class_by_domain_book[c] = {
+                dm: {b: np.array(v, dtype=np.int32) for b, v in bdict.items()}
+                for dm, bdict in ddict.items()
+            }
 
         self.active_classes = np.array(sorted(self.class_by_book.keys()), dtype=np.int32)
+        self._class_to_prob_idx = {int(c): i for i, c in enumerate(self.active_classes)}
         cnts = self.class_counts[self.active_classes].astype(np.float64)
         # Hybrid frequency-smoothed sampling: 75% n^0.45 + 25% uniform tail coverage!
         p_smooth = cnts ** 0.45
         p_smooth /= p_smooth.sum()
         p_unif = np.full_like(p_smooth, 1.0 / len(p_smooth))
         self.class_probs = 0.75 * p_smooth + 0.25 * p_unif
+        self.radical_clusters: Dict[int, np.ndarray] = build_radical_clusters(
+            self.ids_mat, self.active_classes
+        )
+        self._radical_cluster_keys: List[int] = sorted(self.radical_clusters.keys())
 
     def compute_dynamic_margins(self, m_min: float = 0.25, m_max: float = 0.45) -> np.ndarray:
         """Dynamic long-tail ArcFace margin: rarer classes get larger margin m_c ~ n_c^-0.25."""
@@ -330,33 +469,105 @@ class EpiBenchDataset:
         inv_norm = (inv - inv.min()) / (inv.max() - inv.min() + 1e-6)
         return (m_min + (m_max - m_min) * inv_norm).astype(np.float32)
 
-    def sample_pk_indices(self, P: int, K: int, rng: np.random.Generator) -> np.ndarray:
-        """Sample P classes x K samples, maximizing distinct books per class!"""
-        chosen_classes = rng.choice(self.active_classes, size=P, replace=False, p=self.class_probs)
+    def _choose_classes(
+        self,
+        P: int,
+        rng: np.random.Generator,
+        hard_neg_prob: float,
+    ) -> np.ndarray:
+        if hard_neg_prob > 0.0 and self._radical_cluster_keys and rng.random() < hard_neg_prob:
+            comp_id = self._radical_cluster_keys[int(rng.integers(0, len(self._radical_cluster_keys)))]
+            cluster = self.radical_clusters[comp_id]
+            n_hard = min(P, len(cluster))
+            if n_hard < len(cluster):
+                hard_picks = rng.choice(cluster, size=n_hard, replace=False)
+            else:
+                hard_picks = cluster.copy()
+                rng.shuffle(hard_picks)
+            if n_hard == P:
+                return hard_picks.astype(np.int32)
+            # Fill remaining slots from active classes not yet chosen
+            used = set(int(x) for x in hard_picks.tolist())
+            rem_mask = np.array([int(c) not in used for c in self.active_classes], dtype=bool)
+            rem_classes = self.active_classes[rem_mask]
+            rem_probs = self.class_probs[rem_mask]
+            rem_probs = rem_probs / rem_probs.sum()
+            rest = rng.choice(rem_classes, size=P - n_hard, replace=False, p=rem_probs)
+            return np.concatenate([hard_picks, rest]).astype(np.int32)
+        return rng.choice(self.active_classes, size=P, replace=False, p=self.class_probs)
+
+    def sample_pk_indices(
+        self,
+        P: int,
+        K: int,
+        rng: np.random.Generator,
+        hard_neg_prob: Optional[float] = None,
+    ) -> np.ndarray:
+        """Sample P classes x K samples: distinct domain_id -> distinct book_id -> unique image_group_id."""
+        p_hard = self.hard_neg_prob if hard_neg_prob is None else float(hard_neg_prob)
+        chosen_classes = self._choose_classes(P, rng, p_hard)
         out = np.empty(P * K, dtype=np.int32)
         pos = 0
         for c in chosen_classes:
-            bdict = self.class_by_book[int(c)]
-            books = list(bdict.keys())
-            if len(books) >= K:
-                sel_books = rng.choice(books, size=K, replace=False)
-                for b in sel_books:
-                    arr = bdict[int(b)]
-                    out[pos] = arr[int(rng.integers(0, len(arr)))]
-                    pos += 1
-            else:
-                # Take 1 from each distinct book first, then fill remainder across books
-                rng.shuffle(books)
-                for b in books:
-                    arr = bdict[b]
-                    out[pos] = arr[int(rng.integers(0, len(arr)))]
-                    pos += 1
-                rem = K - len(books)
-                all_c = np.concatenate(list(bdict.values()))
-                rep = len(all_c) < rem
-                picks = rng.choice(all_c, size=rem, replace=rep)
-                out[pos : pos + rem] = picks
-                pos += rem
+            ddict = self.class_by_domain_book[int(c)]
+            domains = list(ddict.keys())
+            rng.shuffle(domains)
+
+            # Build per-domain shuffled book orders
+            dom_books: Dict[int, List[int]] = {}
+            for dm in domains:
+                bks = list(ddict[dm].keys())
+                rng.shuffle(bks)
+                dom_books[dm] = bks
+
+            picked: List[int] = []
+            used_gids = set()
+
+            def _pick_from_book(arr: np.ndarray) -> Optional[int]:
+                # Prefer an index whose image_group_id hasn't been picked yet
+                order = rng.permutation(len(arr))
+                for oi in order:
+                    cand = int(arr[oi])
+                    g = int(self.image_group_id[cand])
+                    if g not in used_gids:
+                        used_gids.add(g)
+                        return cand
+                return None
+
+            # Pass 1+: round-robin across distinct domains, preferring distinct books within each domain
+            dom_book_cursor = {dm: 0 for dm in domains}
+            made_progress = True
+            while len(picked) < K and made_progress:
+                made_progress = False
+                for dm in domains:
+                    if len(picked) >= K:
+                        break
+                    bks = dom_books[dm]
+                    if not bks:
+                        continue
+                    # Try books starting from cursor so distinct books are exhausted first
+                    found_idx: Optional[int] = None
+                    start = dom_book_cursor[dm]
+                    for step in range(len(bks)):
+                        bi = (start + step) % len(bks)
+                        cand = _pick_from_book(ddict[dm][bks[bi]])
+                        if cand is not None:
+                            found_idx = cand
+                            dom_book_cursor[dm] = (bi + 1) % len(bks)
+                            break
+                    if found_idx is not None:
+                        picked.append(found_idx)
+                        made_progress = True
+
+            # Fallback if fewer than K unique image_group_ids exist for this class
+            if len(picked) < K:
+                all_c = np.concatenate(list(self.class_by_book[int(c)].values()))
+                rem = K - len(picked)
+                extra = rng.choice(all_c, size=rem, replace=len(all_c) < rem)
+                picked.extend(int(x) for x in extra.tolist())
+
+            out[pos : pos + K] = picked
+            pos += K
         return out
 
     def unpack_batch(self, indices: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -377,6 +588,7 @@ class PrefetchPKLoader:
         dual_view: bool = True,
         aug_mode: str = "student",
         seed: int = 42,
+        hard_neg_prob: Optional[float] = None,
     ):
         self.ds = ds
         self.P = P
@@ -385,6 +597,7 @@ class PrefetchPKLoader:
         self.dual_view = dual_view
         self.aug_mode = aug_mode
         self.seed = seed
+        self.hard_neg_prob = hard_neg_prob
 
     def iter_epoch(self, epoch: int):
         q: queue.Queue = queue.Queue(maxsize=4)
@@ -395,7 +608,7 @@ class PrefetchPKLoader:
             for _ in range(self.steps_per_epoch):
                 if stop.is_set():
                     break
-                idx = self.ds.sample_pk_indices(self.P, self.K, rng)
+                idx = self.ds.sample_pk_indices(self.P, self.K, rng, hard_neg_prob=self.hard_neg_prob)
                 m_raw, s_raw = self.ds.unpack_batch(idx)
                 m_stu, s_stu = augment_batch_np(m_raw, s_raw, rng, mode=self.aug_mode)
                 lbl = self.ds.label_id[idx]

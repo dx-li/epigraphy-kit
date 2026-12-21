@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "epigraphy-kit"
-version = "0.19.0"
+version = "0.20.0"
 description = "High-performance Rust + Python Chinese epigraphy toolkit: EPIDX004 training-free dual-aspect index, <1.9 MB pure-Rust EpiNet int8 neural & hybrid retrieval (trained in tinygrad 0.14+), parallel Rayon seal-script ZIP scanner, pure-Rust Zhang-Suen/Guo-Hall skeletonization, FFT ZNCC woodblock scanning, native-pixel ink forensics, red-on-cyan stroke overlays, Wikimedia Commons HD plate fetcher, and CJK IDS structural search."
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -78,6 +78,8 @@ BORDER_TRIM = 2
 MIN_DIM = 12
 CANVAS_SIZE = 64
 CANVAS_PAD = 4
+RESIZE_BIN_THR = 135
+RESIZE_BIN_FALLBACK_THR = 80
 
 
 def _binarize_lum(lum: np.ndarray) -> Optional[np.ndarray]:
@@ -179,9 +181,9 @@ def _mask_to_canvas64_and_skel(mask: np.ndarray) -> Optional[Tuple[np.ndarray, n
     nh = max(1, min(inner, int(round(ch * scale))))
     pil_crop = Image.fromarray((crop.astype(np.uint8) * 255), mode="L")
     resized = np.asarray(pil_crop.resize((nw, nh), resample=Image.BILINEAR), dtype=np.uint8)
-    bin_resized = resized >= 135
+    bin_resized = resized >= RESIZE_BIN_THR
     if int(bin_resized.sum()) < 8:
-        bin_resized = resized >= 80
+        bin_resized = resized >= RESIZE_BIN_FALLBACK_THR
     if int(bin_resized.sum()) < 8:
         return None
 

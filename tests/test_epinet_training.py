@@ -20,6 +20,13 @@ import epinet_data  # noqa: E402
 import epinet_eval  # noqa: E402
 import eval_hybrid_fusion  # noqa: E402
 import export_epinet  # noqa: E402
+import train_epinet  # noqa: E402
+
+try:
+    import tinygrad  # noqa: F401
+    _HAS_TINYGRAD = True
+except ImportError:
+    _HAS_TINYGRAD = False
 
 
 # ---------------------------------------------------------------------------
@@ -361,3 +368,225 @@ def test_epibench_dataset_and_pk_prefetch_loader(tmp_path: Path) -> None:
     # Exactly P=4 distinct classes with K=2 samples each
     uniq, cnts = np.unique(lbl, return_counts=True)
     assert len(uniq) == 4 and np.all(cnts == 2)
+
+
+# ---------------------------------------------------------------------------
+# 4. EpiNet v3 training helpers, hardened RepVGG export & tinygrad checks
+# ---------------------------------------------------------------------------
+def test_train_epinet_v3_defaults_and_schedules(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["train_epinet.py"])
+    args = train_epinet.parse_args()
+    assert args.label_smoothing == pytest.approx(0.01)
+    assert args.w_ids == pytest.approx(0.035)
+    assert args.pool_mode == "quad"
+    assert args.gem_p == pytest.approx(3.0)
+    assert args.supcon_queue == 0
+    assert args.w_ema == pytest.approx(0.0)
+    assert args.w_kd == pytest.approx(0.0)
+    assert args.in_ch is None
+    assert args.sdf_steps is None
+
+    # Proportional margin ramp: max(1, int(epochs * 0.16))
+    assert train_epinet.compute_margin_scale(1, 3, 50) == pytest.approx(0.0)
+    assert train_epinet.compute_margin_scale(3, 3, 50) == pytest.approx(0.0)
+    # 50 * 0.16 = 8 epochs ramp
+    assert train_epinet.compute_margin_scale(7, 3, 50) == pytest.approx(4.0 / 8.0)
+    assert train_epinet.compute_margin_scale(11, 3, 50) == pytest.approx(1.0)
+    assert train_epinet.compute_margin_scale(20, 3, 50) == pytest.approx(1.0)
+    # Small total_epochs clamps ramp >= 1
+    assert train_epinet.compute_margin_scale(2, 1, 4) == pytest.approx(1.0)
+
+    # EMA decay warmup: min(ema_d, (1 + t) / (10 + t))
+    assert train_epinet.compute_ema_decay(0.995, 0) == pytest.approx(0.1)
+    assert train_epinet.compute_ema_decay(0.995, 10) == pytest.approx(11.0 / 20.0)
+    assert train_epinet.compute_ema_decay(0.995, 10000) == pytest.approx(0.995)
+
+
+def test_adamw_param_group_splitting() -> None:
+    class _FakeParam:
+        def __init__(self, shape):
+            self.shape = shape
+
+    named = [
+        ("backbone.stem_c1.weight", _FakeParam((32, 4, 3, 3))),
+        ("backbone.stem_c1.bias", _FakeParam((32,))),
+        ("backbone.stem_n1.weight", _FakeParam((1, 32, 1, 1))),
+        ("backbone.stem_n1.bias", _FakeParam((1, 32, 1, 1))),
+        ("backbone.downsamples.1.0.weight", _FakeParam((1, 32, 1, 1))),
+        ("backbone.downsamples.1.1.weight", _FakeParam((64, 32, 2, 2))),
+        ("backbone.stages.0.0.grn.gamma", _FakeParam((1, 96, 1, 1))),
+        ("backbone.stages.0.0.grn.beta", _FakeParam((1, 96, 1, 1))),
+        ("backbone.blocks.0.norm.weight", _FakeParam((32,))),
+        ("neck.fc.weight", _FakeParam((128, 2560))),
+        ("neck.bn.weight", _FakeParam((1, 128))),
+        ("neck.bn.bias", _FakeParam((1, 128))),
+        ("arc_head.weight", _FakeParam((25790, 128))),
+        ("ids_head.ids_fc.weight", _FakeParam((512, 128))),
+        ("ids_head.ids_fc.bias", _FakeParam((512,))),
+    ]
+    decay, nodecay = train_epinet.split_adamw_param_groups(named)
+    decay_names = {n for n, p in named if p in decay}
+    nodecay_names = {n for n, p in named if p in nodecay}
+    assert decay_names == {
+        "backbone.stem_c1.weight",
+        "backbone.downsamples.1.1.weight",
+        "neck.fc.weight",
+        "ids_head.ids_fc.weight",
+    }
+    assert "arc_head.weight" in nodecay_names
+    assert "backbone.downsamples.1.0.weight" in nodecay_names
+    assert "backbone.stages.0.0.grn.gamma" in nodecay_names
+    assert "neck.bn.weight" in nodecay_names
+    assert len(decay) + len(nodecay) == len(named)
+
+
+def test_embedding_queue_ring_buffer() -> None:
+    q = train_epinet.EmbeddingQueue(capacity=5, dim=3)
+    assert np.all(q.labels == -1)
+    assert q.filled == 0
+
+    e1 = np.ones((3, 3), dtype=np.float32) * np.arange(1, 4, dtype=np.float32)[:, None]
+    q.enqueue(e1, np.array([10, 11, 12], dtype=np.int32), np.array([0, 1, 2], dtype=np.int32), np.array([100, 101, 102], dtype=np.int32))
+    assert q.filled == 3
+    np.testing.assert_array_equal(q.labels, [10, 11, 12, -1, -1])
+
+    # Wrap-around enqueue of 4 items (overwrites slots 3, 4, 0, 1)
+    e2 = np.ones((4, 3), dtype=np.float32) * 9.0
+    q.enqueue(e2, np.array([20, 21, 22, 23], dtype=np.int32), np.array([3, 3, 3, 3], dtype=np.int32), np.array([200, 201, 202, 203], dtype=np.int32))
+    assert q.filled == 5
+    np.testing.assert_array_equal(q.labels, [22, 23, 12, 20, 21])
+
+    # Overflow enqueue (n >= capacity) keeps last `capacity` entries
+    e3 = np.zeros((7, 3), dtype=np.float32)
+    q.enqueue(e3, np.arange(7, dtype=np.int32), np.zeros(7, dtype=np.int32), np.zeros(7, dtype=np.int32))
+    assert q.filled == 5
+    np.testing.assert_array_equal(q.labels, [2, 3, 4, 5, 6])
+
+
+def test_load_teacher_embeddings(tmp_path: Path) -> None:
+    raw = np.array([[3.0, 4.0], [0.0, 5.0]], dtype=np.float32)
+    p = tmp_path / "teacher.npz"
+    np.savez_compressed(p, train_emb=raw)
+    loaded = train_epinet.load_teacher_embeddings(str(p))
+    assert loaded.shape == (2, 2)
+    np.testing.assert_allclose(np.linalg.norm(loaded, axis=1), 1.0, atol=1e-6)
+    np.testing.assert_allclose(loaded[0], [0.6, 0.8], atol=1e-6)
+
+    p_bad = tmp_path / "bad.npz"
+    np.savez_compressed(p_bad, unrelated=raw)
+    with pytest.raises(KeyError):
+        train_epinet.load_teacher_embeddings(str(p_bad))
+
+
+def test_repvgg_fold_hardened_guards() -> None:
+    rng = np.random.default_rng(17)
+    w3 = rng.standard_normal((4, 4, 3, 3)).astype(np.float32) * 0.1
+    b3 = np.zeros((4,), dtype=np.float32)
+    w1 = rng.standard_normal((4, 4, 1, 1)).astype(np.float32) * 0.1
+    sd = {
+        "backbone.blocks.0.rbr_3x3.weight": w3,
+        "backbone.blocks.0.rbr_3x3.bias": b3,
+        "backbone.blocks.0.rbr_1x1.weight": w1,
+    }
+    # Explicit has_id_map overrides blocks.0 default
+    folded_id = export_epinet.fold_repvgg_state_dict(sd, has_id_map={"backbone.blocks.0": True})
+    folded_noid = export_epinet.fold_repvgg_state_dict(sd, has_id_map={"backbone.blocks.0": False})
+    diff = folded_id["backbone.blocks.0.conv3x3.weight"] - folded_noid["backbone.blocks.0.conv3x3.weight"]
+    expected = np.zeros_like(diff)
+    for c in range(4):
+        expected[c, c, 1, 1] = 1.0
+    np.testing.assert_allclose(diff, expected, atol=1e-6)
+
+    # Embedded tensor flag works and is stripped from folded output
+    sd_flag = dict(sd)
+    sd_flag["backbone.blocks.0.has_id"] = np.array([1], dtype=np.uint8)
+    folded_flag = export_epinet.fold_repvgg_state_dict(sd_flag)
+    assert "backbone.blocks.0.has_id" not in folded_flag
+    np.testing.assert_allclose(
+        folded_flag["backbone.blocks.0.conv3x3.weight"],
+        folded_id["backbone.blocks.0.conv3x3.weight"],
+        atol=1e-6,
+    )
+
+    # Shape guard catches mismatched 1x1 weight or invalid has_id=True when c_out != c_in
+    with pytest.raises(ValueError, match="1x1"):
+        export_epinet.fold_repvgg_state_dict({
+            "b.rbr_3x3.weight": w3,
+            "b.rbr_3x3.bias": b3,
+            "b.rbr_1x1.weight": np.zeros((4, 3, 1, 1), dtype=np.float32),
+        })
+    with pytest.raises(ValueError, match="c_out==c_in"):
+        export_epinet.fold_repvgg_state_dict(
+            {
+                "b.rbr_3x3.weight": np.zeros((8, 4, 3, 3), dtype=np.float32),
+                "b.rbr_3x3.bias": np.zeros((8,), dtype=np.float32),
+                "b.rbr_1x1.weight": np.zeros((8, 4, 1, 1), dtype=np.float32),
+            },
+            has_id_map={"b": True},
+        )
+
+
+def test_epinet_models_static_v3_checks() -> None:
+    src = (TRAINING_DIR / "epinet_models.py").read_text()
+    # Confirm MRL 64-d ::self.K slice bug is removed
+    assert ":: self.K" not in src and "::self.K" not in src
+    # Confirm hidden * 0.10 magic factor is removed from AuxiliaryIDSHead
+    assert "ids_loss = (loss_pos + loss_neg).sum(axis=1).mean()\n" in src
+    assert "mean() * 0.10" not in src
+    # Confirm v3 APIs are present
+    for sym in (
+        "def build_6ch_geometric_input(",
+        "def gem_pool2d(",
+        "def ema_cosine_distill_loss(",
+        "def rkd_kl_distill_loss(",
+        'pool_mode: str = "quad"',
+        "queue_emb: Optional[Tensor] = None",
+    ):
+        assert sym in src, f"Missing expected v3 symbol: {sym}"
+
+
+@pytest.mark.skipif(not _HAS_TINYGRAD, reason="tinygrad not installed")
+def test_tinygrad_epinet_v3_modules() -> None:
+    from tinygrad import Tensor, dtypes
+    import epinet_models
+
+    # 1. SubCenterArcFaceHead MRL 64-d must use ALL K sub-centers
+    head = epinet_models.SubCenterArcFaceHead(emb_dim=128, num_classes=4, K=2, scale=10.0, margin=0.0)
+    w = np.zeros((8, 128), dtype=np.float32)
+    w[0, 0] = 1.0  # class 0 sub-center 0
+    w[1, 1] = 1.0  # class 0 sub-center 1 (higher cosine!)
+    w[2, 2] = 1.0
+    head.weight = Tensor(w)
+    emb = np.zeros((1, 128), dtype=np.float32)
+    emb[0, 1] = 1.0
+    lbl = Tensor([0], dtype=dtypes.int32)
+    loss_a = float(head.logits_and_loss(Tensor(emb), lbl, mrl_dim=64, label_smoothing=0.0).numpy())
+    assert loss_a < 0.05  # matched sub-center 1!
+
+    # 2. 4-ch & 6-ch geometric inputs
+    m = Tensor(np.zeros((2, 1, 64, 64), dtype=np.float32))
+    s = Tensor(np.zeros((2, 1, 64, 64), dtype=np.float32))
+    assert epinet_models.build_4ch_geometric_input(m, s).shape == (2, 4, 64, 64)
+    assert epinet_models.build_6ch_geometric_input(m, s).shape == (2, 6, 64, 64)
+
+    # 3. QuadrantGeMNeck pool modes
+    feat4 = Tensor.randn(2, 16, 4, 4)
+    feat6 = Tensor.randn(2, 16, 6, 6)
+    for mode in ("quad", "pyramid", "pyramid_gem"):
+        neck = epinet_models.QuadrantGeMNeck(16, emb_dim=32, pool_mode=mode)
+        assert neck(feat4, training=False).shape == (2, 32)
+        assert neck(feat6, training=False).shape == (2, 32)
+
+    # 4. SupCon queue & distillation losses
+    e_norm = epinet_models.l2_norm(Tensor.randn(4, 16))
+    lbls = Tensor([0, 0, 1, 1], dtype=dtypes.int32)
+    bks = Tensor([0, 1, 0, 1], dtype=dtypes.int32)
+    grps = Tensor([0, 1, 2, 3], dtype=dtypes.int32)
+    q_e = epinet_models.l2_norm(Tensor.randn(6, 16))
+    q_l = Tensor([0, 1, -1, -1, -1, -1], dtype=dtypes.int32)
+    q_b = Tensor([2, 2, -1, -1, -1, -1], dtype=dtypes.int32)
+    q_g = Tensor([10, 11, -1, -1, -1, -1], dtype=dtypes.int32)
+    sc = epinet_models.cross_book_supcon_loss(e_norm, lbls, bks, grps, queue_emb=q_e, queue_labels=q_l, queue_books=q_b, queue_groups=q_g)
+    assert np.isfinite(float(sc.numpy()))
+    assert float(epinet_models.ema_cosine_distill_loss(e_norm, e_norm).numpy()) == pytest.approx(0.0, abs=1e-5)
+    assert float(epinet_models.rkd_kl_distill_loss(e_norm, e_norm).numpy()) == pytest.approx(0.0, abs=1e-4)

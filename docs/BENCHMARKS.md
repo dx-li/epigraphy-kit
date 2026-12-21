@@ -1,10 +1,47 @@
-# `epigraphy-kit` Benchmarks (`v0.15.0`–`v0.19.0`): Model-Free `EPIDX004` vs. Multi-Era Tiny Neural `EpiNet v2` (`tinygrad`) vs. Hybrid Fusion
+# `epigraphy-kit` Benchmarks (`v0.15.0`–`v0.20.0`): Model-Free `EPIDX004` vs. Tiny Neural `EpiNet v2` / `EpiFourierIDSLoop` vs. Hybrid Fusion
 
-This report formalizes the **training-free `EPIDX004`** dual-aspect retrieval engine (`v0.16.0`–`v0.17.1`), the **`v0.18.0` seal-only `EpiNet v1`** baseline, and the **`v0.19.0` multi-era `EpiNet v2`** encoders (`< 1.9 MB int8`, trained in `tinygrad 0.14+` on `257,967` permissive multi-era ancient Chinese glyphs and deployed inside pure-Rust `epigraphy-rs`) + **Hybrid `EPIDX004 + EpiNet`** fusion, documenting reproducible zero-leakage evaluations on **EpiBench**—constructed strictly from the public [ROIS-DS CODH *Tensho* Dataset](https://codh.rois.ac.jp/tensho/).
+This report formalizes the **training-free `EPIDX004`** dual-aspect retrieval engine (`v0.16.0`–`v0.17.1`), the **`v0.18.0` seal-only `EpiNet v1`** baseline, the **`v0.19.0` multi-era `EpiNet v2`** encoders (`< 1.9 MB int8`, trained in `tinygrad 0.14+`), and the **`v0.20.0` `EpiFourierIDSLoop` 3-model diverse ensemble** (`65.00% CB600 R@1`, `p = 0.0048`) + retrieval/reranking ablations on strictly zero-leakage **EpiBench** ([ROIS-DS CODH *Tensho* Dataset](https://codh.rois.ac.jp/tensho/)).
 
 ---
 
-## 0. `v0.19.0` Headline (`EpiNet v2` Multi-Era): Model-Free (`EPIDX004`) vs. `EpiNet v1` vs. `EpiNet v2` vs. Hybrid
+## 0. `v0.20.0` Headline (`EpiFourierIDSLoop` + 3-Model Diverse Ensemble)
+
+Adding the non-CNN looped spectral/IDS encoder **`EpiFourierIDSLoop`** (`1.37M` params, `n_loops=3`, `in_ch=6`, trained on CODH-only `132K` glyphs) to the `v0.19.0` CNN pair (`RepVGG-Tiny` + `ConvNeXtV2-Micro`) yields a **statistically significant `+2.50 pp R@1` gain on `CB600 geo_tta`** under strict leave-one-book-out (LOBO) CV across `TE00002`, `TE00004`, and `TE00005` (`12,895` common zero-leakage headwords, `10,000`-resample paired bootstrap 95% CIs and permutation `p`-values):
+
+### 0.0a Table — `v0.20.0` 2-Model vs. 3-Model Ensemble (Zero-Leakage LOBO CV)
+
+| Split / Configuration | Baseline (`v2` 2-Model) | 3-Model (`v2 + EpiFourierIDSLoop`) | ΔR@1 / ΔMRR [95% CI] | Permutation `p`-val |
+| --- | ---: | ---: | --- | ---: |
+| **`CB600 geo_tta` (`v6_ep25_T3`, `w6=0.35` unanimous)** | `62.50%` / `0.7241` | **`65.00%` / `0.7369`** | **`+2.50 pp` `[+1.00, +4.17]` / `+0.0128` `[+0.0038, +0.0220]`** | **`0.0048` / `0.0053`** |
+| `CB600 geo_tta` (`v6_ep10_T3`, `w6={0.35,0.35,0.30}`) | `62.50%` / `0.7241` | `64.17%` / `0.7331` | `+1.67 pp` / `+0.0090` `[+0.0003, +0.0181]` | `0.0770` / `0.0436` |
+| `CB600 raw` (`v6_ep25_T3`, `w6=0.15`, no TTA) | `62.50%` / `0.7246` | **`63.50%` / `0.7296`** | `+1.00 pp` / `+0.0050` | — |
+| `PD300 raw` (`v6_ep25_T3`, LOBO — *CODH-only caveat*) | `38.00%` / `0.4577` | `36.67%` / `0.4519` | `-1.33 pp` `[-3.00, 0.00]` / `-0.0058` `[-0.0147, +0.0024]` | `0.2142` / `0.1920` (n.s.) |
+| `PD300 geo_tta` (`v6_ep10_T4`, LOBO — *CODH-only caveat*) | `37.33%` / `0.4477` | `37.33%` / `0.4481` | `0.00 pp` `[-1.00, +1.00]` / `+0.0004` `[-0.0053, +0.0060]` | `1.0000` / `0.8857` (n.s.) |
+
+> **Honest `PD300` Caveat:** `v6` (`EpiFourierIDSLoop`) was trained strictly on CODH-only `132K` (not yet on the multi-era `epibench_train64_multiera_v3.npz` corpus), so its standalone `PD300` (`21.67% R@1 / 0.2918 MRR`) is weaker than multi-era `v2` (`34.67%–37.00%`). On `CB600` cross-book transfer, however, its architectural diversity produces a strong, unanimous LOBO gain (`+2.50 pp R@1`, `20W / 5L`, `p = 0.0048`).
+
+### 0.0b Controlled 5-Epoch Architecture Tournament (`in_ch=6`, `cosface`, `Val-A` held out)
+
+| Arch | Params | Time | `img/s` | Val-A `R@1 / R@5 / MRR` | CB600 `raw` | CB600 `CSLS+EB` | PD300 `raw` | PD300 `CSLS+EB` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`fourier_ids`** *(winner)* | **1.38M** | **27.7m** | 164 | **21.90% / 39.94% / 0.3047** | **21.17% (0.2981)** | **22.67% (0.3174)** | **3.67% (0.0728)** | **4.00% (0.0829)** |
+| `fourier` | 1.04M | 28.8m | 162 | 6.41% / 15.03% / 0.1103 | 6.67% (0.1195) | 8.50% (0.1344) | 1.33% (0.0311) | 2.33% (0.0392) |
+| `ids_comp` | 1.30M | 18.4m | 340 | 6.41% / 15.33% / 0.1115 | 8.00% (0.1230) | 7.17% (0.1176) | 0.33% (0.0219) | 1.00% (0.0253) |
+| `epinet_v4` | 1.82M | 43.2m | 147 | 2.92% / 8.10% / 0.0601 | 3.83% (0.0729) | 2.83% (`colbert` 4.00%) | 1.33% (0.0245) | 1.33% (0.0240) |
+
+- **Test-Time Looping Gain (`EpiFourierIDSLoop` `best_encoder`, `T=1 → T=3`):** `CB600`: `51.67% (0.6105) → 52.33% (0.6345)` (`+0.66 pp R@1 / +0.0240 MRR`); `PD300`: `18.33% (0.2578) → 21.33% (0.2935)` (**`+3.00 pp R@1 / +0.0357 MRR`**).
+
+### 0.0c Zero-Retraining `v2` Retrieval, PPR & Morphological TTA Ablations (`133,879` Gallery / 50 Books)
+
+- **Best `CB600` zero-retraining:** Weighted 2-model ensemble LOBO (`w_cnx=0.60` unanimous on all 3 folds, `CSLS(4096) + FairEB`) reaches **`63.83% R@1 / 84.50% R@5 / 89.00% R@10 / 91.00% R@20 / 92.67% R@50 / 0.7334 MRR`** (up from `60.17% / 0.7045` single `ConvNeXtV2` raw).
+- **Best `PD300` zero-retraining:** 2-model ensemble (`w_cnx=0.50`) + `dilate1` + `CSLS(4096)` + `FairEB` + **mutual-kNN PPR diffusion** reaches **`39.33% R@1 / 53.67% R@5 / 63.33% R@20 / 67.33% R@50 / 0.4645 MRR`** (vs. `38.67% / 0.4634` without `dilate1` and `35.00% / 0.4298` single `ConvNeXtV2` raw).
+- **Quantization parity (`ConvNeXtV2`, `CSLS+EB`):** `absmax int8`, `Hadamard int8`, and `affine uint8` all achieve identical R@1 (`63.00%` CB600, `37.33%` PD300; MRR `0.7250 / 0.7244 / 0.7247` and `0.4463 / 0.4463 / 0.4462`).
+- **Stage-2 raw-pixel pairwise reranker (`rerank_pairwise.py`):** LOBO CV selected `w=0.00` on both splits (raw pixel Dice/Chamfer does not beat learned cross-edition bi-encoder invariance).
+- **Failure-mode breakdown (`2-Model Ens w=0.50 + CSLS + FairEB`):** `84.67%` of `CB600` is already in Top-5 (`63.67%` rank 1, **`21.00%` at ranks 2–5**, only `5.50%` `>200`). Biggest remaining cliffs are **rare headwords** (`1 book`: `15.0%` CB600 / `0.0%` PD300 vs `>10 books`: `76.9% R@1 / 100% R@5` CB600) and **low-ink thin strokes** (`low`: `55.72%` vs `high`: `72.86%` CB600, `+17.1 pp`; `low`: `26.00%` vs `high`: `62.63%` PD300, **`+36.6 pp`**).
+
+---
+
+## 0a. `v0.19.0` Headline (`EpiNet v2` Multi-Era): Model-Free (`EPIDX004`) vs. `EpiNet v1` vs. `EpiNet v2` vs. Hybrid
 
 Building on `v0.18.0`, **`v0.19.0` (`EpiNet v2`)** keeps the **exact same `< 1.9 MB int8` architectures and CPU latency** (`1.50 MB` folded `RepVGG-Tiny` at `5.48 ms/glyph`; `1.87 MB` `ConvNeXtV2-Micro` at `7.81 ms/glyph`), while scaling training to a **100% permissive 257,967-glyph Multi-Era Ancient Chinese Epigraphy Corpus** (`133,879` base CODH 46-book woodblocks + `13,390` extra CODH volumes `TE00015/16/18` + `80,085` CC0/CC-BY ancient SVGs from `zhouyongh/hanzi-glyphs` spanning Oracle Bone 甲骨文, Bronze 金文, Archaic Guwen 古文, Chu Script 楚簡, Qin Slips 秦簡, Small Seal 小篆, Clerical 隸書 + `30,613` Apache-2.0 excavated Warring States Chu bamboo slip crops from `chen-yingfa/CHUBS`), paired with **Unicode `Unihan_Variants` canonicalization** (`6,822` variant clusters, `16,903` classes, `1,018` CJKVI IDS components) and **curved-vessel barrel-warp / glaze skip-band augmentations**.
 

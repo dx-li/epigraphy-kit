@@ -11,7 +11,7 @@
 [![Hugging Face Space](https://img.shields.io/badge/%F0%9F%A4%97%20%E5%9C%A8%E7%BA%BF%E6%BC%94%E7%A4%BA-dxl01%2Fepigraphy--kit-emerald.svg)](https://huggingface.co/spaces/dxl01/epigraphy-kit)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-> **`v0.19.0` (`EpiNet v2`) 亮点：** 在严格留出的 `EpiBench-CrossBook-600`（`133,879` 零重叠底库）上，`1.50 MB` `RepVGG-Tiny` + `1.87 MB` `ConvNeXtV2-Micro` 集成及混合检索将 Top-1 准确率由零权重 `EPIDX004` 的 `40.00%` 提升至 **`62.67%`（混合 `63.33%` / Top-20 `91.50%` / MRR `0.7257`）**；在物理退化 `PhysDeg-300` 上提升 **3.47 倍**（`11.33% → 39.33% R@1` / `0.4723 MRR`）。预构建的 13.4 万刻本篆书索引与 **25.8 万多时代（甲骨文/金文/楚简/古文/秦简/小篆/隶书）`EPIN0001` 索引** 已发布至 [Hugging Face `dxl01/epinet`](https://huggingface.co/dxl01/epinet)，并可在浏览器端免后端直接体验：[在线演示 Space](https://huggingface.co/spaces/dxl01/epigraphy-kit)。
+> **`v0.20.0` (`EpiFourierIDSLoop` + 三模型异构集成) 亮点：** 在 `v0.19.0` 双 CNN（`1.50 MB` `RepVGG-Tiny` + `1.87 MB` `ConvNeXtV2-Micro`）基础上加入非卷积循环频谱/IDS 编码器 **`EpiFourierIDSLoop`**（`1.37M` 参数，`n_loops=3`），在严格零泄漏 `EpiBench-CrossBook-600`（`geo_tta`，三折 LOBO CV 一致选择 `w6=0.35`）上将 Top-1 准确率由 **`62.50%` 提升至 `65.00%`（`+2.50 pp`，MRR `0.7369`，`p = 0.0048`）**；免重训检索增强（`CSLS(4096) + FairEB + PPR`）在 `PD300` 上达到 **`39.33% R@1 / 0.4645 MRR`**（`dilate1`）。完整置信区间及 `v6`（CODH-only `132K`）`PD300` 说明见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。预构建多时代 `EPIN0001` 索引已发布至 [Hugging Face `dxl01/epinet`](https://huggingface.co/dxl01/epinet)，并可在浏览器端免后端体验：[在线演示 Space](https://huggingface.co/spaces/dxl01/epigraphy-kit)。
 
 ---
 

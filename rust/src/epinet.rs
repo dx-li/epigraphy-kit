@@ -30,10 +30,11 @@ pub const DEFAULT_NEURAL_WEIGHT: f32 = 0.78;
 /// Default consensus boost weight for neural CSLS Fair Empirical-Bayes multi-book consensus.
 pub const DEFAULT_NEURAL_CONSENSUS_WEIGHT: f32 = 0.035;
 
-const CSLS_ANCHOR_COUNT: usize = 1024;
+const CSLS_ANCHOR_COUNT: usize = 4096;
 const CSLS_TOP_K: usize = 10;
 const CSLS_CANDIDATE_POOL: usize = 2000;
 const NEURAL_RERANK_POOL: usize = 500;
+const CSLS_ANCHOR_SEED: u64 = 42;
 
 /// Supported EpiNet backbone architectures (auto-detected from safetensors keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1281,6 +1282,31 @@ pub fn quantize_embedding_i8(emb: &[f32; EPINET_EMBED_DIM]) -> (f32, [i8; EPINET
     (scale, q)
 }
 
+/// Compute exact inverse L2 norm (`1 / ||q||_2`) for each quantized `i8` embedding row so
+/// dot products have zero post-dequantization norm bias (since `scale` cancels out).
+#[inline]
+pub fn compute_i8_inv_norms(embs_q: &[i8], dim: usize) -> Vec<f32> {
+    if dim == 0 {
+        return Vec::new();
+    }
+    let n = embs_q.len() / dim;
+    let mut inv_norms = Vec::with_capacity(n);
+    for i in 0..n {
+        let row = &embs_q[i * dim..(i + 1) * dim];
+        let mut norm_sq = 0i32;
+        for &v in row {
+            let x = v as i32;
+            norm_sq += x * x;
+        }
+        inv_norms.push(if norm_sq > 0 {
+            1.0 / (norm_sq as f32).sqrt()
+        } else {
+            0.0
+        });
+    }
+    inv_norms
+}
+
 /// Compact in-memory representation of a `.epin` (`EPIN0001`) neural embedding sidecar index.
 #[derive(Clone, Debug)]
 pub struct EpiNetIndex {
@@ -1290,6 +1316,8 @@ pub struct EpiNetIndex {
     pub codepoint: Vec<u32>,
     pub book_idx: Vec<u16>,
     pub scales: Vec<f32>,
+    /// Precomputed exact `1 / ||emb_q||_2` per entry (runtime-only, not stored in `EPIN0001`).
+    pub inv_norms: Vec<f32>,
     /// Contiguous `N * dim` symmetric absmax `i8` embeddings (`128 B` per glyph when `dim = 128`).
     pub embs_q: Vec<i8>,
     /// `(book_id, book_name)` string table matching `.epidx`.
@@ -1316,6 +1344,15 @@ impl EpiNetIndex {
     pub fn emb_slice(&self, idx: usize) -> &[i8] {
         let off = idx * self.dim;
         &self.embs_q[off..off + self.dim]
+    }
+
+    /// Return exact inverse L2 norm for quantized entry `idx` (zero-bias cosine multiplier).
+    #[inline]
+    pub fn inv_norm(&self, idx: usize) -> f32 {
+        self.inv_norms
+            .get(idx)
+            .copied()
+            .unwrap_or_else(|| self.scales[idx])
     }
 
     /// Fixed on-disk byte size per entry (`4 + 2 + 4 + dim` = 138 bytes when `dim = 128`).
@@ -1448,6 +1485,8 @@ impl EpiNetIndex {
             }
         }
 
+        let inv_norms = compute_i8_inv_norms(&embs_q, dim);
+
         Ok(Self {
             dim,
             arch,
@@ -1455,6 +1494,7 @@ impl EpiNetIndex {
             codepoint,
             book_idx,
             scales,
+            inv_norms,
             embs_q,
             books,
         })
@@ -1717,6 +1757,8 @@ pub fn build_neural_index(
         embs_q.extend_from_slice(&item.emb_q);
     }
 
+    let inv_norms = compute_i8_inv_norms(&embs_q, EPINET_EMBED_DIM);
+
     let index = EpiNetIndex {
         dim: EPINET_EMBED_DIM,
         arch: model.arch(),
@@ -1724,6 +1766,7 @@ pub fn build_neural_index(
         codepoint,
         book_idx,
         scales,
+        inv_norms,
         embs_q,
         books,
     };
@@ -1844,11 +1887,41 @@ fn neural_group_cp(cp: u32, merge_variants: bool) -> u32 {
     }
 }
 
-/// Precomputed active subset + deterministic CSLS anchor set for fast repeated neural queries.
+/// Deterministic SplitMix64 PRNG for reproducible random CSLS anchor sampling.
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Sample up to `k` distinct elements from `items` uniformly without replacement using a
+/// deterministic seeded PRNG (Fisher-Yates partial shuffle).
+fn sample_random_anchors(items: &[usize], k: usize, seed: u64) -> Vec<usize> {
+    if items.len() <= k {
+        return items.to_vec();
+    }
+    let mut pool = items.to_vec();
+    let n = pool.len();
+    let mut rng = seed;
+    for i in 0..k {
+        let j = i + (splitmix64_next(&mut rng) as usize % (n - i));
+        pool.swap(i, j);
+    }
+    pool.truncate(k);
+    pool
+}
+
+/// Precomputed active subset, deterministic random CSLS anchors, and cached per-entry hubness
+/// (`g_hub`) for fast repeated neural queries without per-query O(pool * anchors * D) recomputation.
 pub struct NeuralSearchContext<'a> {
     pub index: &'a EpiNetIndex,
     pub active_indices: Vec<usize>,
     pub anchors: Vec<usize>,
+    /// Cached CSLS hubness `r_T(g)` aligned 1:1 with `active_indices`.
+    pub g_hub: Vec<f32>,
     pub total_books_by_cp: HashMap<u32, usize>,
 }
 
@@ -1899,20 +1972,33 @@ impl<'a> NeuralSearchContext<'a> {
         let total_books_by_cp: HashMap<u32, usize> =
             cp_books.into_iter().map(|(k, v)| (k, v.len())).collect();
 
-        // Deterministic strided anchor subset for fast O(pool * anchors) CSLS hubness
-        let anchors = if active_indices.len() <= CSLS_ANCHOR_COUNT {
-            active_indices.clone()
+        // Deterministic seeded random anchor subset (up to 4096, matching Python)
+        // avoids correlation from striding over a (book_id, codepoint, member)-sorted gallery.
+        let anchors = sample_random_anchors(&active_indices, CSLS_ANCHOR_COUNT, CSLS_ANCHOR_SEED);
+
+        // Precompute & cache per-entry CSLS hubness once at build time.
+        let g_hub: Vec<f32> = if anchors.len() >= 2 {
+            let idx_slice = &[index];
+            if active_indices.len() >= 1024 {
+                active_indices
+                    .par_iter()
+                    .map(|&eidx| compute_csls_hubness_aligned(idx_slice, eidx, &anchors))
+                    .collect()
+            } else {
+                active_indices
+                    .iter()
+                    .map(|&eidx| compute_csls_hubness_aligned(idx_slice, eidx, &anchors))
+                    .collect()
+            }
         } else {
-            let n = active_indices.len();
-            (0..CSLS_ANCHOR_COUNT)
-                .map(|j| active_indices[(j * n) / CSLS_ANCHOR_COUNT])
-                .collect()
+            vec![0.0f32; active_indices.len()]
         };
 
         Self {
             index,
             active_indices,
             anchors,
+            g_hub,
             total_books_by_cp,
         }
     }
@@ -1939,7 +2025,7 @@ fn compute_csls_hubness_aligned(
         let mut sim = 0.0f32;
         for idx in indices {
             let d = dot_i8_i8(idx.emb_slice(eidx), idx.emb_slice(aidx)) as f32;
-            sim += d * idx.scales[eidx] * idx.scales[aidx];
+            sim += d * idx.inv_norm(eidx) * idx.inv_norm(aidx);
         }
         sim *= inv_m;
 
@@ -2011,6 +2097,7 @@ pub fn query_neural_aligned(
     let n_views = per_model_query_embs[0].len();
 
     // Stage 1: Full gallery cosine scan (mean across aligned models, max across orig/mirror views)
+    // Uses precomputed exact i8 inv_norm so quantized dot products have zero norm bias.
     let score_entry = |&eidx: &usize| -> (f32, bool) {
         let mut best_cos = f32::NEG_INFINITY;
         let mut best_mir = false;
@@ -2019,7 +2106,7 @@ pub fn query_neural_aligned(
             for m in 0..n_models {
                 let idx = indices[m];
                 let q = &per_model_query_embs[m][v].0;
-                sum += dot_f32_i8(q, idx.emb_slice(eidx), idx.scales[eidx]);
+                sum += dot_f32_i8(q, idx.emb_slice(eidx), idx.inv_norm(eidx));
             }
             let c = sum * inv_m;
             if c > best_cos {
@@ -2037,40 +2124,69 @@ pub fn query_neural_aligned(
     };
 
     let n_active = ctx.active_indices.len();
-    let csls_m = CSLS_CANDIDATE_POOL.max(cfg.top_k * 2).min(n_active);
-    let mut pool_pos: Vec<usize> = (0..n_active).collect();
-    if csls_m < n_active {
-        pool_pos.select_nth_unstable_by(csls_m, |&a, &b| {
-            raw_cos[b]
-                .0
-                .total_cmp(&raw_cos[a].0)
-                .then_with(|| ctx.active_indices[a].cmp(&ctx.active_indices[b]))
-        });
-        pool_pos.truncate(csls_m);
-    }
+    let use_cached_hub = cfg.use_csls
+        && indices.len() == 1
+        && ctx.anchors.len() >= 2
+        && ctx.g_hub.len() == n_active;
 
-    // Stage 2: CSLS hubness penalization over Top-csls_m candidates
-    let mut scored_pool: Vec<(usize, f32, f32, bool)> = if cfg.use_csls && ctx.anchors.len() >= 2 {
-        let csls_one = |&pos: &usize| -> (usize, f32, f32, bool) {
-            let eidx = ctx.active_indices[pos];
-            let (cos_s, mir) = raw_cos[pos];
-            let hub = compute_csls_hubness_aligned(indices, eidx, &ctx.anchors);
-            (eidx, 2.0 * cos_s - hub, cos_s, mir)
-        };
-        if parallel_inner {
-            pool_pos.par_iter().map(csls_one).collect()
-        } else {
-            pool_pos.iter().map(csls_one).collect()
+    // Stage 2: CSLS hubness penalization.
+    // Single-model path applies cached g_hub over the ENTIRE active gallery (O(1) per entry,
+    // matching Python eval parity). Multi-model aligned path computes joint hubness on top-M pool.
+    let mut scored_pool: Vec<(usize, f32, f32, bool)> = if use_cached_hub {
+        let rerank_m = NEURAL_RERANK_POOL.max(cfg.top_k).min(n_active);
+        let mut all_pos: Vec<usize> = (0..n_active).collect();
+        let csls_score = |pos: usize| -> f32 { 2.0 * raw_cos[pos].0 - ctx.g_hub[pos] };
+        if rerank_m < n_active {
+            all_pos.select_nth_unstable_by(rerank_m, |&a, &b| {
+                csls_score(b)
+                    .total_cmp(&csls_score(a))
+                    .then_with(|| ctx.active_indices[a].cmp(&ctx.active_indices[b]))
+            });
+            all_pos.truncate(rerank_m);
         }
-    } else {
-        pool_pos
-            .iter()
-            .map(|&pos| {
+        all_pos
+            .into_iter()
+            .map(|pos| {
                 let eidx = ctx.active_indices[pos];
                 let (cos_s, mir) = raw_cos[pos];
-                (eidx, cos_s, cos_s, mir)
+                (eidx, 2.0 * cos_s - ctx.g_hub[pos], cos_s, mir)
             })
             .collect()
+    } else {
+        let csls_m = CSLS_CANDIDATE_POOL.max(cfg.top_k * 2).min(n_active);
+        let mut pool_pos: Vec<usize> = (0..n_active).collect();
+        if csls_m < n_active {
+            pool_pos.select_nth_unstable_by(csls_m, |&a, &b| {
+                raw_cos[b]
+                    .0
+                    .total_cmp(&raw_cos[a].0)
+                    .then_with(|| ctx.active_indices[a].cmp(&ctx.active_indices[b]))
+            });
+            pool_pos.truncate(csls_m);
+        }
+
+        if cfg.use_csls && ctx.anchors.len() >= 2 {
+            let csls_one = |&pos: &usize| -> (usize, f32, f32, bool) {
+                let eidx = ctx.active_indices[pos];
+                let (cos_s, mir) = raw_cos[pos];
+                let hub = compute_csls_hubness_aligned(indices, eidx, &ctx.anchors);
+                (eidx, 2.0 * cos_s - hub, cos_s, mir)
+            };
+            if parallel_inner {
+                pool_pos.par_iter().map(csls_one).collect()
+            } else {
+                pool_pos.iter().map(csls_one).collect()
+            }
+        } else {
+            pool_pos
+                .iter()
+                .map(|&pos| {
+                    let eidx = ctx.active_indices[pos];
+                    let (cos_s, mir) = raw_cos[pos];
+                    (eidx, cos_s, cos_s, mir)
+                })
+                .collect()
+        }
     };
 
     scored_pool.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2312,6 +2428,112 @@ pub fn embed_query_masks(
     out
 }
 
+/// Apply a gentle centered rotation (`angle_deg`) and horizontal aspect scaling (`aspect_x`)
+/// to a binary mask using bilinear interpolation (threshold `>= 0.5`).
+fn transform_mask_gentle(mask: &BinaryMask, angle_deg: f32, aspect_x: f32) -> BinaryMask {
+    if angle_deg.abs() < 1e-4 && (aspect_x - 1.0).abs() < 1e-4 {
+        return mask.clone();
+    }
+    let w = mask.width;
+    let h = mask.height;
+    if w == 0 || h == 0 {
+        return mask.clone();
+    }
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let inv_ax = 1.0 / aspect_x.max(0.25);
+    let cx = (w as f32 - 1.0) * 0.5;
+    let cy = (h as f32 - 1.0) * 0.5;
+
+    let mut out = BinaryMask::zeros(w, h);
+    let sample = |x: isize, y: isize| -> f32 {
+        if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
+            0.0
+        } else {
+            mask.data[y as usize * w + x as usize] as f32
+        }
+    };
+
+    for y in 0..h {
+        let dy = y as f32 - cy;
+        for x in 0..w {
+            let dx = (x as f32 - cx) * inv_ax;
+            let sx = dx * cos_a + dy * sin_a + cx;
+            let sy = -dx * sin_a + dy * cos_a + cy;
+            let x0 = sx.floor() as isize;
+            let y0 = sy.floor() as isize;
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let v00 = sample(x0, y0);
+            let v10 = sample(x0 + 1, y0);
+            let v01 = sample(x0, y0 + 1);
+            let v11 = sample(x0 + 1, y0 + 1);
+            let v = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
+                + (v01 * (1.0 - fx) + v11 * fx) * fy;
+            if v >= 0.5 {
+                out.data[y * w + x] = 1;
+            }
+        }
+    }
+    out
+}
+
+/// Opt-in gentle geometric test-time augmentation (TTA) embedding helper:
+/// averages canonical (`2×`), small rotation (`±4°`), and mild aspect (`±6%`) views
+/// across all provided binarization regimes without changing default `embed_query_masks` latency.
+pub fn embed_query_masks_tta(
+    model: &EpiNetModel,
+    query_masks: &[(BinaryMask, &'static str)],
+    mirror: bool,
+) -> Vec<([f32; EPINET_EMBED_DIM], bool)> {
+    // (angle_deg, aspect_x, weight) matching Python gentle TTA recipe
+    const TTA_VIEWS: &[(f32, f32, f32)] = &[
+        (0.0, 1.0, 2.0),
+        (-4.0, 1.0, 1.0),
+        (4.0, 1.0, 1.0),
+        (0.0, 0.94, 1.0),
+        (0.0, 1.06, 1.0),
+    ];
+
+    let mirror_flags: &[bool] = if mirror { &[false, true] } else { &[false] };
+    let mut out = Vec::with_capacity(mirror_flags.len());
+
+    for &mirrored in mirror_flags {
+        let mut acc = [0.0f32; EPINET_EMBED_DIM];
+        let mut w_sum = 0.0f32;
+        for (mask, _) in query_masks {
+            let base = if mirrored {
+                mask.flip_horizontal()
+            } else {
+                mask.clone()
+            };
+            for &(angle_deg, aspect_x, weight) in TTA_VIEWS {
+                let view = transform_mask_gentle(&base, angle_deg, aspect_x);
+                if let Some((canvas, skel, _)) = prepare_topo_canvas_and_skeleton(&view) {
+                    let emb = model.embed_canvas_and_skel(&canvas, &skel);
+                    for (d, &v) in acc.iter_mut().zip(emb.iter()) {
+                        *d += v * weight;
+                    }
+                    w_sum += weight;
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            let mut norm_sq = 0.0f32;
+            for v in &acc {
+                norm_sq += v * v;
+            }
+            let inv = 1.0 / (norm_sq.sqrt() + 1e-8f32);
+            for v in &mut acc {
+                *v *= inv;
+            }
+            out.push((acc, mirrored));
+        }
+    }
+    out
+}
+
 // ============================================================================
 // 8. Unit Tests
 // ============================================================================
@@ -2449,6 +2671,7 @@ mod tests {
         embs_q.extend_from_slice(&q1);
         embs_q.extend_from_slice(&q2);
 
+        let inv_norms = compute_i8_inv_norms(&embs_q, EPINET_EMBED_DIM);
         let idx = EpiNetIndex {
             dim: EPINET_EMBED_DIM,
             arch: EpiNetArch::RepVggTiny,
@@ -2456,6 +2679,7 @@ mod tests {
             codepoint: vec![0x6539, 0x6539, 0x4E00],
             book_idx: vec![0, 1, 0],
             scales: vec![s0, s1, s2],
+            inv_norms,
             embs_q,
             books: vec![
                 ("TE00001".to_string(), "金石韻府".to_string()),
@@ -2615,5 +2839,142 @@ mod tests {
             assert!((ec.iter().map(|v| v * v).sum::<f32>().sqrt() - 1.0).abs() < 1e-4);
             eprintln!("CODH U+6539 mean latency ({iters}x): RepVGG={dt_rep:.2} ms/glyph, ConvNeXtV2={dt_cnx:.2} ms/glyph");
         }
+    }
+
+    #[test]
+    fn test_i8_inv_norm_compensates_quantization_norm_bias() {
+        // Construct a unit vector with a large outlier dim so absmax i8 quantization
+        // introduces a measurable L2 norm shrinkage before compensation.
+        let mut raw = [0.0f32; EPINET_EMBED_DIM];
+        raw[0] = 0.85;
+        let tail_sq = 1.0 - raw[0] * raw[0];
+        let tail_val = (tail_sq / (EPINET_EMBED_DIM - 1) as f32).sqrt();
+        for v in raw.iter_mut().skip(1) {
+            *v = tail_val;
+        }
+        let (scale, q) = quantize_embedding_i8(&raw);
+        let inv_norms = compute_i8_inv_norms(&q, EPINET_EMBED_DIM);
+        assert_eq!(inv_norms.len(), 1);
+
+        // Exact self-cosine using inv_norm must equal 1.0 to FP32 precision
+        let mut deq_norm_sq = 0.0f32;
+        for &v in &q {
+            let d = (v as f32) * scale;
+            deq_norm_sq += d * d;
+        }
+        let compensated = dot_f32_i8(&raw, &q, inv_norms[0]);
+        let raw_dot = dot_f32_i8(&raw, &q, scale);
+        // True cosine between raw and dequantized vector q*scale
+        let true_cos = raw_dot / deq_norm_sq.sqrt();
+        assert!(
+            (compensated - true_cos).abs() < 1e-5,
+            "inv_norm dot {compensated} should match exact cosine {true_cos} (uncompensated={raw_dot})"
+        );
+
+        // Zero vector must produce inv_norm = 0.0 (no NaN/Inf)
+        let zeros = [0i8; EPINET_EMBED_DIM];
+        assert_eq!(compute_i8_inv_norms(&zeros, EPINET_EMBED_DIM), vec![0.0]);
+    }
+
+    #[test]
+    fn test_cached_random_anchor_csls_hubness() {
+        // Build a synthetic index with a clear hub vector clustered with many neighbors
+        // and an isolated vector. Verify deterministic random anchors + cached g_hub match
+        // direct compute_csls_hubness_aligned and penalize the hub more than the isolate.
+        let n = 40usize;
+        let mut codepoint = Vec::with_capacity(n);
+        let mut book_idx = Vec::with_capacity(n);
+        let mut scales = Vec::with_capacity(n);
+        let mut embs_q = Vec::with_capacity(n * EPINET_EMBED_DIM);
+
+        for i in 0..n {
+            let mut v = [0.0f32; EPINET_EMBED_DIM];
+            if i < 20 {
+                // Tight cluster around dim 0 (high hubness)
+                v[0] = 0.99;
+                v[1 + (i % 10)] = 0.14;
+            } else if i == 20 {
+                // Isolated vector along dim 50 (low hubness)
+                v[50] = 1.0;
+            } else {
+                // Orthogonal spread
+                v[(i % 100) + 20] = 1.0;
+            }
+            let (s, q) = quantize_embedding_i8(&v);
+            codepoint.push(0x4E00 + i as u32);
+            book_idx.push((i % 3) as u16);
+            scales.push(s);
+            embs_q.extend_from_slice(&q);
+        }
+        let inv_norms = compute_i8_inv_norms(&embs_q, EPINET_EMBED_DIM);
+        let idx = EpiNetIndex {
+            dim: EPINET_EMBED_DIM,
+            arch: EpiNetArch::RepVggTiny,
+            source_hash: 0,
+            codepoint,
+            book_idx,
+            scales,
+            inv_norms,
+            embs_q,
+            books: vec![
+                ("B0".to_string(), "Book 0".to_string()),
+                ("B1".to_string(), "Book 1".to_string()),
+                ("B2".to_string(), "Book 2".to_string()),
+            ],
+        };
+
+        let ctx = NeuralSearchContext::build(&idx, None, 0, false);
+        assert_eq!(ctx.g_hub.len(), ctx.active_indices.len());
+        assert_eq!(ctx.anchors.len(), n);
+
+        // Cached hubness must match direct computation exactly
+        for (pos, &eidx) in ctx.active_indices.iter().enumerate() {
+            let direct = compute_csls_hubness_aligned(&[&idx], eidx, &ctx.anchors);
+            assert!(
+                (ctx.g_hub[pos] - direct).abs() < 1e-6,
+                "cached g_hub mismatch at pos={pos}: {} vs {direct}",
+                ctx.g_hub[pos]
+            );
+        }
+        // Hub entry (0) must have strictly higher hubness than isolated entry (20)
+        assert!(ctx.g_hub[0] > ctx.g_hub[20] + 0.5);
+
+        // Verify sample_random_anchors is deterministic and contains unique indices
+        let full: Vec<usize> = (0..5000).collect();
+        let a1 = sample_random_anchors(&full, CSLS_ANCHOR_COUNT, CSLS_ANCHOR_SEED);
+        let a2 = sample_random_anchors(&full, CSLS_ANCHOR_COUNT, CSLS_ANCHOR_SEED);
+        assert_eq!(a1.len(), CSLS_ANCHOR_COUNT);
+        assert_eq!(a1, a2);
+        let uniq: HashSet<usize> = a1.iter().copied().collect();
+        assert_eq!(uniq.len(), CSLS_ANCHOR_COUNT);
+    }
+
+    #[test]
+    fn test_embed_query_masks_tta_returns_unit_vectors() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repvgg_path = manifest_dir.join("../models/epinet_repvgg_tiny_int8.safetensors");
+        if !repvgg_path.exists() {
+            return;
+        }
+        let model = EpiNetModel::load_from_path(&repvgg_path).expect("load RepVGG-Tiny int8");
+        let (canvas, _) = make_synthetic_cross_mask();
+        let masks = vec![(canvas, "raw")];
+
+        let base = embed_query_masks(&model, &masks, false);
+        let tta = embed_query_masks_tta(&model, &masks, true);
+        assert_eq!(base.len(), 1);
+        assert_eq!(tta.len(), 2);
+        assert!(!tta[0].1);
+        assert!(tta[1].1);
+
+        for (emb, _) in &tta {
+            let norm = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-4, "TTA embedding norm={norm}");
+        }
+        let cos = cosine_128(&base[0].0, &tta[0].0);
+        assert!(
+            cos > 0.90,
+            "gentle TTA embedding should stay closely aligned with canonical view: cos={cos}"
+        );
     }
 }

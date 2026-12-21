@@ -11,13 +11,13 @@
 [![Hugging Face Space](https://img.shields.io/badge/%F0%9F%A4%97%20Live%20Demo-dxl01%2Fepigraphy--kit-emerald.svg)](https://huggingface.co/spaces/dxl01/epigraphy-kit)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-## Showcase (`v0.19.0`)
+## Showcase (`v0.20.0`)
 
 <p align="center">
-  <img src="docs/assets/epinet_crossbook_demo.gif" alt="EpiNet v2 pure-Rust neural and hybrid cross-book retrieval demo" width="880" />
+  <img src="docs/assets/epinet_crossbook_demo.gif" alt="EpiNet pure-Rust neural and hybrid cross-book retrieval demo" width="880" />
 </p>
 <p align="center">
-  <em><b>v0.19.0 Multi-Era Pure-Rust <code>EpiNet v2</code> &amp; Hybrid <code>EPIDX004 + EpiNet</code> Retrieval:</b> <code>1.50 MB</code> folded <code>RepVGG-Tiny</code> / <code>1.87 MB</code> <code>ConvNeXtV2-Micro</code> (<code>int8</code>, trained in <code>tinygrad 0.14+</code> on <b>257,967 multi-era ancient Chinese glyphs</b> — Oracle Bone 甲骨文, Bronze 金文, Warring States Chu Bamboo 楚簡, Archaic Guwen 古文, Qin Slips 秦簡, Small Seal 小篆 &amp; Clerical 隸書) lifts strictly held-out <code>EpiBench-CrossBook-600</code> from <b>40.0% &rarr; 62.7% R@1</b> (<b>63.3%</b> Hybrid, <b>91.5% R@20</b>, <code>0.7257 MRR</code>, <code>p = 0.0001</code>).</em>
+  <em><b>v0.20.0 Diverse 3-Model Pure-Rust Ensemble (<code>EpiFourierIDSLoop</code> + <code>EpiNet v2</code>):</b> Adding the non-CNN looped spectral/IDS encoder <code>EpiFourierIDSLoop</code> (<code>1.37M</code> params, <code>n_loops=3</code>, <code>epinet_fourier_ids_loop_int8.safetensors</code>) to <code>RepVGG-Tiny</code> (<code>1.50 MB</code>) &amp; <code>ConvNeXtV2-Micro</code> (<code>1.87 MB</code>) lifts strictly zero-leakage <code>EpiBench-CrossBook-600</code> (<code>geo_tta</code>, unanimous LOBO CV <code>w6=0.35</code>) from <b>62.50% &rarr; 65.00% R@1</b> (<b>+2.50 pp</b>, <code>0.7369 MRR</code>, <b><code>p = 0.0048</code></b>). Zero-retraining retrieval upgrades (<code>CSLS(4096) + FairEB + PPR</code>) reach <b>63.83% R@1 / 0.7334 MRR</b> (<code>CB600</code>) and <b>39.33% R@1 / 0.4645 MRR</b> (<code>PD300</code> with <code>dilate1</code>). See <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a> for full CIs and honest <code>PD300</code> CODH-only caveats.</em>
 </p>
 
 <p align="center">

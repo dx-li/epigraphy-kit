@@ -6,14 +6,21 @@ Architectures (all stride-1 3x3 glyph stem, 64x64 -> 32 -> 16 -> 8 -> 4, statele
   3. ResNet-Tiny + CoordAtt   ~1.65M params — Residual 3x3 + directional H/W Coordinate Attention
   4. StarNet-S050             ~1.35M params — 7x7 DW + elementwise Star polynomial mixing
 
+Input Transforms:
+  - 4-ch geometric (default, v2 exact parity): [mask, soft_skel, L_inf-SDF, boundary_decay]
+  - 6-ch geometric (v3 optional): + Sobel orientation-weighted magnitude + skeleton endpoint/junction map
+
 Neck:
-  Quadrant (1x1 + 2x2) Avg+Max Pooling -> Linear(10*C -> 128) + BNNeck1d -> Matryoshka L2 (64/128-d)
+  - pool_mode='quad' (default, v2 exact): 1x1 + 2x2 (Avg+Max) -> Linear(10*C -> emb_dim) + BNNeck1d
+  - pool_mode='pyramid': 1x1 + 2x2 + 1x3 + 3x1 (Avg+Max) -> Linear(22*C -> emb_dim) + BNNeck1d
+  - pool_mode='pyramid_gem': 1x1 + 2x2 + 1x3 + 3x1 (Avg+GeM(p=3.0)) -> Linear(22*C -> emb_dim) + BNNeck1d
 
 Training Heads (discarded at inference):
   - Sub-Center CosFace/ArcFace (K=2, s=28, dynamic long-tail margin m_c, zero-acos NaN-free)
   - CJKVI IDS Multi-Label Head (Asymmetric Loss ASL, gamma+=0, gamma-=4, clip=0.05)
   - 12-Class Top-Level IDC Layout Head (Cross-Entropy)
-  - Cross-Book SupCon Loss with image_group_id alias masking (never separates same-image aliases)
+  - Cross-Book SupCon Loss with image_group_id alias masking + optional detached memory queue
+  - Clean-to-Degraded EMA cosine distillation + offline teacher cosine/RKD-KL distillation
 """
 
 from __future__ import annotations
@@ -26,15 +33,20 @@ from tinygrad import Tensor, dtypes, nn
 # ---------------------------------------------------------------------------
 # GPU-native 4-channel geometric transform (exact parity with pure-Rust edge!)
 # ---------------------------------------------------------------------------
-def build_4ch_geometric_input(mask: Tensor, skel: Tensor) -> Tensor:
+def build_4ch_geometric_input(
+    mask: Tensor,
+    skel: Tensor,
+    sdf_steps: Optional[Tuple[int, int]] = None,
+) -> Tensor:
     """Convert (B, 1, H, W) mask & skel in [0, 1] into 4-ch geometric tensor on GPU.
 
     Channels:
       0: mask        — binary/soft glyph silhouette in [0, 1]
       1: soft_skel   — smoothed 1px medial axis (3x3 box/tent smooth, boosts thin strokes)
-      2: sdf         — tanh((d_fg - d_bg) / 2.5) via 4-step bg / 3-step fg L_inf chamfer min-pool
+      2: sdf         — tanh((d_fg - d_bg) / 2.5) via bg/fg L_inf chamfer min-pool (default 4/3 steps)
       3: decay       — exp(-d_bg / 2.0) smooth boundary halo for 1-3px shift tolerance
     """
+    bg_steps, fg_steps = (4, 3) if sdf_steps is None else sdf_steps
     m = mask.clamp(0.0, 1.0)
     s = skel.clamp(0.0, 1.0)
     # Soft medial skeleton: slight 3x3 avg + max blend keeps 1px strokes crisp & shift-tolerant
@@ -42,20 +54,78 @@ def build_4ch_geometric_input(mask: Tensor, skel: Tensor) -> Tensor:
     s_max = s.max_pool2d(kernel_size=3, stride=1, padding=1)
     soft_skel = (0.55 * s + 0.30 * s_max + 0.15 * s_avg).clamp(0.0, 1.0)
 
-    # 4-step bg + 3-step fg iterative 3x3 L_inf chamfer distance transform (fast + flat UOp!)
+    # Iterative 3x3 L_inf chamfer distance transform (default 4-step bg + 3-step fg; bit-exact v2!)
     d_bg = ((1.0 - (m > 0.35).cast(dtypes.float32)) * 6.0).contiguous()
-    for _ in range(4):
+    for _ in range(bg_steps):
         nbr_min = -((-d_bg).max_pool2d(kernel_size=3, stride=1, padding=1))
         d_bg = d_bg.minimum(nbr_min + 1.0).contiguous()
 
     d_fg = ((m > 0.35).cast(dtypes.float32) * 4.0).contiguous()
-    for _ in range(3):
+    for _ in range(fg_steps):
         nbr_min = -((-d_fg).max_pool2d(kernel_size=3, stride=1, padding=1))
         d_fg = d_fg.minimum(nbr_min + 1.0).contiguous()
 
     sdf = ((d_fg - d_bg) * (1.0 / 2.5)).tanh()
     decay = (-d_bg * (1.0 / 2.0)).exp()
     return m.cat(soft_skel, sdf, decay, dim=1)
+
+
+def build_6ch_geometric_input(
+    mask: Tensor,
+    skel: Tensor,
+    sdf_steps: Optional[Tuple[int, int]] = (6, 4),
+) -> Tensor:
+    """Convert (B, 1, H, W) mask & skel in [0, 1] into 6-ch geometric tensor on GPU (EpiNet v3).
+
+    Channels:
+      0..3: [mask, soft_skel, sdf, decay] via build_4ch_geometric_input (default sdf_steps=(6, 4))
+      4: sobel_orient_mag — orientation-weighted Sobel gradient in [-1, 1]
+                            cos(2*theta) * clip(mag / 4, 0, 1): + vertical, - horizontal, ~0 diagonal/bg
+      5: skel_topo        — skeleton endpoint/junction topology map in [0, 1]:
+                            1.0 = junction (deg>=3), 0.5 = endpoint (deg==1),
+                            0.25 = isolated pixel (deg==0), 0.0 = interior/bg
+    """
+    base4 = build_4ch_geometric_input(mask, skel, sdf_steps=sdf_steps)
+    m = mask.clamp(0.0, 1.0)
+    s_bin = (skel.clamp(0.0, 1.0) > 0.35).cast(dtypes.float32)
+
+    # Zero-parameter 3x3 Sobel gradient on padded mask
+    mp = m.pad(((0, 0), (0, 0), (1, 1), (1, 1)))
+    tl = mp[:, :, :-2, :-2]
+    tc = mp[:, :, :-2, 1:-1]
+    tr = mp[:, :, :-2, 2:]
+    ml = mp[:, :, 1:-1, :-2]
+    mr = mp[:, :, 1:-1, 2:]
+    bl = mp[:, :, 2:, :-2]
+    bc = mp[:, :, 2:, 1:-1]
+    br = mp[:, :, 2:, 2:]
+    gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)
+    gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)
+    gx2 = gx.square()
+    gy2 = gy.square()
+    denom = gx2 + gy2 + 1e-4
+    g_mag = (denom.sqrt() * 0.25).clamp(0.0, 1.0)
+    sobel_orient_mag = ((gx2 - gy2) / denom) * g_mag
+
+    # 8-neighbor degree map on binary skeleton (endpoints & junctions)
+    sp = s_bin.pad(((0, 0), (0, 0), (1, 1), (1, 1)))
+    nbr_sum = (
+        sp[:, :, :-2, :-2]
+        + sp[:, :, :-2, 1:-1]
+        + sp[:, :, :-2, 2:]
+        + sp[:, :, 1:-1, :-2]
+        + sp[:, :, 1:-1, 2:]
+        + sp[:, :, 2:, :-2]
+        + sp[:, :, 2:, 1:-1]
+        + sp[:, :, 2:, 2:]
+    )
+    is_skel = s_bin > 0.5
+    is_junc = is_skel & (nbr_sum >= 3.0)
+    is_end = is_skel & (nbr_sum == 1.0)
+    is_iso = is_skel & (nbr_sum == 0.0)
+    skel_topo = is_junc.where(1.0, is_end.where(0.5, is_iso.where(0.25, 0.0)))
+
+    return base4.cat(sobel_orient_mag, skel_topo, dim=1)
 
 
 # ---------------------------------------------------------------------------
@@ -345,17 +415,52 @@ class BNNeck1d:
         return x_hat * self.weight + self.bias
 
 
-class QuadrantGeMNeck:
-    """1x1 Global + 2x2 Spatial Quadrant (Avg + Max) Pooling -> Linear -> BNNeck1d.
+def _split_thirds(n: int) -> List[Tuple[int, int]]:
+    """Balanced 3-way spatial split for 1x3 and 3x1 radical strips (works on 4x4, 6x6, etc.)."""
+    if n <= 3:
+        return [(0, min(1, n)), (min(1, n - 1), min(2, n)), (max(0, n - 1), n)]
+    if n == 4:
+        return [(0, 2), (1, 3), (2, 4)]
+    s1 = n // 3
+    s2 = (2 * n) // 3
+    return [(0, s1), (s1, s2), (s2, n)]
 
-    Signed Avg+Max pooling + BNNeck1d guarantees:
-      - Preserves left/right/top/bottom Chinese radical geometry (5 spatial regions)
-      - Captures both fine stroke peaks (Max) and stroke density (Avg)
-      - Batch-centered BNNeck1d forces mean_cos ~ 0.00 (100% immune to cone collapse!)
+
+def gem_pool2d(x: Tensor, p: float = 3.0, eps: float = 1e-6) -> Tensor:
+    """Signed Generalized Mean (GeM) spatial pooling over (H, W).
+
+    Uses smooth odd-symmetric power pooling for signed LayerNorm2d/GroupNorm
+    features (default p=3.0 uses exact signed cube root with no NaN and no
+    clamping away of negative channels).
+    """
+    if p == 3.0:
+        m = (x * x * x).mean(axis=(2, 3))
+        return m * (m.square() + eps).pow(-1.0 / 3.0)
+    return x.clamp(eps, 1e4).pow(p).mean(axis=(2, 3)).clamp(eps, 1e12).pow(1.0 / p)
+
+
+class QuadrantGeMNeck:
+    """Spatial Pooling -> Linear -> BNNeck1d.
+
+    pool_mode:
+      - 'quad' (default, v2 exact): 1x1 Global + 2x2 Quadrants (5 regions, Avg+Max -> 10*C)
+      - 'pyramid': 1x1 + 2x2 + 1x3 + 3x1 radical strips (11 regions, Avg+Max -> 22*C)
+      - 'pyramid_gem': 1x1 + 2x2 + 1x3 + 3x1 radical strips (11 regions, Avg+GeM(p) -> 22*C)
     """
 
-    def __init__(self, in_dim: int, emb_dim: int = 128):
-        self.fc = nn.Linear(in_dim * 10, emb_dim, bias=False)
+    def __init__(
+        self,
+        in_dim: int,
+        emb_dim: int = 128,
+        pool_mode: str = "quad",
+        gem_p: float = 3.0,
+    ):
+        if pool_mode not in ("quad", "pyramid", "pyramid_gem"):
+            raise ValueError(f"Unknown pool_mode: {pool_mode!r}")
+        self.pool_mode = pool_mode
+        self.gem_p = gem_p
+        n_regions = 5 if pool_mode == "quad" else 11
+        self.fc = nn.Linear(in_dim * n_regions * 2, emb_dim, bias=False)
         self.bn = BNNeck1d(emb_dim)
         self.emb_dim = emb_dim
 
@@ -370,11 +475,22 @@ class QuadrantGeMNeck:
             feat[:, :, hm:, :wm],
             feat[:, :, hm:, wm:],
         ]
+        if self.pool_mode in ("pyramid", "pyramid_gem"):
+            for y0, y1 in _split_thirds(h):
+                regions.append(feat[:, :, y0:y1, :])
+            for x0, x1 in _split_thirds(w):
+                regions.append(feat[:, :, :, x0:x1])
+
         pooled = []
-        for r in regions:
-            pooled.append(r.mean(axis=(2, 3)))
-            pooled.append(r.max(axis=(2, 3)))
-        cat = pooled[0].cat(*pooled[1:], dim=1)  # (B, 10*C)
+        if self.pool_mode == "pyramid_gem":
+            for r in regions:
+                pooled.append(r.mean(axis=(2, 3)))
+                pooled.append(gem_pool2d(r, p=self.gem_p))
+        else:
+            for r in regions:
+                pooled.append(r.mean(axis=(2, 3)))
+                pooled.append(r.max(axis=(2, 3)))
+        cat = pooled[0].cat(*pooled[1:], dim=1)
         return self.bn(self.fc(cat), training=training)  # (B, emb_dim)
 
 
@@ -385,10 +501,18 @@ def l2_norm(x: Tensor, eps: float = 1e-6) -> Tensor:
 class EpiNetEncoder:
     """Complete edge-deployable tiny epigraphy encoder (backbone + Quadrant BNNeck)."""
 
-    def __init__(self, arch: str = "convnextv2_micro", in_ch: int = 4, emb_dim: int = 128):
+    def __init__(
+        self,
+        arch: str = "convnextv2_micro",
+        in_ch: int = 4,
+        emb_dim: int = 128,
+        pool_mode: str = "quad",
+        gem_p: float = 3.0,
+    ):
         self.arch = arch
         self.in_ch = in_ch
         self.emb_dim = emb_dim
+        self.pool_mode = pool_mode
         if arch == "convnextv2_micro":
             self.backbone = ConvNeXtV2MicroBackbone(in_ch=in_ch)
         elif arch == "repvgg_tiny":
@@ -399,7 +523,9 @@ class EpiNetEncoder:
             self.backbone = StarNetS050Backbone(in_ch=in_ch)
         else:
             raise ValueError(f"Unknown arch: {arch}")
-        self.neck = QuadrantGeMNeck(self.backbone.out_dim, emb_dim=emb_dim)
+        self.neck = QuadrantGeMNeck(
+            self.backbone.out_dim, emb_dim=emb_dim, pool_mode=pool_mode, gem_p=gem_p
+        )
 
     def __call__(self, x: Tensor, training: bool = False) -> Tensor:
         feat = self.backbone(x)
@@ -454,20 +580,19 @@ class SubCenterArcFaceHead:
         emb_norm: Tensor,
         labels: Tensor,
         mrl_dim: Optional[int] = None,
-        label_smoothing: float = 0.05,
+        label_smoothing: float = 0.01,
     ) -> Tensor:
         if mrl_dim is not None and mrl_dim < self.emb_dim:
             e = l2_norm(emb_norm[:, :mrl_dim])
-            w = l2_norm(self.weight[:: self.K, :mrl_dim])
-            cos_t = e @ w.T
+            w = l2_norm(self.weight[:, :mrl_dim])
         else:
             e = emb_norm
             w = l2_norm(self.weight)
-            cos_all = e @ w.T
-            if self.K > 1:
-                cos_t = cos_all.reshape(e.shape[0], self.num_classes, self.K).max(axis=2)
-            else:
-                cos_t = cos_all
+        cos_all = e @ w.T
+        if self.K > 1:
+            cos_t = cos_all.reshape(e.shape[0], self.num_classes, self.K).max(axis=2)
+        else:
+            cos_t = cos_all
 
         cos_t = cos_t.clamp(-0.99999, 0.99999)
         phi = cos_t - self.margins * self.m_scale
@@ -500,12 +625,34 @@ class AuxiliaryIDSHead:
         # Detach focusing weight for clean gradients
         w_neg = ((1.0 - p_neg).detach()) ** gamma_neg
         loss_neg = -(1.0 - ids_targets) * w_neg * p_neg.log()
-        # Normalize by mean active positives (~6.7 per char) so scale is O(1)
-        ids_loss = (loss_pos + loss_neg).sum(axis=1).mean() * 0.10
+        # Unscaled per-sample summed ASL loss; caller applies weight directly via --w-ids
+        # (equivalent to legacy v2 default: w_ids=0.035 == old 0.35 * 0.10).
+        ids_loss = (loss_pos + loss_neg).sum(axis=1).mean()
 
         idc_logits = self.idc_fc(emb_norm)
         idc_loss = idc_logits.sparse_categorical_crossentropy(idc_targets, label_smoothing=0.03)
         return ids_loss, idc_loss
+
+
+def ema_cosine_distill_loss(emb_stu: Tensor, emb_teacher: Tensor) -> Tensor:
+    """Clean-to-degraded / teacher-to-student cosine alignment loss: 1 - cos(stu, stopgrad(teacher))."""
+    es = l2_norm(emb_stu)
+    et = l2_norm(emb_teacher.detach())
+    return (1.0 - (es * et).sum(axis=-1)).mean()
+
+
+def rkd_kl_distill_loss(emb_stu: Tensor, emb_teacher: Tensor, temp: float = 0.07) -> Tensor:
+    """Relational similarity KL divergence KL(P_teacher || P_student) over off-diagonal pairs."""
+    B = emb_stu.shape[0]
+    es = l2_norm(emb_stu)
+    et = l2_norm(emb_teacher.detach())
+    eye = Tensor.eye(B).cast(dtypes.bool)
+    sim_s = eye.where(-1e4, (es @ es.T) * (1.0 / temp))
+    sim_t = eye.where(-1e4, (et @ et.T) * (1.0 / temp))
+    log_p_t = sim_t.log_softmax(axis=1)
+    p_t = log_p_t.exp()
+    log_p_s = sim_s.log_softmax(axis=1)
+    return eye.where(0.0, p_t * (log_p_t - log_p_s)).sum(axis=1).mean()
 
 
 def cross_book_supcon_loss(
@@ -514,28 +661,52 @@ def cross_book_supcon_loss(
     books: Tensor,
     group_ids: Tensor,
     temp: float = 0.07,
+    queue_emb: Optional[Tensor] = None,
+    queue_labels: Optional[Tensor] = None,
+    queue_books: Optional[Tensor] = None,
+    queue_groups: Optional[Tensor] = None,
 ) -> Tensor:
     """Static-shape Cross-Book Supervised Contrastive Loss with alias-group masking!
 
     - Upweights cross-book positives (same label, DIFFERENT book) by 2.0x!
     - Masks out same-image_group_id pairs from negatives so multi-codepoint aliases
       sharing an identical bitmap are NEVER pushed apart as false hard negatives!
+    - Optional detached cross-batch memory queue (queue_* with label=-1 for empty slots)
+      adds hard negatives at zero inference cost.
     """
     B = emb_norm.shape[0]
-    sim = (emb_norm @ emb_norm.T) * (1.0 / temp)  # (B, B)
+    if queue_emb is not None and queue_labels is not None and queue_books is not None and queue_groups is not None:
+        Q = queue_emb.shape[0]
+        k_emb = emb_norm.cat(queue_emb.detach(), dim=0)
+        k_lbl = labels.cat(queue_labels, dim=0)
+        k_bk = books.cat(queue_books, dim=0)
+        k_grp = group_ids.cat(queue_groups, dim=0)
+        row_idx = Tensor.arange(B).reshape(B, 1)
+        col_idx = Tensor.arange(B + Q).reshape(1, B + Q)
+        eye = row_idx == col_idx
+        valid_key = k_lbl.reshape(1, B + Q) >= 0
+    else:
+        k_emb = emb_norm
+        k_lbl = labels
+        k_bk = books
+        k_grp = group_ids
+        eye = Tensor.eye(B).cast(dtypes.bool)
+        valid_key = (k_lbl.reshape(1, B) >= 0)
 
-    eye = Tensor.eye(B).cast(dtypes.bool)
-    same_lbl = (labels.reshape(B, 1) == labels.reshape(1, B)) & (~eye)
-    diff_book = books.reshape(B, 1) != books.reshape(1, B)
-    same_grp = group_ids.reshape(B, 1) == group_ids.reshape(1, B)
+    M = k_emb.shape[0]
+    sim = (emb_norm @ k_emb.T) * (1.0 / temp)  # (B, M)
 
-    # Denominator excludes self AND excludes same-image alias pairs of different headwords
-    valid_denom = (~eye) & ((~same_grp) | same_lbl)
+    same_lbl = (labels.reshape(B, 1) == k_lbl.reshape(1, M)) & (~eye) & valid_key
+    diff_book = books.reshape(B, 1) != k_bk.reshape(1, M)
+    same_grp = group_ids.reshape(B, 1) == k_grp.reshape(1, M)
+
+    # Denominator excludes self, empty queue slots, AND same-image alias pairs of different headwords
+    valid_denom = (~eye) & valid_key & ((~same_grp) | same_lbl)
 
     # Numerically stable logsumexp over valid denominator
     sim_masked = valid_denom.where(sim, -1e4)
     lse = sim_masked.logsumexp(axis=1, keepdim=True)  # (B, 1)
-    log_prob = sim - lse  # (B, B)
+    log_prob = sim - lse  # (B, M)
 
     # Positive weights: 2.0x for cross-book positives, 1.0x for same-book positives
     pos_w = same_lbl.cast(dtypes.float32) * (1.0 + diff_book.cast(dtypes.float32))
