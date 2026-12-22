@@ -506,7 +506,7 @@ def build_arch_frames(mask: np.ndarray, skel: np.ndarray, cp: int, book: str) ->
     models = [
         ("RepVGG-Tiny v2", "1.50 MB int8", "Branchless 3×3 local edges\n258k multi-era trained\nPure-Rust native engine", CYAN),
         ("ConvNeXtV2-Micro v2", "1.87 MB int8", "7×7 DW + GRN shape bias\n258k multi-era trained\nPure-Rust native engine", EMERALD),
-        ("EpiFourierIDSLoop (NEW)", "1.41 MB int8", "Haar + DCT + Loop + Hopfield\n+ 12-class IDC Radical Tree\nPython/tinygrad today*", VIOLET),
+        ("EpiFourierIDSLoop (NEW)", "1.41 MB int8", "Haar + DCT + Loop + Hopfield\n+ 12-class IDC Radical Tree\nPure-Rust native (~25 ms)*", VIOLET),
     ]
     for i, (name, sz, desc, col) in enumerate(models):
         x0 = 24 + i * 296
@@ -550,7 +550,7 @@ def build_arch_frames(mask: np.ndarray, skel: np.ndarray, cp: int, book: str) ->
     d.text((672, 399), "0.4645 MRR", font=F_MONO_L, fill=AMBER)
     d.text((490, 428), "v2 + dilate1 + PPR (v6 multi-era fine-tune pending)", font=F_MONO_S, fill=MUTED)
 
-    d.text((24, 466), "*EpiFourierIDSLoop uses only fixed convs & real DCT matmuls (zero FFT libs) for easy pure-Rust porting.", font=F_MONO_S, fill=DIM)
+    d.text((24, 466), "*All 3 models (4.78 MB int8) run 100% offline in pure Rust (zero Python/ONNX/FFT libs); v6 cos=0.9999959.", font=F_MONO_S, fill=DIM)
     frames.append((img, 3400))
 
     return frames

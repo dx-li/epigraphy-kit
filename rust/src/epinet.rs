@@ -1,6 +1,6 @@
-//! Pure-Rust EpiNet neural inference (`RepVGG-Tiny` & `ConvNeXtV2-Micro`), zero-dependency
-//! Safetensors (`F32` / `F16` / per-channel `I8`) loader, compact `.epin` (`EPIN0001`) binary
-//! embedding sidecar format, and CSLS + Fair Empirical-Bayes neural retrieval.
+//! Pure-Rust EpiNet neural inference (`RepVGG-Tiny`, `ConvNeXtV2-Micro`, & `EpiFourierIDSLoop`),
+//! zero-dependency Safetensors (`F32` / `F16` / per-channel `I8`) loader, compact `.epin`
+//! (`EPIN0001`) binary embedding sidecar format, and CSLS + Fair Empirical-Bayes neural retrieval.
 
 use crate::codh::{find_book_id, parse_codh_member, resolve_codh_book_label, ParsedCodhMember};
 use crate::preprocess::{
@@ -42,6 +42,7 @@ const CSLS_ANCHOR_SEED: u64 = 42;
 pub enum EpiNetArch {
     RepVggTiny = 1,
     ConvNeXtV2Micro = 2,
+    FourierIdsLoop = 3,
 }
 
 impl EpiNetArch {
@@ -55,6 +56,7 @@ impl EpiNetArch {
         match id {
             1 => Some(Self::RepVggTiny),
             2 => Some(Self::ConvNeXtV2Micro),
+            3 => Some(Self::FourierIdsLoop),
             _ => None,
         }
     }
@@ -64,6 +66,7 @@ impl EpiNetArch {
         match self {
             Self::RepVggTiny => "repvgg_tiny",
             Self::ConvNeXtV2Micro => "convnextv2_micro",
+            Self::FourierIdsLoop => "fourier_ids_loop",
         }
     }
 }
@@ -314,21 +317,19 @@ fn chamfer_min3x3_step(src: &[f32], dst: &mut [f32], h: usize, w: usize) {
     }
 }
 
-/// Build the bit-exact 4-channel geometric tensor `(4, H, W)` in CHW layout from a normalized
-/// `64×64` binary mask `canvas` and its 1-px skeleton `skel`:
-/// - Ch 0: binary mask `m` (`0.0` or `1.0`)
-/// - Ch 1: `soft_skel = clamp(0.55 * s + 0.30 * max3x3(s) + 0.15 * avg3x3(s), 0, 1)`
-/// - Ch 2: `sdf = tanh((d_fg - d_bg) / 2.5)` (4-pass L_inf bg chamfer + 3-pass L_inf fg chamfer)
-/// - Ch 3: `decay = exp(-d_bg / 2.0)`
-pub fn build_4ch_geometric_input(canvas: &BinaryMask, skel: &BinaryMask) -> Vec<f32> {
+fn fill_base_4ch_geometric(
+    canvas: &BinaryMask,
+    skel: &BinaryMask,
+    bg_steps: usize,
+    fg_steps: usize,
+    out: &mut [f32],
+) {
     let h = canvas.height;
     let w = canvas.width;
-    debug_assert_eq!(h, skel.height);
-    debug_assert_eq!(w, skel.width);
     let hw = h * w;
-    let mut out = vec![0.0f32; 4 * hw];
+    debug_assert_eq!(out.len(), 4 * hw);
     if hw == 0 {
-        return out;
+        return;
     }
 
     // Ch 0: mask m
@@ -357,11 +358,11 @@ pub fn build_4ch_geometric_input(canvas: &BinaryMask, skel: &BinaryMask) -> Vec<
         d_bg[i] = if is_fg { 0.0 } else { 6.0 };
         d_fg[i] = if is_fg { 4.0 } else { 0.0 };
     }
-    for _ in 0..4 {
+    for _ in 0..bg_steps {
         chamfer_min3x3_step(&d_bg, &mut tmp, h, w);
         std::mem::swap(&mut d_bg, &mut tmp);
     }
-    for _ in 0..3 {
+    for _ in 0..fg_steps {
         chamfer_min3x3_step(&d_fg, &mut tmp, h, w);
         std::mem::swap(&mut d_fg, &mut tmp);
     }
@@ -371,6 +372,105 @@ pub fn build_4ch_geometric_input(canvas: &BinaryMask, skel: &BinaryMask) -> Vec<
     for i in 0..hw {
         out[ch2 + i] = ((d_fg[i] - d_bg[i]) / 2.5).tanh();
         out[ch3 + i] = (-d_bg[i] / 2.0).exp();
+    }
+}
+
+/// Build the bit-exact 4-channel geometric tensor `(4, H, W)` in CHW layout from a normalized
+/// `64×64` binary mask `canvas` and its 1-px skeleton `skel`:
+/// - Ch 0: binary mask `m` (`0.0` or `1.0`)
+/// - Ch 1: `soft_skel = clamp(0.55 * s + 0.30 * max3x3(s) + 0.15 * avg3x3(s), 0, 1)`
+/// - Ch 2: `sdf = tanh((d_fg - d_bg) / 2.5)` (4-pass L_inf bg chamfer + 3-pass L_inf fg chamfer)
+/// - Ch 3: `decay = exp(-d_bg / 2.0)`
+pub fn build_4ch_geometric_input(canvas: &BinaryMask, skel: &BinaryMask) -> Vec<f32> {
+    let h = canvas.height;
+    let w = canvas.width;
+    debug_assert_eq!(h, skel.height);
+    debug_assert_eq!(w, skel.width);
+    let mut out = vec![0.0f32; 4 * h * w];
+    fill_base_4ch_geometric(canvas, skel, 4, 3, &mut out);
+    out
+}
+
+/// Build the bit-exact 6-channel geometric tensor `(6, H, W)` in CHW layout for `EpiFourierIDSLoop`:
+/// - Ch 0..3: `[mask, soft_skel, sdf, decay]` with `sdf_steps = (6, 4)`
+/// - Ch 4: `sobel_orient_mag = ((gx^2 - gy^2) / (gx^2 + gy^2 + 1e-4)) * clamp(sqrt(denom) * 0.25, 0, 1)`
+/// - Ch 5: `skel_topo`: `1.0` junction (`deg >= 3`), `0.5` endpoint (`deg == 1`), `0.25` isolated (`deg == 0`), `0.0` otherwise
+pub fn build_6ch_geometric_input(canvas: &BinaryMask, skel: &BinaryMask) -> Vec<f32> {
+    let h = canvas.height;
+    let w = canvas.width;
+    debug_assert_eq!(h, skel.height);
+    debug_assert_eq!(w, skel.width);
+    let hw = h * w;
+    let mut out = vec![0.0f32; 6 * hw];
+    if hw == 0 {
+        return out;
+    }
+
+    fill_base_4ch_geometric(canvas, skel, 6, 4, &mut out[..4 * hw]);
+
+    let (base4, tail) = out.split_at_mut(4 * hw);
+    let m_ch = &base4[..hw];
+    let (ch4_out, ch5_out) = tail.split_at_mut(hw);
+    let at_m = |y: isize, x: isize| -> f32 {
+        if y < 0 || y >= h as isize || x < 0 || x >= w as isize {
+            0.0
+        } else {
+            m_ch[y as usize * w + x as usize]
+        }
+    };
+    let at_s = |y: isize, x: isize| -> f32 {
+        if y < 0 || y >= h as isize || x < 0 || x >= w as isize {
+            0.0
+        } else if skel.data[y as usize * w + x as usize] != 0 {
+            1.0
+        } else {
+            0.0
+        }
+    };
+
+    for y in 0..h {
+        let yi = y as isize;
+        let row = y * w;
+        for x in 0..w {
+            let xi = x as isize;
+            // Ch 4: zero-padded 3x3 Sobel orientation-weighted magnitude
+            let tl = at_m(yi - 1, xi - 1);
+            let tc = at_m(yi - 1, xi);
+            let tr = at_m(yi - 1, xi + 1);
+            let ml = at_m(yi, xi - 1);
+            let mr = at_m(yi, xi + 1);
+            let bl = at_m(yi + 1, xi - 1);
+            let bc = at_m(yi + 1, xi);
+            let br = at_m(yi + 1, xi + 1);
+            let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+            let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+            let gx2 = gx * gx;
+            let gy2 = gy * gy;
+            let denom = gx2 + gy2 + 1e-4f32;
+            let g_mag = (denom.sqrt() * 0.25f32).clamp(0.0, 1.0);
+            ch4_out[row + x] = ((gx2 - gy2) / denom) * g_mag;
+
+            // Ch 5: zero-padded 8-neighbor skeleton topology map
+            if skel.data[row + x] != 0 {
+                let nbr_sum = at_s(yi - 1, xi - 1)
+                    + at_s(yi - 1, xi)
+                    + at_s(yi - 1, xi + 1)
+                    + at_s(yi, xi - 1)
+                    + at_s(yi, xi + 1)
+                    + at_s(yi + 1, xi - 1)
+                    + at_s(yi + 1, xi)
+                    + at_s(yi + 1, xi + 1);
+                ch5_out[row + x] = if nbr_sum >= 3.0 {
+                    1.0
+                } else if (nbr_sum - 1.0).abs() < 0.1 {
+                    0.5
+                } else if nbr_sum < 0.1 {
+                    0.25
+                } else {
+                    0.0
+                };
+            }
+        }
     }
 
     out
@@ -719,6 +819,165 @@ fn gelu_approx(x: f32) -> f32 {
     0.5 * x * (1.0 + fast_tanh(SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)))
 }
 
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn safe_softplus(x: f32) -> f32 {
+    x.max(0.0) + (1.0 + (-x.abs()).exp()).ln()
+}
+
+fn softmax_in_place(xs: &mut [f32]) {
+    if xs.is_empty() {
+        return;
+    }
+    let mut mx = f32::NEG_INFINITY;
+    for &v in xs.iter() {
+        if v > mx {
+            mx = v;
+        }
+    }
+    let mut sum = 0.0f32;
+    for v in xs.iter_mut() {
+        let e = (*v - mx).exp();
+        *v = e;
+        sum += e;
+    }
+    let inv = 1.0 / sum;
+    for v in xs.iter_mut() {
+        *v *= inv;
+    }
+}
+
+/// Feature-wise LayerNorm1d (`eps = 1e-6`) over a single row `(D,)`.
+fn layer_norm_1d_row_in_place(row: &mut [f32], weight: &[f32], bias: &[f32]) {
+    let inv_d = 1.0 / row.len() as f32;
+    let mut mean = 0.0f32;
+    for &v in row.iter() {
+        mean += v;
+    }
+    mean *= inv_d;
+    let mut var = 0.0f32;
+    for &v in row.iter() {
+        let d = v - mean;
+        var += d * d;
+    }
+    let inv_std = 1.0 / (var * inv_d + 1e-6f32).sqrt();
+    for i in 0..row.len() {
+        row[i] = (row[i] - mean) * inv_std * weight[i] + bias[i];
+    }
+}
+
+/// Linear projection `out[o] = sum_i w[o, i] * x[i] + bias[o]`.
+fn linear_vec(w: &[f32], bias: Option<&[f32]>, x: &[f32], out: &mut [f32]) {
+    let in_dim = x.len();
+    let out_dim = out.len();
+    debug_assert_eq!(w.len(), out_dim * in_dim);
+    for (o, slot) in out.iter_mut().enumerate() {
+        let mut acc = bias.map_or(0.0f32, |b| b[o]);
+        let w_row = &w[o * in_dim..(o + 1) * in_dim];
+        for (&wv, &xv) in w_row.iter().zip(x.iter()) {
+            acc += wv * xv;
+        }
+        *slot = acc;
+    }
+}
+
+/// Build orthonormal Type-II DCT basis `(C, C^T)` of size `(n, n)` in `f64`, cast to `f32`.
+fn make_dct_matrix_pair(n: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut c = vec![0.0f32; n * n];
+    let mut ct = vec![0.0f32; n * n];
+    let nf = n as f64;
+    let a0 = (1.0 / nf).sqrt();
+    let ak = (2.0 / nf).sqrt();
+    for k in 0..n {
+        let alpha = if k == 0 { a0 } else { ak };
+        let kf = k as f64;
+        for i in 0..n {
+            let val = (alpha * (std::f64::consts::PI * (2.0 * i as f64 + 1.0) * kf / (2.0 * nf)).cos()) as f32;
+            c[k * n + i] = val;
+            ct[i * n + k] = val;
+        }
+    }
+    (c, ct)
+}
+
+/// Separable 2D orthogonal transform in-place over CHW `(channels, n, n)`:
+/// forward DCT uses `(left=C, right=C^T)`; inverse DCT uses `(left=C^T, right=C)`.
+fn transform_2d_in_place(
+    x: &mut [f32],
+    channels: usize,
+    n: usize,
+    left: &[f32],
+    right: &[f32],
+    tmp: &mut [f32],
+) {
+    let nn = n * n;
+    debug_assert_eq!(x.len(), channels * nn);
+    debug_assert!(tmp.len() >= nn);
+    for ch in 0..channels {
+        let plane = &mut x[ch * nn..(ch + 1) * nn];
+        // tmp = left @ plane
+        for r in 0..n {
+            let l_row = &left[r * n..(r + 1) * n];
+            let t_row = &mut tmp[r * n..(r + 1) * n];
+            t_row.fill(0.0);
+            for k in 0..n {
+                let lv = l_row[k];
+                let p_row = &plane[k * n..(k + 1) * n];
+                for j in 0..n {
+                    t_row[j] += lv * p_row[j];
+                }
+            }
+        }
+        // plane = tmp @ right
+        for r in 0..n {
+            let t_row = &tmp[r * n..(r + 1) * n];
+            let p_row = &mut plane[r * n..(r + 1) * n];
+            p_row.fill(0.0);
+            for k in 0..n {
+                let tv = t_row[k];
+                let r_row = &right[k * n..(k + 1) * n];
+                for j in 0..n {
+                    p_row[j] += tv * r_row[j];
+                }
+            }
+        }
+    }
+}
+
+/// Signed odd-symmetric GeM(p=3.0) pooling over spatial region `[y0..y1, x0..x1]`.
+fn signed_gem_pool2d_p3(
+    x: &[f32],
+    c: usize,
+    h: usize,
+    w: usize,
+    y0: usize,
+    y1: usize,
+    x0: usize,
+    x1: usize,
+    out: &mut [f32],
+) {
+    let inv_area = 1.0 / ((y1 - y0) * (x1 - x0)).max(1) as f32;
+    let hw = h * w;
+    for ch in 0..c {
+        let base = ch * hw;
+        let mut sum3 = 0.0f32;
+        for y in y0..y1 {
+            let row = base + y * w;
+            for xi in x0..x1 {
+                let v = x[row + xi];
+                sum3 += v * v * v;
+            }
+        }
+        let m3 = sum3 * inv_area;
+        let sign = if m3 >= 0.0 { 1.0f32 } else { -1.0f32 };
+        out[ch] = sign * (m3.abs() + 1e-6f32).cbrt();
+    }
+}
+
 /// Global Response Normalization (ConvNeXtV2 GRN) in-place over CHW `(C, HW)`.
 fn grn_in_place(y: &mut [f32], gamma: &[f32], beta: &[f32], c: usize, hw: usize) {
     let mut gx = vec![0.0f32; c];
@@ -884,9 +1143,163 @@ struct ConvNeXtV2Backbone {
 }
 
 #[derive(Clone, Debug)]
+struct SpectralDctBlock {
+    c: usize,
+    size: usize,
+    ffn_hidden: usize,
+    norm1_w: Vec<f32>,
+    norm1_b: Vec<f32>,
+    gate_re: Vec<f32>,
+    gate_im: Vec<f32>,
+    spec_bias: Vec<f32>,
+    norm2_w: Vec<f32>,
+    norm2_b: Vec<f32>,
+    ffn_pw1_w: Vec<f32>,
+    ffn_pw1_b: Vec<f32>,
+    ffn_pw2_w: Vec<f32>,
+    ffn_pw2_b: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+struct SpectralDownsample {
+    c_in: usize,
+    c_out: usize,
+    norm_w: Vec<f32>,
+    norm_b: Vec<f32>,
+    conv_w: Vec<f32>,
+    conv_b: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+struct ContinuousHopfield {
+    n_mem: usize,
+    n_heads: usize,
+    d_h: usize,
+    n_iters: usize,
+    scale: f32,
+    inv_scale: f32,
+    /// Pre-normalized motif memory keys `[n_heads][n_mem * d_h]`.
+    keys_h: Vec<Vec<f32>>,
+    /// Precomputed `softplus(raw_beta) + 1e-3` per head.
+    beta_h: Vec<f32>,
+    /// Precomputed `tanh(gate)` per channel.
+    gate_tanh: Vec<f32>,
+    norm_in_w: Vec<f32>,
+    norm_in_b: Vec<f32>,
+    q_proj_w: Vec<f32>,
+    v_proj_w: Vec<f32>,
+    v_proj_b: Vec<f32>,
+    norm_out_w: Vec<f32>,
+    norm_out_b: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+struct IdcRouter {
+    c_in: usize,
+    slot_dim: usize,
+    num_idc: usize,
+    num_slots: usize,
+    op_fc1_w: Vec<f32>,
+    op_fc1_b: Vec<f32>,
+    op_norm_w: Vec<f32>,
+    op_norm_b: Vec<f32>,
+    op_fc2_w: Vec<f32>,
+    op_fc2_b: Vec<f32>,
+    gate_conv_w: Vec<f32>,
+    gate_conv_b: Vec<f32>,
+    rad_proj_w: Vec<f32>,
+    rad_proj_b: Vec<f32>,
+    rad_norm_w: Vec<f32>,
+    rad_norm_b: Vec<f32>,
+    mask_cache: Vec<f32>,
+    slot_active_table: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+struct RadicalTreeMixer {
+    slot_dim: usize,
+    emb_dim: usize,
+    hidden_dim: usize,
+    op_table: Vec<f32>,
+    op_gate_w: Vec<f32>,
+    op_gate_b: Vec<f32>,
+    bilin_proj_w: Vec<f32>,
+    bilin_proj_b: Vec<f32>,
+    mlp_fc1_w: Vec<f32>,
+    mlp_fc1_b: Vec<f32>,
+    mlp_norm_w: Vec<f32>,
+    mlp_norm_b: Vec<f32>,
+    mlp_fc2_w: Vec<f32>,
+    mlp_fc2_b: Vec<f32>,
+    shortcut_w: Vec<f32>,
+    shortcut_b: Vec<f32>,
+    out_norm_w: Vec<f32>,
+    out_norm_b: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+struct FourierIdsLoopModel {
+    in_ch: usize,
+    stem_dim: usize,
+    h32: usize,
+    h16: usize,
+    h8: usize,
+    n_loops: usize,
+    d_t: usize,
+    dct32: Vec<f32>,
+    dct32_t: Vec<f32>,
+    dct16: Vec<f32>,
+    dct16_t: Vec<f32>,
+    dct8: Vec<f32>,
+    dct8_t: Vec<f32>,
+    // Haar stem (unused proj_* / norm_{ll,lh,hl,hh} skipped)
+    fg_fc1_w: Vec<f32>,
+    fg_fc1_b: Vec<f32>,
+    fg_fc2_w: Vec<f32>,
+    fg_fc2_b: Vec<f32>,
+    stem_conv1_w: Vec<f32>,
+    stem_conv1_b: Vec<f32>,
+    stem_norm1_w: Vec<f32>,
+    stem_norm1_b: Vec<f32>,
+    stem_conv2_w: Vec<f32>,
+    stem_conv2_b: Vec<f32>,
+    stem_norm2_w: Vec<f32>,
+    stem_norm2_b: Vec<f32>,
+    // Stages & downsamples
+    stage1: Vec<SpectralDctBlock>,
+    down1: SpectralDownsample,
+    stage2: Vec<SpectralDctBlock>,
+    down2: SpectralDownsample,
+    // Weight-tied loop
+    loop_dct: SpectralDctBlock,
+    loop_hopfield: ContinuousHopfield,
+    inj_proj_w: Vec<f32>,
+    inj_proj_b: Vec<f32>,
+    inj_gate_tanh: Vec<f32>,
+    loop_step_emb: Vec<f32>,
+    adaln_shift_w: Vec<f32>,
+    adaln_shift_b: Vec<f32>,
+    adaln_scale_w: Vec<f32>,
+    adaln_scale_b: Vec<f32>,
+    adaln_norm_w: Vec<f32>,
+    adaln_norm_b: Vec<f32>,
+    final_norm_w: Vec<f32>,
+    final_norm_b: Vec<f32>,
+    // Compositional head + pyramid residual + BNNeck1d
+    router: IdcRouter,
+    mixer: RadicalTreeMixer,
+    pyr_fc_w: Vec<f32>,
+    pyr_gate_tanh: f32,
+    bn_running_mean: [f32; EPINET_EMBED_DIM],
+    bn_inv_std_weight: [f32; EPINET_EMBED_DIM],
+    bn_bias: [f32; EPINET_EMBED_DIM],
+}
+
+#[derive(Clone, Debug)]
 enum EpiNetBackbone {
     RepVgg(RepVggBackbone),
     ConvNeXtV2(ConvNeXtV2Backbone),
+    FourierIdsLoop(Box<FourierIdsLoopModel>),
 }
 
 /// Loaded EpiNet encoder ready for thread-safe lock-free CPU inference (`Send + Sync`).
@@ -894,13 +1307,39 @@ enum EpiNetBackbone {
 pub struct EpiNetModel {
     arch: EpiNetArch,
     backbone: EpiNetBackbone,
-    neck: BnNeck,
+    neck: Option<BnNeck>,
 }
 
 fn take_tensor(map: &HashMap<String, Safetensor>, key: &str) -> Result<Safetensor> {
     map.get(key)
         .cloned()
         .ok_or_else(|| anyhow!("missing required tensor '{key}' in EpiNet safetensors"))
+}
+
+fn load_bn_stats(
+    map: &HashMap<String, Safetensor>,
+    pfx: &str,
+) -> Result<([f32; EPINET_EMBED_DIM], [f32; EPINET_EMBED_DIM], [f32; EPINET_EMBED_DIM])> {
+    let rm = take_tensor(map, &format!("{pfx}.running_mean"))?;
+    let rv = take_tensor(map, &format!("{pfx}.running_var"))?;
+    let bw = take_tensor(map, &format!("{pfx}.weight"))?;
+    let bb = take_tensor(map, &format!("{pfx}.bias"))?;
+    if rm.data.len() != EPINET_EMBED_DIM
+        || rv.data.len() != EPINET_EMBED_DIM
+        || bw.data.len() != EPINET_EMBED_DIM
+        || bb.data.len() != EPINET_EMBED_DIM
+    {
+        return Err(anyhow!("unexpected {pfx} parameter length (expected {EPINET_EMBED_DIM})"));
+    }
+    let mut bn_running_mean = [0.0f32; EPINET_EMBED_DIM];
+    let mut bn_inv_std_weight = [0.0f32; EPINET_EMBED_DIM];
+    let mut bn_bias = [0.0f32; EPINET_EMBED_DIM];
+    for i in 0..EPINET_EMBED_DIM {
+        bn_running_mean[i] = rm.data[i];
+        bn_inv_std_weight[i] = bw.data[i] / (rv.data[i] + 1e-5f32).sqrt();
+        bn_bias[i] = bb.data[i];
+    }
+    Ok((bn_running_mean, bn_inv_std_weight, bn_bias))
 }
 
 fn build_bn_neck(map: &HashMap<String, Safetensor>) -> Result<BnNeck> {
@@ -912,25 +1351,7 @@ fn build_bn_neck(map: &HashMap<String, Safetensor>) -> Result<BnNeck> {
         ));
     }
     let in_dim = fc.shape[1];
-    let rm = take_tensor(map, "neck.bn.running_mean")?;
-    let rv = take_tensor(map, "neck.bn.running_var")?;
-    let bw = take_tensor(map, "neck.bn.weight")?;
-    let bb = take_tensor(map, "neck.bn.bias")?;
-    if rm.data.len() != EPINET_EMBED_DIM
-        || rv.data.len() != EPINET_EMBED_DIM
-        || bw.data.len() != EPINET_EMBED_DIM
-        || bb.data.len() != EPINET_EMBED_DIM
-    {
-        return Err(anyhow!("unexpected neck.bn parameter length (expected {EPINET_EMBED_DIM})"));
-    }
-    let mut bn_running_mean = [0.0f32; EPINET_EMBED_DIM];
-    let mut bn_inv_std_weight = [0.0f32; EPINET_EMBED_DIM];
-    let mut bn_bias = [0.0f32; EPINET_EMBED_DIM];
-    for i in 0..EPINET_EMBED_DIM {
-        bn_running_mean[i] = rm.data[i];
-        bn_inv_std_weight[i] = bw.data[i] / (rv.data[i] + 1e-5f32).sqrt();
-        bn_bias[i] = bb.data[i];
-    }
+    let (bn_running_mean, bn_inv_std_weight, bn_bias) = load_bn_stats(map, "neck.bn")?;
     Ok(BnNeck {
         in_dim,
         fc_weight: fc.data,
@@ -940,9 +1361,279 @@ fn build_bn_neck(map: &HashMap<String, Safetensor>) -> Result<BnNeck> {
     })
 }
 
+fn load_spectral_dct_block(
+    map: &HashMap<String, Safetensor>,
+    pfx: &str,
+) -> Result<SpectralDctBlock> {
+    let gate_re = take_tensor(map, &format!("{pfx}.gate_re"))?;
+    let gate_im = take_tensor(map, &format!("{pfx}.gate_im"))?;
+    if gate_re.shape.len() != 4 || gate_re.shape[2] != gate_re.shape[3] {
+        return Err(anyhow!(
+            "unexpected {pfx}.gate_re shape {:?} (expected [1, C/2, S, S])",
+            gate_re.shape
+        ));
+    }
+    let c = gate_re.shape[1] * 2;
+    let size = gate_re.shape[2];
+    let ffn_pw1_w = take_tensor(map, &format!("{pfx}.ffn_pw1.weight"))?;
+    let ffn_hidden = ffn_pw1_w.shape[0];
+    Ok(SpectralDctBlock {
+        c,
+        size,
+        ffn_hidden,
+        norm1_w: take_tensor(map, &format!("{pfx}.norm1.weight"))?.data,
+        norm1_b: take_tensor(map, &format!("{pfx}.norm1.bias"))?.data,
+        gate_re: gate_re.data,
+        gate_im: gate_im.data,
+        spec_bias: take_tensor(map, &format!("{pfx}.spec_bias"))?.data,
+        norm2_w: take_tensor(map, &format!("{pfx}.norm2.weight"))?.data,
+        norm2_b: take_tensor(map, &format!("{pfx}.norm2.bias"))?.data,
+        ffn_pw1_w: ffn_pw1_w.data,
+        ffn_pw1_b: take_tensor(map, &format!("{pfx}.ffn_pw1.bias"))?.data,
+        ffn_pw2_w: take_tensor(map, &format!("{pfx}.ffn_pw2.weight"))?.data,
+        ffn_pw2_b: take_tensor(map, &format!("{pfx}.ffn_pw2.bias"))?.data,
+    })
+}
+
+fn load_spectral_downsample(
+    map: &HashMap<String, Safetensor>,
+    pfx: &str,
+) -> Result<SpectralDownsample> {
+    let cw = take_tensor(map, &format!("{pfx}.conv.weight"))?;
+    if cw.shape.len() != 4 || cw.shape[2] != 3 || cw.shape[3] != 3 {
+        return Err(anyhow!(
+            "unexpected {pfx}.conv.weight shape {:?} (expected 3x3)",
+            cw.shape
+        ));
+    }
+    Ok(SpectralDownsample {
+        c_out: cw.shape[0],
+        c_in: cw.shape[1],
+        norm_w: take_tensor(map, &format!("{pfx}.norm.weight"))?.data,
+        norm_b: take_tensor(map, &format!("{pfx}.norm.bias"))?.data,
+        conv_w: cw.data,
+        conv_b: take_tensor(map, &format!("{pfx}.conv.bias"))?.data,
+    })
+}
+
+fn load_fourier_ids_loop(map: &HashMap<String, Safetensor>) -> Result<FourierIdsLoopModel> {
+    let sc1_w = take_tensor(map, "haar_stem.stem_conv1.weight")?;
+    if sc1_w.shape.len() != 4 || sc1_w.shape[2] != 3 || sc1_w.shape[3] != 3 {
+        return Err(anyhow!(
+            "unexpected haar_stem.stem_conv1.weight shape {:?}",
+            sc1_w.shape
+        ));
+    }
+    let stem_dim = sc1_w.shape[0];
+    let in_ch = sc1_w.shape[1];
+
+    let stage1 = vec![load_spectral_dct_block(map, "stage1.0")?];
+    let down1 = load_spectral_downsample(map, "down1")?;
+    let stage2 = vec![
+        load_spectral_dct_block(map, "stage2.0")?,
+        load_spectral_dct_block(map, "stage2.1")?,
+    ];
+    let down2 = load_spectral_downsample(map, "down2")?;
+    let loop_dct = load_spectral_dct_block(map, "loop_dct")?;
+
+    let h32 = stage1[0].size;
+    let h16 = stage2[0].size;
+    let h8 = loop_dct.size;
+    let (dct32, dct32_t) = make_dct_matrix_pair(h32);
+    let (dct16, dct16_t) = make_dct_matrix_pair(h16);
+    let (dct8, dct8_t) = make_dct_matrix_pair(h8);
+
+    // Hopfield associative motif completion (pre-normalize keys per head at load time)
+    let xi = take_tensor(map, "loop_hopfield.xi")?;
+    let raw_beta = take_tensor(map, "loop_hopfield.raw_beta")?;
+    let gate = take_tensor(map, "loop_hopfield.gate")?;
+    if xi.shape.len() != 2 || raw_beta.shape.is_empty() {
+        return Err(anyhow!(
+            "unexpected loop_hopfield shapes: xi={:?}, raw_beta={:?}",
+            xi.shape,
+            raw_beta.shape
+        ));
+    }
+    let n_mem = xi.shape[0];
+    let d = xi.shape[1];
+    let n_heads = raw_beta.data.len();
+    if d % n_heads != 0 {
+        return Err(anyhow!(
+            "loop_hopfield dim {d} not divisible by n_heads {n_heads}"
+        ));
+    }
+    let d_h = d / n_heads;
+    let mut keys_h = vec![vec![0.0f32; n_mem * d_h]; n_heads];
+    for m in 0..n_mem {
+        for h in 0..n_heads {
+            let src = &xi.data[m * d + h * d_h..m * d + (h + 1) * d_h];
+            let mut sq = 0.0f32;
+            for &v in src {
+                sq += v * v;
+            }
+            let inv_norm = 1.0 / (sq + 1e-6f32).sqrt();
+            let dst = &mut keys_h[h][m * d_h..(m + 1) * d_h];
+            for (dv, &sv) in dst.iter_mut().zip(src.iter()) {
+                *dv = sv * inv_norm;
+            }
+        }
+    }
+    let beta_h: Vec<f32> = raw_beta.data.iter().map(|&b| safe_softplus(b) + 1e-3f32).collect();
+    let gate_tanh: Vec<f32> = gate.data.iter().map(|&g| g.tanh()).collect();
+    let loop_hopfield = ContinuousHopfield {
+        n_mem,
+        n_heads,
+        d_h,
+        n_iters: 2,
+        scale: 1.0 / (d_h as f32).sqrt(),
+        inv_scale: (d_h as f32).sqrt(),
+        keys_h,
+        beta_h,
+        gate_tanh,
+        norm_in_w: take_tensor(map, "loop_hopfield.norm_in.weight")?.data,
+        norm_in_b: take_tensor(map, "loop_hopfield.norm_in.bias")?.data,
+        q_proj_w: take_tensor(map, "loop_hopfield.q_proj.weight")?.data,
+        v_proj_w: take_tensor(map, "loop_hopfield.v_proj.weight")?.data,
+        v_proj_b: take_tensor(map, "loop_hopfield.v_proj.bias")?.data,
+        norm_out_w: take_tensor(map, "loop_hopfield.norm_out.weight")?.data,
+        norm_out_b: take_tensor(map, "loop_hopfield.norm_out.bias")?.data,
+    };
+
+    let inj_gate_tanh: Vec<f32> = take_tensor(map, "inj_gate")?
+        .data
+        .iter()
+        .map(|&v| v.tanh())
+        .collect();
+    let loop_step_emb = take_tensor(map, "loop_step_emb")?;
+    let d_t = loop_step_emb.shape.get(1).copied().unwrap_or(32);
+
+    // IDC spatial router
+    let mask_key = format!("router._mask_cache.({h8}, {h8})");
+    let mask_cache = take_tensor(map, &mask_key)?;
+    if mask_cache.shape.len() != 4 || mask_cache.shape[2] != h8 || mask_cache.shape[3] != h8 {
+        return Err(anyhow!(
+            "unexpected {mask_key} shape {:?}",
+            mask_cache.shape
+        ));
+    }
+    let num_idc = mask_cache.shape[0];
+    let num_slots = mask_cache.shape[1];
+    let rad_proj_w = take_tensor(map, "router.rad_proj.weight")?;
+    let slot_dim = rad_proj_w.shape[0];
+    let c_in = rad_proj_w.shape[1];
+    let router = IdcRouter {
+        c_in,
+        slot_dim,
+        num_idc,
+        num_slots,
+        op_fc1_w: take_tensor(map, "router.op_fc1.weight")?.data,
+        op_fc1_b: take_tensor(map, "router.op_fc1.bias")?.data,
+        op_norm_w: take_tensor(map, "router.op_norm.weight")?.data,
+        op_norm_b: take_tensor(map, "router.op_norm.bias")?.data,
+        op_fc2_w: take_tensor(map, "router.op_fc2.weight")?.data,
+        op_fc2_b: take_tensor(map, "router.op_fc2.bias")?.data,
+        gate_conv_w: take_tensor(map, "router.gate_conv.weight")?.data,
+        gate_conv_b: take_tensor(map, "router.gate_conv.bias")?.data,
+        rad_proj_w: rad_proj_w.data,
+        rad_proj_b: take_tensor(map, "router.rad_proj.bias")?.data,
+        rad_norm_w: take_tensor(map, "router.rad_norm.weight")?.data,
+        rad_norm_b: take_tensor(map, "router.rad_norm.bias")?.data,
+        mask_cache: mask_cache.data,
+        slot_active_table: take_tensor(map, "router._slot_active_table")?.data,
+    };
+
+    // Radical tree mixer
+    let mlp_fc1_w = take_tensor(map, "mixer.mlp_fc1.weight")?;
+    let hidden_dim = mlp_fc1_w.shape[0];
+    let mlp_fc2_w = take_tensor(map, "mixer.mlp_fc2.weight")?;
+    let emb_dim = mlp_fc2_w.shape[0];
+    if emb_dim != EPINET_EMBED_DIM {
+        return Err(anyhow!(
+            "unexpected EpiFourierIDSLoop emb_dim {emb_dim} (expected {EPINET_EMBED_DIM})"
+        ));
+    }
+    let mixer = RadicalTreeMixer {
+        slot_dim,
+        emb_dim,
+        hidden_dim,
+        op_table: take_tensor(map, "mixer.op_table")?.data,
+        op_gate_w: take_tensor(map, "mixer.op_gate.weight")?.data,
+        op_gate_b: take_tensor(map, "mixer.op_gate.bias")?.data,
+        bilin_proj_w: take_tensor(map, "mixer.bilin_proj.weight")?.data,
+        bilin_proj_b: take_tensor(map, "mixer.bilin_proj.bias")?.data,
+        mlp_fc1_w: mlp_fc1_w.data,
+        mlp_fc1_b: take_tensor(map, "mixer.mlp_fc1.bias")?.data,
+        mlp_norm_w: take_tensor(map, "mixer.mlp_norm.weight")?.data,
+        mlp_norm_b: take_tensor(map, "mixer.mlp_norm.bias")?.data,
+        mlp_fc2_w: mlp_fc2_w.data,
+        mlp_fc2_b: take_tensor(map, "mixer.mlp_fc2.bias")?.data,
+        shortcut_w: take_tensor(map, "mixer.shortcut.weight")?.data,
+        shortcut_b: take_tensor(map, "mixer.shortcut.bias")?.data,
+        out_norm_w: take_tensor(map, "mixer.out_norm.weight")?.data,
+        out_norm_b: take_tensor(map, "mixer.out_norm.bias")?.data,
+    };
+
+    let pyr_fc_w = take_tensor(map, "pyr_fc.weight")?.data;
+    let pyr_gate_tanh = take_tensor(map, "pyr_gate")?.data[0].tanh();
+    let (bn_running_mean, bn_inv_std_weight, bn_bias) = load_bn_stats(map, "bn")?;
+
+    Ok(FourierIdsLoopModel {
+        in_ch,
+        stem_dim,
+        h32,
+        h16,
+        h8,
+        n_loops: 3,
+        d_t,
+        dct32,
+        dct32_t,
+        dct16,
+        dct16_t,
+        dct8,
+        dct8_t,
+        fg_fc1_w: take_tensor(map, "haar_stem.freq_gate.fc1.weight")?.data,
+        fg_fc1_b: take_tensor(map, "haar_stem.freq_gate.fc1.bias")?.data,
+        fg_fc2_w: take_tensor(map, "haar_stem.freq_gate.fc2.weight")?.data,
+        fg_fc2_b: take_tensor(map, "haar_stem.freq_gate.fc2.bias")?.data,
+        stem_conv1_w: sc1_w.data,
+        stem_conv1_b: take_tensor(map, "haar_stem.stem_conv1.bias")?.data,
+        stem_norm1_w: take_tensor(map, "haar_stem.stem_norm1.weight")?.data,
+        stem_norm1_b: take_tensor(map, "haar_stem.stem_norm1.bias")?.data,
+        stem_conv2_w: take_tensor(map, "haar_stem.stem_conv2.weight")?.data,
+        stem_conv2_b: take_tensor(map, "haar_stem.stem_conv2.bias")?.data,
+        stem_norm2_w: take_tensor(map, "haar_stem.stem_norm2.weight")?.data,
+        stem_norm2_b: take_tensor(map, "haar_stem.stem_norm2.bias")?.data,
+        stage1,
+        down1,
+        stage2,
+        down2,
+        loop_dct,
+        loop_hopfield,
+        inj_proj_w: take_tensor(map, "inj_proj.weight")?.data,
+        inj_proj_b: take_tensor(map, "inj_proj.bias")?.data,
+        inj_gate_tanh,
+        loop_step_emb: loop_step_emb.data,
+        adaln_shift_w: take_tensor(map, "adaln_shift.weight")?.data,
+        adaln_shift_b: take_tensor(map, "adaln_shift.bias")?.data,
+        adaln_scale_w: take_tensor(map, "adaln_scale.weight")?.data,
+        adaln_scale_b: take_tensor(map, "adaln_scale.bias")?.data,
+        adaln_norm_w: take_tensor(map, "adaln_norm.weight")?.data,
+        adaln_norm_b: take_tensor(map, "adaln_norm.bias")?.data,
+        final_norm_w: take_tensor(map, "final_norm.weight")?.data,
+        final_norm_b: take_tensor(map, "final_norm.bias")?.data,
+        router,
+        mixer,
+        pyr_fc_w,
+        pyr_gate_tanh,
+        bn_running_mean,
+        bn_inv_std_weight,
+        bn_bias,
+    })
+}
+
 impl EpiNetModel {
-    /// Load an EpiNet model from a `.safetensors` file, auto-detecting `RepVGG-Tiny` or
-    /// `ConvNeXtV2-Micro` from its tensor keys.
+    /// Load an EpiNet model from a `.safetensors` file, auto-detecting `RepVGG-Tiny`,
+    /// `ConvNeXtV2-Micro`, or `EpiFourierIDSLoop` from its tensor keys.
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let map = load_safetensors(path)?;
         Self::from_tensors(&map)
@@ -950,6 +1641,15 @@ impl EpiNetModel {
 
     /// Construct an `EpiNetModel` from an already-loaded safetensors tensor map.
     pub fn from_tensors(map: &HashMap<String, Safetensor>) -> Result<Self> {
+        if map.contains_key("loop_hopfield.xi") {
+            let model = load_fourier_ids_loop(map)?;
+            return Ok(Self {
+                arch: EpiNetArch::FourierIdsLoop,
+                backbone: EpiNetBackbone::FourierIdsLoop(Box::new(model)),
+                neck: None,
+            });
+        }
+
         let neck = build_bn_neck(map)?;
 
         if map.contains_key("backbone.stem.conv3x3.weight") {
@@ -981,7 +1681,7 @@ impl EpiNetModel {
             Ok(Self {
                 arch: EpiNetArch::RepVggTiny,
                 backbone: EpiNetBackbone::RepVgg(RepVggBackbone { stem, blocks }),
-                neck,
+                neck: Some(neck),
             })
         } else if map.contains_key("backbone.stem_c1.weight") {
             let stem_c1_w = take_tensor(map, "backbone.stem_c1.weight")?.data;
@@ -1070,11 +1770,11 @@ impl EpiNetModel {
                     final_norm_w,
                     final_norm_b,
                 }),
-                neck,
+                neck: Some(neck),
             })
         } else {
             Err(anyhow!(
-                "unrecognized EpiNet architecture (expected 'backbone.stem.conv3x3.weight' or 'backbone.stem_c1.weight')"
+                "unrecognized EpiNet architecture (expected 'loop_hopfield.xi', 'backbone.stem.conv3x3.weight', or 'backbone.stem_c1.weight')"
             ))
         }
     }
@@ -1090,8 +1790,16 @@ impl EpiNetModel {
         canvas: &BinaryMask,
         skel: &BinaryMask,
     ) -> [f32; EPINET_EMBED_DIM] {
-        let x4 = build_4ch_geometric_input(canvas, skel);
-        self.embed_4ch(&x4)
+        match &self.backbone {
+            EpiNetBackbone::FourierIdsLoop(m) => {
+                let x6 = build_6ch_geometric_input(canvas, skel);
+                Self::forward_fourier_ids_loop(m, &x6, m.n_loops)
+            }
+            _ => {
+                let x4 = build_4ch_geometric_input(canvas, skel);
+                self.embed_4ch(&x4)
+            }
+        }
     }
 
     /// Run pure-Rust forward inference on a prebuilt `(4, 64, 64)` CHW geometric tensor.
@@ -1100,6 +1808,27 @@ impl EpiNetModel {
         match &self.backbone {
             EpiNetBackbone::RepVgg(bb) => self.forward_repvgg(bb, x4),
             EpiNetBackbone::ConvNeXtV2(bb) => self.forward_convnextv2(bb, x4),
+            EpiNetBackbone::FourierIdsLoop(_) => {
+                panic!("EpiFourierIDSLoop expects 6-channel geometric input; use embed_6ch or embed_canvas_and_skel")
+            }
+        }
+    }
+
+    /// Run pure-Rust forward inference on a prebuilt `(6, 64, 64)` CHW geometric tensor.
+    pub fn embed_6ch(&self, x6: &[f32]) -> [f32; EPINET_EMBED_DIM] {
+        debug_assert_eq!(x6.len(), 6 * TOPO_CANVAS_SIZE * TOPO_CANVAS_SIZE);
+        match &self.backbone {
+            EpiNetBackbone::FourierIdsLoop(m) => Self::forward_fourier_ids_loop(m, x6, m.n_loops),
+            _ => panic!("embed_6ch is only supported for EpiFourierIDSLoop models"),
+        }
+    }
+
+    /// Run pure-Rust `EpiFourierIDSLoop` forward pass with a custom loop count `n_loops`.
+    pub fn embed_6ch_with_loops(&self, x6: &[f32], n_loops: usize) -> [f32; EPINET_EMBED_DIM] {
+        debug_assert_eq!(x6.len(), 6 * TOPO_CANVAS_SIZE * TOPO_CANVAS_SIZE);
+        match &self.backbone {
+            EpiNetBackbone::FourierIdsLoop(m) => Self::forward_fourier_ids_loop(m, x6, n_loops),
+            _ => panic!("embed_6ch_with_loops is only supported for EpiFourierIDSLoop models"),
         }
     }
 
@@ -1148,7 +1877,7 @@ impl EpiNetModel {
         }
 
         let final_c = bb.blocks.last().map(|b| b.c_out).unwrap_or(bb.stem.c_out);
-        quadrant_pool_and_neck(&cur, final_c, h, w, &self.neck)
+        quadrant_pool_and_neck(&cur, final_c, h, w, self.neck.as_ref().expect("neck"))
     }
 
     fn forward_convnextv2(&self, bb: &ConvNeXtV2Backbone, x4: &[f32]) -> [f32; EPINET_EMBED_DIM] {
@@ -1251,7 +1980,627 @@ impl EpiNetModel {
         }
 
         layer_norm_2d_in_place(&mut cur, &bb.final_norm_w, &bb.final_norm_b, cur_c, h * w);
-        quadrant_pool_and_neck(&cur, cur_c, h, w, &self.neck)
+        quadrant_pool_and_neck(&cur, cur_c, h, w, self.neck.as_ref().expect("neck"))
+    }
+
+    fn run_spectral_dct_block(
+        blk: &SpectralDctBlock,
+        x: &mut [f32],
+        dct: &[f32],
+        dct_t: &[f32],
+        h_buf: &mut Vec<f32>,
+        dct_tmp: &mut [f32],
+        pw1_buf: &mut Vec<f32>,
+        pw2_buf: &mut Vec<f32>,
+        b_pack: &mut Vec<f32>,
+    ) {
+        let c = blk.c;
+        let n = blk.size;
+        let hw = n * n;
+        let half_c = c / 2;
+
+        // 1. Global 2D DCT complex-equivalent gating
+        h_buf.clear();
+        h_buf.extend_from_slice(x);
+        layer_norm_2d_in_place(h_buf, &blk.norm1_w, &blk.norm1_b, c, hw);
+        transform_2d_in_place(h_buf, c, n, dct, dct_t, dct_tmp);
+
+        for ch in 0..half_c {
+            let r_off = ch * hw;
+            let i_off = (ch + half_c) * hw;
+            let b_r = blk.spec_bias[ch];
+            let b_i = blk.spec_bias[ch + half_c];
+            for p in 0..hw {
+                let r = h_buf[r_off + p];
+                let im = h_buf[i_off + p];
+                let gr = blk.gate_re[r_off + p];
+                let gi = blk.gate_im[r_off + p];
+                h_buf[r_off + p] = gr * r - gi * im + b_r;
+                h_buf[i_off + p] = gi * r + gr * im + b_i;
+            }
+        }
+        transform_2d_in_place(h_buf, c, n, dct_t, dct, dct_tmp);
+        for (dst, &delta) in x.iter_mut().zip(h_buf.iter()) {
+            *dst += delta;
+        }
+
+        // 2. Residual 1x1 channel FFN with GELU
+        h_buf.clear();
+        h_buf.extend_from_slice(x);
+        layer_norm_2d_in_place(h_buf, &blk.norm2_w, &blk.norm2_b, c, hw);
+        pw1_buf.resize(blk.ffn_hidden * hw, 0.0);
+        sgemm_bias(
+            &blk.ffn_pw1_w,
+            h_buf,
+            &blk.ffn_pw1_b,
+            pw1_buf,
+            blk.ffn_hidden,
+            c,
+            hw,
+            b_pack,
+        );
+        for v in pw1_buf.iter_mut() {
+            *v = gelu_approx(*v);
+        }
+        pw2_buf.resize(c * hw, 0.0);
+        sgemm_bias(
+            &blk.ffn_pw2_w,
+            pw1_buf,
+            &blk.ffn_pw2_b,
+            pw2_buf,
+            c,
+            blk.ffn_hidden,
+            hw,
+            b_pack,
+        );
+        for (dst, &delta) in x.iter_mut().zip(pw2_buf.iter()) {
+            *dst += delta;
+        }
+    }
+
+    fn forward_fourier_ids_loop(
+        m: &FourierIdsLoopModel,
+        x6: &[f32],
+        n_loops: usize,
+    ) -> [f32; EPINET_EMBED_DIM] {
+        let h_in_sz = TOPO_CANVAS_SIZE;
+        let w_in_sz = TOPO_CANVAS_SIZE;
+        let hw64 = h_in_sz * w_in_sz;
+        let h_half = h_in_sz / 2;
+        let w_half = w_in_sz / 2;
+        let hw32 = h_half * w_half;
+
+        // 1. Level-1 orthonormal 2D Haar DWT + FrequencyAdaptiveGate + exact IDWT
+        let mut ll = vec![0.0f32; m.in_ch * hw32];
+        let mut lh = vec![0.0f32; m.in_ch * hw32];
+        let mut hl = vec![0.0f32; m.in_ch * hw32];
+        let mut hh = vec![0.0f32; m.in_ch * hw32];
+
+        let mut e_ll = 0.0f32;
+        let mut e_lh = 0.0f32;
+        let mut e_hl = 0.0f32;
+        let mut e_hh = 0.0f32;
+        for ch in 0..m.in_ch {
+            let x_c = &x6[ch * hw64..(ch + 1) * hw64];
+            let o_off = ch * hw32;
+            for oy in 0..h_half {
+                let r0 = (oy * 2) * w_in_sz;
+                let r1 = r0 + w_in_sz;
+                let orow = o_off + oy * w_half;
+                for ox in 0..w_half {
+                    let c0 = ox * 2;
+                    let a = x_c[r0 + c0];
+                    let b = x_c[r0 + c0 + 1];
+                    let c = x_c[r1 + c0];
+                    let d = x_c[r1 + c0 + 1];
+                    let v_ll = 0.5 * (a + b + c + d);
+                    let v_lh = 0.5 * (-a - b + c + d);
+                    let v_hl = 0.5 * (-a + b - c + d);
+                    let v_hh = 0.5 * (a - b - c + d);
+                    ll[orow + ox] = v_ll;
+                    lh[orow + ox] = v_lh;
+                    hl[orow + ox] = v_hl;
+                    hh[orow + ox] = v_hh;
+                    e_ll += v_ll * v_ll;
+                    e_lh += v_lh * v_lh;
+                    e_hl += v_hl * v_hl;
+                    e_hh += v_hh * v_hh;
+                }
+            }
+        }
+        let inv_band_n = 1.0 / (m.in_ch * hw32) as f32;
+        e_ll *= inv_band_n;
+        e_lh *= inv_band_n;
+        e_hl *= inv_band_n;
+        e_hh *= inv_band_n;
+        let e_tot = e_ll + e_lh + e_hl + e_hh + 1e-6f32;
+
+        let mut ink_sum = 0.0f32;
+        for &v in &x6[..hw64] {
+            ink_sum += v;
+        }
+        let ink_density = ink_sum / hw64 as f32;
+        let mut ink_var = 0.0f32;
+        for &v in &x6[..hw64] {
+            let d = v - ink_density;
+            ink_var += d * d;
+        }
+        let ink_std = (ink_var / hw64 as f32 + 1e-6f32).sqrt();
+        let stats = [
+            ink_density,
+            ink_std,
+            (e_lh + e_hl + e_hh) / e_tot,
+            e_lh / e_tot,
+            e_hl / e_tot,
+            e_hh / e_tot,
+        ];
+        let mut fg_h = vec![0.0f32; m.fg_fc1_b.len()];
+        linear_vec(&m.fg_fc1_w, Some(&m.fg_fc1_b), &stats, &mut fg_h);
+        for v in &mut fg_h {
+            *v = gelu_approx(*v);
+        }
+        let mut gates = [0.0f32; 4];
+        linear_vec(&m.fg_fc2_w, Some(&m.fg_fc2_b), &fg_h, &mut gates);
+        for g in &mut gates {
+            *g = 2.0 * sigmoid(*g);
+        }
+
+        let mut x_recon = vec![0.0f32; m.in_ch * hw64];
+        for ch in 0..m.in_ch {
+            let o_off = ch * hw32;
+            let dst_c = &mut x_recon[ch * hw64..(ch + 1) * hw64];
+            for oy in 0..h_half {
+                let r0 = (oy * 2) * w_in_sz;
+                let r1 = r0 + w_in_sz;
+                let orow = o_off + oy * w_half;
+                for ox in 0..w_half {
+                    let g0 = ll[orow + ox] * gates[0];
+                    let g1 = lh[orow + ox] * gates[1];
+                    let g2 = hl[orow + ox] * gates[2];
+                    let g3 = hh[orow + ox] * gates[3];
+                    let c0 = ox * 2;
+                    dst_c[r0 + c0] = 0.5 * (g0 - g1 - g2 + g3);
+                    dst_c[r0 + c0 + 1] = 0.5 * (g0 - g1 + g2 - g3);
+                    dst_c[r1 + c0] = 0.5 * (g0 + g1 - g2 - g3);
+                    dst_c[r1 + c0 + 1] = 0.5 * (g0 + g1 + g2 + g3);
+                }
+            }
+        }
+
+        // Spatial stem (64 -> 64 -> 32)
+        let mut col = Vec::with_capacity(m.stem_dim * 9 * 1024);
+        let mut b_pack = Vec::with_capacity(1024 * 16);
+        let (ho, wo) = im2col_3x3_pad1(&x_recon, m.in_ch, h_in_sz, w_in_sz, 1, &mut col);
+        let mut s1 = vec![0.0f32; m.stem_dim * ho * wo];
+        sgemm_bias(
+            &m.stem_conv1_w,
+            &col,
+            &m.stem_conv1_b,
+            &mut s1,
+            m.stem_dim,
+            m.in_ch * 9,
+            ho * wo,
+            &mut b_pack,
+        );
+        layer_norm_2d_in_place(&mut s1, &m.stem_norm1_w, &m.stem_norm1_b, m.stem_dim, ho * wo);
+        for v in &mut s1 {
+            *v = gelu_approx(*v);
+        }
+
+        let (ho2, wo2) = im2col_3x3_pad1(&s1, m.stem_dim, ho, wo, 2, &mut col);
+        let mut h = vec![0.0f32; m.stem_dim * ho2 * wo2];
+        sgemm_bias(
+            &m.stem_conv2_w,
+            &col,
+            &m.stem_conv2_b,
+            &mut h,
+            m.stem_dim,
+            m.stem_dim * 9,
+            ho2 * wo2,
+            &mut b_pack,
+        );
+        layer_norm_2d_in_place(&mut h, &m.stem_norm2_w, &m.stem_norm2_b, m.stem_dim, ho2 * wo2);
+        for v in &mut h {
+            *v = gelu_approx(*v);
+        }
+
+        // Scratch buffers for DCT blocks
+        let mut h_buf = Vec::new();
+        let mut pw1_buf = Vec::new();
+        let mut pw2_buf = Vec::new();
+        let mut dct_tmp = vec![0.0f32; m.h32 * m.h32];
+
+        // 2. Stage 1 (32x32) -> Down1 -> Stage 2 (16x16) -> Down2 (8x8)
+        for blk in &m.stage1 {
+            Self::run_spectral_dct_block(
+                blk,
+                &mut h,
+                &m.dct32,
+                &m.dct32_t,
+                &mut h_buf,
+                &mut dct_tmp,
+                &mut pw1_buf,
+                &mut pw2_buf,
+                &mut b_pack,
+            );
+        }
+        layer_norm_2d_in_place(&mut h, &m.down1.norm_w, &m.down1.norm_b, m.down1.c_in, m.h32 * m.h32);
+        let (dh1, dw1) = im2col_3x3_pad1(&h, m.down1.c_in, m.h32, m.h32, 2, &mut col);
+        let mut h16_buf = vec![0.0f32; m.down1.c_out * dh1 * dw1];
+        sgemm_bias(
+            &m.down1.conv_w,
+            &col,
+            &m.down1.conv_b,
+            &mut h16_buf,
+            m.down1.c_out,
+            m.down1.c_in * 9,
+            dh1 * dw1,
+            &mut b_pack,
+        );
+        for blk in &m.stage2 {
+            Self::run_spectral_dct_block(
+                blk,
+                &mut h16_buf,
+                &m.dct16,
+                &m.dct16_t,
+                &mut h_buf,
+                &mut dct_tmp,
+                &mut pw1_buf,
+                &mut pw2_buf,
+                &mut b_pack,
+            );
+        }
+        layer_norm_2d_in_place(
+            &mut h16_buf,
+            &m.down2.norm_w,
+            &m.down2.norm_b,
+            m.down2.c_in,
+            m.h16 * m.h16,
+        );
+        let (dh2, dw2) = im2col_3x3_pad1(&h16_buf, m.down2.c_in, m.h16, m.h16, 2, &mut col);
+        let c3 = m.down2.c_out;
+        let hw8 = dh2 * dw2;
+        let mut stage3_in = vec![0.0f32; c3 * hw8];
+        sgemm_bias(
+            &m.down2.conv_w,
+            &col,
+            &m.down2.conv_b,
+            &mut stage3_in,
+            c3,
+            m.down2.c_in * 9,
+            hw8,
+            &mut b_pack,
+        );
+
+        // 3. Weight-tied looping 8x8 refiner (SpectralDCTBlock + ContinuousHopfieldLayer)
+        let mut inj = vec![0.0f32; c3 * hw8];
+        sgemm_bias(
+            &m.inj_proj_w,
+            &stage3_in,
+            &m.inj_proj_b,
+            &mut inj,
+            c3,
+            c3,
+            hw8,
+            &mut b_pack,
+        );
+        let mut state = stage3_in;
+        let hop = &m.loop_hopfield;
+        let mut shift = vec![0.0f32; c3];
+        let mut scale = vec![0.0f32; c3];
+        let mut h_in = vec![0.0f32; c3 * hw8];
+        let mut tok = vec![0.0f32; hw8 * c3];
+        let mut tok_norm = vec![0.0f32; hw8 * c3];
+        let mut q0 = vec![0.0f32; hw8 * c3];
+        let mut u_flat = vec![0.0f32; hw8 * c3];
+        let mut u_head = vec![0.0f32; hw8 * hop.d_h];
+        let mut u_next = vec![0.0f32; hw8 * hop.d_h];
+        let mut logits = vec![0.0f32; hop.n_mem];
+        let mut retrieved = vec![0.0f32; hw8 * c3];
+
+        let max_steps = m.loop_step_emb.len() / m.d_t;
+        let loops = n_loops.clamp(1, max_steps);
+        for t in 0..loops {
+            let s_t = &m.loop_step_emb[t * m.d_t..(t + 1) * m.d_t];
+            linear_vec(&m.adaln_shift_w, Some(&m.adaln_shift_b), s_t, &mut shift);
+            linear_vec(&m.adaln_scale_w, Some(&m.adaln_scale_b), s_t, &mut scale);
+            for v in &mut scale {
+                *v = v.tanh();
+            }
+
+            // state + inj_g * inj -> LayerNorm2d -> AdaLN-lite modulation
+            for ch in 0..c3 {
+                let off = ch * hw8;
+                let ig = m.inj_gate_tanh[ch];
+                for p in 0..hw8 {
+                    h_in[off + p] = state[off + p] + ig * inj[off + p];
+                }
+            }
+            layer_norm_2d_in_place(&mut h_in, &m.adaln_norm_w, &m.adaln_norm_b, c3, hw8);
+            for ch in 0..c3 {
+                let off = ch * hw8;
+                let sc = 1.0 + scale[ch];
+                let sh = shift[ch];
+                for p in 0..hw8 {
+                    h_in[off + p] = h_in[off + p] * sc + sh;
+                }
+            }
+
+            // Global 8x8 2D DCT spectral mixing
+            Self::run_spectral_dct_block(
+                &m.loop_dct,
+                &mut h_in,
+                &m.dct8,
+                &m.dct8_t,
+                &mut h_buf,
+                &mut dct_tmp,
+                &mut pw1_buf,
+                &mut pw2_buf,
+                &mut b_pack,
+            );
+
+            // CHW (c3, 64) -> token-major (64, c3)
+            for p in 0..hw8 {
+                for ch in 0..c3 {
+                    tok[p * c3 + ch] = h_in[ch * hw8 + p];
+                }
+            }
+
+            // Continuous Hopfield associative motif completion (2 CCCP steps per head)
+            tok_norm.copy_from_slice(&tok);
+            for p in 0..hw8 {
+                let row = &mut tok_norm[p * c3..(p + 1) * c3];
+                layer_norm_1d_row_in_place(row, &hop.norm_in_w, &hop.norm_in_b);
+                linear_vec(&hop.q_proj_w, None, row, &mut q0[p * c3..(p + 1) * c3]);
+            }
+            for v in &mut q0 {
+                *v *= hop.scale;
+            }
+
+            for hd in 0..hop.n_heads {
+                let keys = &hop.keys_h[hd];
+                let beta = hop.beta_h[hd];
+                let hd_off = hd * hop.d_h;
+                for p in 0..hw8 {
+                    u_head[p * hop.d_h..(p + 1) * hop.d_h]
+                        .copy_from_slice(&q0[p * c3 + hd_off..p * c3 + hd_off + hop.d_h]);
+                }
+                for _iter in 0..hop.n_iters {
+                    for p in 0..hw8 {
+                        let u_row = &u_head[p * hop.d_h..(p + 1) * hop.d_h];
+                        for (mi, lslot) in logits.iter_mut().enumerate() {
+                            let k_row = &keys[mi * hop.d_h..(mi + 1) * hop.d_h];
+                            let mut dot = 0.0f32;
+                            for (&uv, &kv) in u_row.iter().zip(k_row.iter()) {
+                                dot += uv * kv;
+                            }
+                            *lslot = dot * beta;
+                        }
+                        softmax_in_place(&mut logits);
+                        let out_row = &mut u_next[p * hop.d_h..(p + 1) * hop.d_h];
+                        out_row.fill(0.0);
+                        for (mi, &aw) in logits.iter().enumerate() {
+                            let k_row = &keys[mi * hop.d_h..(mi + 1) * hop.d_h];
+                            for (ov, &kv) in out_row.iter_mut().zip(k_row.iter()) {
+                                *ov += aw * kv;
+                            }
+                        }
+                    }
+                    std::mem::swap(&mut u_head, &mut u_next);
+                }
+                for p in 0..hw8 {
+                    let src = &u_head[p * hop.d_h..(p + 1) * hop.d_h];
+                    let dst = &mut u_flat[p * c3 + hd_off..p * c3 + hd_off + hop.d_h];
+                    for (dv, &sv) in dst.iter_mut().zip(src.iter()) {
+                        *dv = sv * hop.inv_scale;
+                    }
+                }
+            }
+
+            for p in 0..hw8 {
+                let u_row = &u_flat[p * c3..(p + 1) * c3];
+                let r_row = &mut retrieved[p * c3..(p + 1) * c3];
+                linear_vec(&hop.v_proj_w, Some(&hop.v_proj_b), u_row, r_row);
+                let t_row = &mut tok[p * c3..(p + 1) * c3];
+                for ch in 0..c3 {
+                    t_row[ch] += hop.gate_tanh[ch] * r_row[ch];
+                }
+                layer_norm_1d_row_in_place(t_row, &hop.norm_out_w, &hop.norm_out_b);
+            }
+
+            // token-major (64, c3) -> CHW (c3, 64)
+            for p in 0..hw8 {
+                for ch in 0..c3 {
+                    state[ch * hw8 + p] = tok[p * c3 + ch];
+                }
+            }
+        }
+
+        layer_norm_2d_in_place(&mut state, &m.final_norm_w, &m.final_norm_b, c3, hw8);
+        let feat8 = &state;
+
+        // 4. IDC spatial router
+        let rtr = &m.router;
+        let mut g = vec![0.0f32; 2 * c3];
+        let inv_hw8 = 1.0 / hw8 as f32;
+        for ch in 0..c3 {
+            let plane = &feat8[ch * hw8..(ch + 1) * hw8];
+            let mut sum = 0.0f32;
+            let mut mx = f32::NEG_INFINITY;
+            for &v in plane {
+                sum += v;
+                if v > mx {
+                    mx = v;
+                }
+            }
+            g[ch] = sum * inv_hw8;
+            g[c3 + ch] = mx;
+        }
+        let mut op_h = vec![0.0f32; c3];
+        linear_vec(&rtr.op_fc1_w, Some(&rtr.op_fc1_b), &g, &mut op_h);
+        layer_norm_1d_row_in_place(&mut op_h, &rtr.op_norm_w, &rtr.op_norm_b);
+        for v in &mut op_h {
+            *v = gelu_approx(*v);
+        }
+        let mut op_probs = vec![0.0f32; rtr.num_idc];
+        linear_vec(&rtr.op_fc2_w, Some(&rtr.op_fc2_b), &op_h, &mut op_probs);
+        softmax_in_place(&mut op_probs);
+
+        let sm_hw = rtr.num_slots * hw8;
+        let mut routed_masks = vec![0.0f32; sm_hw];
+        let mut slot_active = vec![0.0f32; rtr.num_slots];
+        for (k, &pk) in op_probs.iter().enumerate() {
+            let m_slice = &rtr.mask_cache[k * sm_hw..(k + 1) * sm_hw];
+            for (dst, &mv) in routed_masks.iter_mut().zip(m_slice.iter()) {
+                *dst += pk * mv;
+            }
+            let sa_slice = &rtr.slot_active_table[k * rtr.num_slots..(k + 1) * rtr.num_slots];
+            for (dst, &sv) in slot_active.iter_mut().zip(sa_slice.iter()) {
+                *dst += pk * sv;
+            }
+        }
+
+        // Content-aware spatial boundary gate preserving exact mask sum == slot_active
+        let mut gate_out = vec![0.0f32; sm_hw];
+        sgemm_bias(
+            &rtr.gate_conv_w,
+            feat8,
+            &rtr.gate_conv_b,
+            &mut gate_out,
+            rtr.num_slots,
+            rtr.c_in,
+            hw8,
+            &mut b_pack,
+        );
+        for s in 0..rtr.num_slots {
+            let off = s * hw8;
+            let mut sum = 0.0f32;
+            for p in 0..hw8 {
+                let cw = 0.5 + sigmoid(gate_out[off + p]);
+                let rf = routed_masks[off + p] * cw;
+                routed_masks[off + p] = rf;
+                sum += rf;
+            }
+            let scale_s = slot_active[s] / sum.clamp(1e-6f32, 1e6f32);
+            for p in 0..hw8 {
+                routed_masks[off + p] *= scale_s;
+            }
+        }
+
+        // Extract and project child-radical slot embeddings (3, slot_dim)
+        let mut raw_slot = vec![0.0f32; rtr.c_in];
+        let mut rad_slots = vec![0.0f32; rtr.num_slots * rtr.slot_dim];
+        for s in 0..rtr.num_slots {
+            let m_row = &routed_masks[s * hw8..(s + 1) * hw8];
+            for ch in 0..rtr.c_in {
+                let plane = &feat8[ch * hw8..(ch + 1) * hw8];
+                let mut dot = 0.0f32;
+                for (&mv, &fv) in m_row.iter().zip(plane.iter()) {
+                    dot += mv * fv;
+                }
+                raw_slot[ch] = dot;
+            }
+            let dst = &mut rad_slots[s * rtr.slot_dim..(s + 1) * rtr.slot_dim];
+            linear_vec(&rtr.rad_proj_w, Some(&rtr.rad_proj_b), &raw_slot, dst);
+            layer_norm_1d_row_in_place(dst, &rtr.rad_norm_w, &rtr.rad_norm_b);
+            let sa = slot_active[s];
+            for v in dst.iter_mut() {
+                *v = gelu_approx(*v) * sa;
+            }
+        }
+
+        // 5. RadicalTreeMixer
+        let mx = &m.mixer;
+        let sd = mx.slot_dim;
+        let mut op_emb = vec![0.0f32; sd];
+        for (k, &pk) in op_probs.iter().enumerate() {
+            let row = &mx.op_table[k * sd..(k + 1) * sd];
+            for (dst, &ov) in op_emb.iter_mut().zip(row.iter()) {
+                *dst += pk * ov;
+            }
+        }
+        let r1 = &rad_slots[0..sd];
+        let r2 = &rad_slots[sd..2 * sd];
+        let r3 = &rad_slots[2 * sd..3 * sd];
+        let s3_act = slot_active[2];
+
+        let mut pair_inter = vec![0.0f32; sd];
+        for i in 0..sd {
+            pair_inter[i] = r1[i] * r2[i] + s3_act * (r2[i] * r3[i]);
+        }
+        let mut op_gate = vec![0.0f32; mx.emb_dim];
+        linear_vec(&mx.op_gate_w, Some(&mx.op_gate_b), &op_emb, &mut op_gate);
+        let mut bilin = vec![0.0f32; mx.emb_dim];
+        linear_vec(&mx.bilin_proj_w, Some(&mx.bilin_proj_b), &pair_inter, &mut bilin);
+        for i in 0..mx.emb_dim {
+            bilin[i] *= sigmoid(op_gate[i]);
+        }
+
+        let mut cat_in = Vec::with_capacity(sd * 4);
+        cat_in.extend_from_slice(&op_emb);
+        cat_in.extend_from_slice(r1);
+        cat_in.extend_from_slice(r2);
+        cat_in.extend_from_slice(r3);
+        let mut mlp_h = vec![0.0f32; mx.hidden_dim];
+        linear_vec(&mx.mlp_fc1_w, Some(&mx.mlp_fc1_b), &cat_in, &mut mlp_h);
+        layer_norm_1d_row_in_place(&mut mlp_h, &mx.mlp_norm_w, &mx.mlp_norm_b);
+        for v in &mut mlp_h {
+            *v = gelu_approx(*v);
+        }
+        let mut mlp = vec![0.0f32; mx.emb_dim];
+        linear_vec(&mx.mlp_fc2_w, Some(&mx.mlp_fc2_b), &mlp_h, &mut mlp);
+
+        let mut sum_in = vec![0.0f32; sd];
+        for i in 0..sd {
+            sum_in[i] = op_emb[i] + r1[i] + r2[i] + r3[i];
+        }
+        let mut comp_emb = vec![0.0f32; mx.emb_dim];
+        linear_vec(&mx.shortcut_w, Some(&mx.shortcut_b), &sum_in, &mut comp_emb);
+        for i in 0..mx.emb_dim {
+            comp_emb[i] += mlp[i] + bilin[i];
+        }
+        layer_norm_1d_row_in_place(&mut comp_emb, &mx.out_norm_w, &mx.out_norm_b);
+
+        // 6. Signed-GeM(p=3.0) pyramid residual + BNNeck1d + L2Norm (eps=1e-6)
+        let hm = m.h8 / 2;
+        let wm = m.h8 / 2;
+        let regions: [(usize, usize, usize, usize); 5] = [
+            (0, m.h8, 0, m.h8),
+            (0, hm, 0, wm),
+            (0, hm, wm, m.h8),
+            (hm, m.h8, 0, wm),
+            (hm, m.h8, wm, m.h8),
+        ];
+        let mut pyr_cat = vec![0.0f32; c3 * 5];
+        for (ri, &(y0, y1, x0, x1)) in regions.iter().enumerate() {
+            signed_gem_pool2d_p3(
+                feat8,
+                c3,
+                m.h8,
+                m.h8,
+                y0,
+                y1,
+                x0,
+                x1,
+                &mut pyr_cat[ri * c3..(ri + 1) * c3],
+            );
+        }
+        let mut pyr_emb = [0.0f32; EPINET_EMBED_DIM];
+        linear_vec(&m.pyr_fc_w, None, &pyr_cat, &mut pyr_emb);
+
+        let mut emb = [0.0f32; EPINET_EMBED_DIM];
+        let mut norm_sq = 0.0f32;
+        for i in 0..EPINET_EMBED_DIM {
+            let fused = comp_emb[i] + m.pyr_gate_tanh * pyr_emb[i];
+            let bn = (fused - m.bn_running_mean[i]) * m.bn_inv_std_weight[i] + m.bn_bias[i];
+            emb[i] = bn;
+            norm_sq += bn * bn;
+        }
+        let inv_norm = 1.0 / (norm_sq + 1e-6f32).sqrt();
+        for v in &mut emb {
+            *v *= inv_norm;
+        }
+        emb
     }
 }
 
@@ -2975,6 +4324,149 @@ mod tests {
         assert!(
             cos > 0.90,
             "gentle TTA embedding should stay closely aligned with canonical view: cos={cos}"
+        );
+    }
+
+    // Reference FP32 embedding from tinygrad forward pass on the exact dequantized
+    // `models/epinet_fourier_ids_loop_int8.safetensors` weights for the deterministic 64x64 cross
+    // (m[12..52, 28..36]=1, m[26..34, 10..54]=1; s[12..52, 32]=1, s[30, 10..54]=1; n_loops=3).
+    #[allow(clippy::excessive_precision)]
+    const SYNTH_V6_REF: [f32; 128] = [
+        -0.1724447, 0.0233374, 0.0197012, -0.0573070, -0.1964718, 0.0152992, 0.0529056, 0.0328213,
+        -0.0164204, 0.0729676, -0.0779916, 0.1804594, 0.0418322, -0.0139867, -0.0639598, 0.0359806,
+        -0.0400462, 0.0194579, -0.0611878, -0.1276007, 0.1421462, -0.0448912, 0.0700201, -0.0198907,
+        0.0772350, 0.0600416, 0.0508059, -0.0671120, -0.1975016, 0.0129252, 0.0692085, -0.0653966,
+        -0.0374774, -0.0805281, -0.0318216, -0.1858056, -0.0263769, 0.0545619, 0.1298155, -0.0600368,
+        0.0954126, -0.1728097, 0.0324608, 0.1191710, 0.2179390, -0.0749281, 0.0037552, 0.0765214,
+        -0.1136388, 0.0513759, 0.0579108, 0.0792375, 0.2249828, 0.1257928, -0.0280140, 0.0139374,
+        -0.1091972, 0.2384732, 0.0577417, -0.0569753, 0.2496329, 0.1419145, 0.0556705, 0.1188538,
+        0.0539675, -0.0705947, -0.0158253, -0.0121794, -0.0043511, 0.0176509, 0.0057869, 0.0485985,
+        -0.0455464, -0.0346785, 0.0161487, 0.0836995, -0.0108671, -0.0937499, 0.0934304, 0.0126031,
+        0.0665330, 0.0072428, 0.0658337, -0.0409129, -0.1484034, -0.0599343, -0.0336278, -0.1422712,
+        0.0917861, 0.0145860, 0.0653750, -0.0989925, -0.0121403, -0.0682644, 0.0386304, 0.0331564,
+        0.0338416, 0.1278215, -0.0415680, 0.0008775, -0.0695044, 0.1186228, 0.0385505, -0.0916097,
+        0.0858140, 0.0123778, 0.0245873, -0.0207610, -0.0277297, -0.0713217, -0.1316128, -0.0552634,
+        -0.0158407, -0.0794582, 0.0162726, 0.1234216, -0.0393435, 0.1588510, 0.0698382, -0.0829541,
+        -0.0900869, -0.0328612, -0.1036110, 0.0785722, 0.0428304, 0.0769787, 0.0232472, 0.0647268,
+    ];
+
+    #[test]
+    fn test_build_6ch_geometric_input_invariants() {
+        let mut canvas = BinaryMask::zeros(64, 64);
+        for y in 12..52 {
+            for x in 28..36 {
+                canvas.data[y * 64 + x] = 1;
+            }
+        }
+        for y in 26..34 {
+            for x in 10..54 {
+                canvas.data[y * 64 + x] = 1;
+            }
+        }
+        let mut skel = BinaryMask::zeros(64, 64);
+        for y in 12..52 {
+            skel.data[y * 64 + 32] = 1;
+        }
+        for x in 10..54 {
+            skel.data[30 * 64 + x] = 1;
+        }
+        let x6 = build_6ch_geometric_input(&canvas, &skel);
+        let hw = TOPO_CANVAS_SIZE * TOPO_CANVAS_SIZE;
+        assert_eq!(x6.len(), 6 * hw);
+
+        let ch4 = &x6[4 * hw..5 * hw];
+        let ch5 = &x6[5 * hw..6 * hw];
+
+        // Vertical edge at (y=20, x=28) -> positive Sobel orientation; horizontal edge at (y=26, x=15) -> negative
+        assert!(ch4[20 * 64 + 28] > 0.5, "vertical edge Sobel orient={}", ch4[20 * 64 + 28]);
+        assert!(ch4[26 * 64 + 15] < -0.5, "horizontal edge Sobel orient={}", ch4[26 * 64 + 15]);
+        assert!(ch4.iter().all(|&v| (-1.0..=1.0).contains(&v)));
+
+        // Cross center (30, 32) is a 4-way junction (1.0); top tip (12, 32) is an endpoint (0.5); interior (20, 32) is 0.0
+        assert!((ch5[30 * 64 + 32] - 1.0).abs() < 1e-6);
+        assert!((ch5[12 * 64 + 32] - 0.5).abs() < 1e-6);
+        assert_eq!(ch5[20 * 64 + 32], 0.0);
+
+        // Isolated pixel check -> 0.25
+        let mut iso_s = BinaryMask::zeros(64, 64);
+        iso_s.data[5 * 64 + 5] = 1;
+        let x6_iso = build_6ch_geometric_input(&canvas, &iso_s);
+        assert!((x6_iso[5 * hw + 5 * 64 + 5] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_fourier_ids_loop_loads_and_matches_python_parity() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let v6_path = manifest_dir.join("../models/epinet_fourier_ids_loop_int8.safetensors");
+        if !v6_path.exists() {
+            return;
+        }
+        let model =
+            EpiNetModel::load_from_path(&v6_path).expect("load EpiFourierIDSLoop int8");
+        assert_eq!(model.arch(), EpiNetArch::FourierIdsLoop);
+        assert_eq!(EpiNetArch::from_id(3), Some(EpiNetArch::FourierIdsLoop));
+        assert_eq!(model.arch().as_str(), "fourier_ids_loop");
+
+        // Exact same deterministic 64x64 cross used to generate SYNTH_V6_REF in tinygrad
+        let mut m = BinaryMask::zeros(64, 64);
+        for y in 12..52 {
+            for x in 28..36 {
+                m.data[y * 64 + x] = 1;
+            }
+        }
+        for y in 26..34 {
+            for x in 10..54 {
+                m.data[y * 64 + x] = 1;
+            }
+        }
+        let mut s = BinaryMask::zeros(64, 64);
+        for y in 12..52 {
+            s.data[y * 64 + 32] = 1;
+        }
+        for x in 10..54 {
+            s.data[30 * 64 + x] = 1;
+        }
+
+        let emb = model.embed_canvas_and_skel(&m, &s);
+        assert!(emb.iter().all(|v| v.is_finite()), "embedding contains NaN/Inf");
+        let norm = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-4, "embedding norm={norm}");
+
+        let cos = cosine_128(&emb, &SYNTH_V6_REF);
+        let max_err = emb
+            .iter()
+            .zip(SYNTH_V6_REF.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cos > 0.9999 && max_err < 1e-3,
+            "EpiFourierIDSLoop Rust-vs-Python parity failed: cos={cos:.7}, max_err={max_err:.7}"
+        );
+
+        // Verify test-time looping API accepts T=1 and produces a distinct finite unit vector
+        let x6 = build_6ch_geometric_input(&m, &s);
+        let emb_t1 = model.embed_6ch_with_loops(&x6, 1);
+        let norm_t1 = emb_t1.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm_t1 - 1.0).abs() < 1e-4);
+        let cos_t1_t3 = cosine_128(&emb_t1, &emb);
+        assert!(cos_t1_t3 < 0.9999, "T=1 and T=3 should differ (cos={cos_t1_t3})");
+
+        // Warmup + timed latency readout (release builds give true edge ms/glyph)
+        let _ = model.embed_canvas_and_skel(&m, &s);
+        let iters = 10usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = std::hint::black_box(model.embed_canvas_and_skel(&m, &s));
+        }
+        let dt_t3 = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let _ = std::hint::black_box(model.embed_6ch_with_loops(&x6, 1));
+        }
+        let dt_t1 = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        eprintln!(
+            "Exact Rust-vs-Python parity (EpiFourierIDSLoop T=3): cos={cos:.7}, max_err={max_err:.7}, T1-vs-T3 cos={cos_t1_t3:.5}, latency T3={dt_t3:.2} ms/glyph (T1={dt_t1:.2} ms/glyph)"
         );
     }
 }
