@@ -2,6 +2,16 @@
 
 All notable changes to `epigraphy-kit` are documented in this file.
 
+## [0.20.1] - 2026-12-21
+
+### Added & Improved
+- **Pure-Rust `EpiFourierIDSLoop` (`1.41 MB int8`, `n_loops=3`, zero Python / zero ONNX / zero FFT libs):**
+  - Ported `EpiFourierIDSLoop` directly into `rust/src/epinet.rs` (`EpiNetArch::FourierIdsLoop = 3`, auto-detected in `EpiNetModel::from_tensors`, plus `build_6ch_geometric_input`, `embed_6ch`, and `embed_6ch_with_loops`).
+  - All 3 shipped models (`RepVGG-Tiny` `1.50 MB` + `ConvNeXtV2-Micro` `1.87 MB` + `EpiFourierIDSLoop` `1.41 MB` = **`4.78 MB` total `int8`**) now run 100% offline in pure Rust with zero new Cargo dependencies.
+  - **Parity & Latency:** `cos = 0.9999959` (`max_err = 0.0007174`) vs. `tinygrad` on dequantized `models/epinet_fourier_ids_loop_int8.safetensors`; single-thread `--release` CPU latency **`25.39 ms/glyph`** (`T=3`) / **`15.26 ms/glyph`** (`T=1`).
+  - **Prebuilt 50-Book `EPIN0001` Sidecar (`dxl01/epinet`):** Added `indexes/gallery_50books_fourier_ids_loop.epin` (`133,879` deduplicated glyphs, `18.48 MB`, `arch_id=3`, `source_hash=0x58b1ddc161008dde`), entry-for-entry aligned with the existing `v2` sidecars (`indices_are_aligned == true`, real-glyph Colab-CUDA vs. pure-Rust `min_cos = 0.999958`).
+  - Updated `README.md`, `README.zh-CN.md`, and `docs/assets/epinet_v020_architecture.gif` to reflect full pure-Rust support.
+
 ## [0.20.0] - 2026-12-21
 
 ### Added & Improved
