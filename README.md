@@ -14,10 +14,24 @@
 ## Showcase (`v0.20.0`)
 
 <p align="center">
+  <img src="docs/assets/epinet_v020_architecture.gif" alt="EpiFourierIDSLoop (1.41 MB int8) architecture walkthrough" width="880" />
+</p>
+<p align="center">
+  <em><b>Inside <code>EpiFourierIDSLoop</code> (<code>1.41 MB int8</code>, <code>1.37M</code> params):</b> step-by-step walkthrough on a held-out CODH <i>Tensho</i> glyph (<code>TE00004</code>, <b>龍</b> <code>U+9F8D</code>) — 6-channel geometric input &rarr; orthonormal 2D Haar wavelets &amp; noise-adaptive gate &rarr; weight-tied <b><code>T=3</code></b> looping <code>SpectralDCTBlock</code> + 128-motif <code>ContinuousHopfieldLayer</code> (<b><code>+3.00 pp</code> PD300 / <code>+0.0240</code> CB600 MRR</b> from looping alone) &rarr; 12-class CJKVI IDC radical router &amp; <code>RadicalTreeMixer</code> &rarr; <code>BNNeck1d</code> &rarr; 128-d embedding. Uses only fixed convs &amp; real DCT matmuls (zero FFT libs) for easy pure-Rust porting.</em>
+</p>
+
+<p align="center">
+  <img src="docs/assets/epinet_v020_benchmark.gif" alt="epigraphy-kit v0.17 to v0.20 benchmark progression and 5-epoch tournament" width="880" />
+</p>
+<p align="center">
+  <em><b><code>v0.17 &rarr; v0.20.0</code> Zero-Leakage Progression &amp; Controlled 5-Epoch Tournament:</b> adding <code>EpiFourierIDSLoop</code> (<code>1.41 MB int8</code>, Python/<code>tinygrad</code> today) to the pure-Rust <code>EpiNet v2</code> pair (<code>RepVGG-Tiny</code> <code>1.50 MB</code> + <code>ConvNeXtV2-Micro</code> <code>1.87 MB</code>) lifts <code>EpiBench-CrossBook-600</code> (<code>geo_tta</code>, unanimous LOBO CV <code>w6=0.35</code>) from <b>62.50% &rarr; 65.00% R@1</b> (<b>+2.50 pp</b>, <code>0.7369 MRR</code>, <b><code>p = 0.0048</code></b>). Zero-retraining retrieval upgrades (<code>CSLS(4096) + FairEB + PPR</code>) reach <b>63.83% R@1 / 0.7334 MRR</b> (<code>CB600</code>) and <b>39.33% R@1 / 0.4645 MRR</b> (<code>PD300</code> with <code>dilate1</code>; recommended until <code>v6</code> multi-era fine-tuning lands). See <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a> for full CIs and caveats.</em>
+</p>
+
+<p align="center">
   <img src="docs/assets/epinet_crossbook_demo.gif" alt="EpiNet pure-Rust neural and hybrid cross-book retrieval demo" width="880" />
 </p>
 <p align="center">
-  <em><b>v0.20.0 Diverse 3-Model Pure-Rust Ensemble (<code>EpiFourierIDSLoop</code> + <code>EpiNet v2</code>):</b> Adding the non-CNN looped spectral/IDS encoder <code>EpiFourierIDSLoop</code> (<code>1.37M</code> params, <code>n_loops=3</code>, <code>epinet_fourier_ids_loop_int8.safetensors</code>) to <code>RepVGG-Tiny</code> (<code>1.50 MB</code>) &amp; <code>ConvNeXtV2-Micro</code> (<code>1.87 MB</code>) lifts strictly zero-leakage <code>EpiBench-CrossBook-600</code> (<code>geo_tta</code>, unanimous LOBO CV <code>w6=0.35</code>) from <b>62.50% &rarr; 65.00% R@1</b> (<b>+2.50 pp</b>, <code>0.7369 MRR</code>, <b><code>p = 0.0048</code></b>). Zero-retraining retrieval upgrades (<code>CSLS(4096) + FairEB + PPR</code>) reach <b>63.83% R@1 / 0.7334 MRR</b> (<code>CB600</code>) and <b>39.33% R@1 / 0.4645 MRR</b> (<code>PD300</code> with <code>dilate1</code>). See <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a> for full CIs and honest <code>PD300</code> CODH-only caveats.</em>
+  <em><b>Pure-Rust <code>EpiNet v2</code> Neural &amp; Hybrid Cross-Book Retrieval Demo (<code>v0.18–v0.19</code>):</b> model-free <code>EPIDX004</code> vs. pure-Rust <code>RepVGG-Tiny</code> (<code>1.50 MB</code>) &amp; <code>ConvNeXtV2-Micro</code> (<code>1.87 MB</code>) side by side on held-out CODH <i>Tensho</i> queries.</em>
 </p>
 
 <p align="center">
